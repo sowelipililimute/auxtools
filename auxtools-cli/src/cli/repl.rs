@@ -2,6 +2,7 @@ mod breaks;
 mod commands;
 mod data;
 mod help;
+mod highlight;
 mod input;
 mod run;
 mod session;
@@ -63,6 +64,7 @@ pub struct Settings {
 	pub pagination: bool,
 	pub listsize: u32,
 	pub style: bool,
+	pub sources: bool,
 	pub mouse: bool,
 	pub border: tui::Border,
 	pub compact_source: bool,
@@ -84,6 +86,7 @@ impl Default for Settings {
 			pagination: true,
 			listsize: 10,
 			style: true,
+			sources: true,
 			mouse: true,
 			border: tui::Border::Acs,
 			compact_source: false,
@@ -432,6 +435,10 @@ impl Repl {
 
 	const fn styled(&self) -> bool {
 		self.color && self.settings.style
+	}
+
+	pub const fn sources_painted(&mut self) {
+		self.sources.painting = self.styled() && self.settings.sources;
 	}
 
 	pub fn say(&mut self, text: &str) {

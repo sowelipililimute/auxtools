@@ -4,8 +4,7 @@ pub struct Cmd {
 	pub group: &'static str,
 	pub usage: &'static str,
 	pub text: &'static str,
-	pub example: &'static str,
-	pub repeats: bool
+	pub example: &'static str
 }
 
 pub const GROUPS: &[(&str, &str)] = &[
@@ -24,10 +23,7 @@ pub const GROUPS: &[(&str, &str)] = &[
 
 macro_rules! cmd {
 	($name:literal, [$($alias:literal),*], $group:literal, $usage:literal, $text:literal, $example:literal) => {
-		Cmd { name: $name, aliases: &[$($alias),*], group: $group, usage: $usage, text: $text, example: $example, repeats: false }
-	};
-	($name:literal, [$($alias:literal),*], $group:literal, $usage:literal, $text:literal, $example:literal, repeats) => {
-		Cmd { name: $name, aliases: &[$($alias),*], group: $group, usage: $usage, text: $text, example: $example, repeats: true }
+		Cmd { name: $name, aliases: &[$($alias),*], group: $group, usage: $usage, text: $text, example: $example }
 	};
 }
 
@@ -155,8 +151,7 @@ pub const COMMANDS: &[Cmd] = &[
 		"continue [N] [&]",
 		"Resume the paused world and wait until it stops again. With N, ignore the current breakpoint N-1 more times. A trailing & (or c&) resumes \
 		 in the background and returns to the prompt; stops then arrive as events. Ctrl-C while waiting pauses the world where it is.",
-		"continue",
-		repeats
+		"continue"
 	),
 	cmd!(
 		"next",
@@ -164,8 +159,7 @@ pub const COMMANDS: &[Cmd] = &[
 		"running",
 		"next [N]",
 		"Step over proc calls by source line, N times. Applies to the stack that was running when the world paused.",
-		"next 3",
-		repeats
+		"next 3"
 	),
 	cmd!(
 		"step",
@@ -173,8 +167,7 @@ pub const COMMANDS: &[Cmd] = &[
 		"running",
 		"step [N]",
 		"Step into proc calls by source line, N times. A call into a native proc or one without line information is stepped over.",
-		"step",
-		repeats
+		"step"
 	),
 	cmd!(
 		"finish",
@@ -192,8 +185,7 @@ pub const COMMANDS: &[Cmd] = &[
 		"until [LOCATION]",
 		"Run to LOCATION with a temporary breakpoint. With no argument, run to the next line after the current one in this proc, which gets out of \
 		 a loop.",
-		"until",
-		repeats
+		"until"
 	),
 	cmd!(
 		"advance",
@@ -209,8 +201,7 @@ pub const COMMANDS: &[Cmd] = &[
 		"running",
 		"stepi [N]",
 		"Step one bytecode instruction, into calls, and print the next instruction.",
-		"stepi",
-		repeats
+		"stepi"
 	),
 	cmd!(
 		"nexti",
@@ -218,8 +209,7 @@ pub const COMMANDS: &[Cmd] = &[
 		"running",
 		"nexti [N]",
 		"Step one bytecode instruction, over calls, and print the next instruction.",
-		"nexti",
-		repeats
+		"nexti"
 	),
 	cmd!(
 		"interrupt",
@@ -246,23 +236,14 @@ pub const COMMANDS: &[Cmd] = &[
 		"Select frame N (0 is innermost) and print it. print, eval, info locals and watch use the selected frame.",
 		"frame 2"
 	),
-	cmd!(
-		"up",
-		[],
-		"stack",
-		"up [N]",
-		"Select the frame N levels out (toward the caller).",
-		"up",
-		repeats
-	),
+	cmd!("up", [], "stack", "up [N]", "Select the frame N levels out (toward the caller).", "up"),
 	cmd!(
 		"down",
 		["do"],
 		"stack",
 		"down [N]",
 		"Select the frame N levels in (toward the innermost frame).",
-		"down",
-		repeats
+		"down"
 	),
 	cmd!(
 		"thread",
@@ -359,8 +340,7 @@ pub const COMMANDS: &[Cmd] = &[
 		"Show source lines around a location, or the selected frame. 'list' again continues, 'list -' goes back. The margin shows B for a \
 		 breakpoint that has been hit, b for one not yet hit, D for a log point and > for the selected line; lines with code have a colon after the \
 		 number.",
-		"list code/life.dm:20",
-		repeats
+		"list code/life.dm:20"
 	),
 	cmd!(
 		"disassemble",
@@ -500,8 +480,8 @@ pub const COMMANDS: &[Cmd] = &[
 		"set SETTING VALUE | set var LVALUE = EXPR | set $NAME = EXPR",
 		"Change a setting (see 'show'), assign to DM (as 'set var'), or set a convenience variable, which is held like a history value and reads \
 		 <gone after reboot> after a reboot. Settings: prompt, print elements, print characters, print depth, print frame-arguments \
-		 none|scalars|all, print runtimes, print output, hold-max SECONDS|off, confirm, pagination, listsize, style enabled, tui mouse, tui \
-		 border-kind ascii|acs|space, tui compact-source, log-size.",
+		 none|scalars|all, print runtimes, print output, hold-max SECONDS|off, confirm, pagination, listsize, style enabled, style sources, tui \
+		 mouse, tui border-kind ascii|acs|space, tui compact-source, log-size.",
 		"set print elements 20"
 	),
 	cmd!(
@@ -597,6 +577,56 @@ pub const COMMANDS: &[Cmd] = &[
 		"winheight src +5"
 	)
 ];
+
+pub const NO_REPEAT: &[&str] = &[
+	"break",
+	"tbreak",
+	"rbreak",
+	"condition",
+	"ignore",
+	"hits",
+	"dprintf",
+	"commands",
+	"watch",
+	"catch",
+	"delete",
+	"disable",
+	"enable",
+	"call",
+	"eval",
+	"display",
+	"undisplay",
+	"explore",
+	"keep",
+	"attach",
+	"detach",
+	"launch",
+	"kill",
+	"reboot",
+	"reconnect",
+	"quit",
+	"set",
+	"source",
+	"save",
+	"define",
+	"document",
+	"alias",
+	"add-auto-load-safe-path",
+	"tui",
+	"layout",
+	"focus",
+	"refresh",
+	"winheight",
+	"trace",
+	"profile",
+	"reload",
+	"help",
+	"apropos"
+];
+
+pub fn repeats(name: &str) -> bool {
+	!NO_REPEAT.contains(&name)
+}
 
 pub const UNSUPPORTED: &[(&str, &str)] = &[
 	("x", "BYOND has no addressable memory; try 'print' or 'disassemble'."),
@@ -718,6 +748,7 @@ pub const SETTINGS: &[&str] = &[
 	"pagination",
 	"listsize",
 	"style enabled",
+	"style sources",
 	"tui mouse",
 	"tui border-kind",
 	"tui compact-source",

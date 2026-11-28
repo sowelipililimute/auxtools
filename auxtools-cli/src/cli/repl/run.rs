@@ -310,6 +310,7 @@ impl Repl {
 			return;
 		};
 		let root = self.attached.as_ref().and_then(|a| a.root.clone());
+		self.sources_painted();
 		match self.sources.line(root.as_deref(), file, line) {
 			Some(text) => {
 				let marker = if marked { "=> " } else { "" };

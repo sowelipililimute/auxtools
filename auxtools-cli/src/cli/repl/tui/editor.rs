@@ -5,7 +5,8 @@ pub struct Editor {
 	pub history: Vec<String>,
 	browsing: Option<usize>,
 	saved: Vec<char>,
-	pub search: Option<String>
+	pub search: Option<String>,
+	pub added: bool
 }
 
 impl Editor {
@@ -164,7 +165,8 @@ impl Editor {
 
 	pub fn submit(&mut self) -> String {
 		let line = self.line();
-		if !line.trim().is_empty() && self.history.last() != Some(&line) {
+		self.added = !line.trim().is_empty() && self.history.last() != Some(&line);
+		if self.added {
 			self.history.push(line.clone());
 		}
 		self.clear();
@@ -204,6 +206,12 @@ mod tests {
 		assert_eq!(editor.submit(), "print usr");
 		editor.insert_str("bt");
 		assert_eq!(editor.submit(), "bt");
+		assert!(editor.added);
+		assert_eq!(editor.submit(), "");
+		assert!(!editor.added);
+		editor.insert_str("bt");
+		assert_eq!(editor.submit(), "bt");
+		assert!(!editor.added, "a repeated line was added to the history again");
 		editor.older();
 		assert_eq!(editor.line(), "bt");
 		editor.older();

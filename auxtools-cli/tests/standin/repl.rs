@@ -379,3 +379,30 @@ fn a_batch_continue_gives_up_at_its_timeout_with_code_2() {
 	assert!(started.elapsed() < LATE);
 	assert!(printed.contains("timed out after 1 second waiting for the world to stop"), "{}", printed);
 }
+
+#[test]
+fn an_empty_line_repeats_the_last_command_unless_it_sets_something() {
+	let (_dir, dmb) = code("repeat");
+	let mut stand_in = StandIn::new(answers(&dmb, State::default()));
+	let pid = stand_in.spawn();
+	let mut child = repl(pid, &[]);
+	let mut stdin = child.stdin.take().unwrap();
+	let world = stand_in.world();
+	let mut lines = Lines::of(&mut child);
+	lines.wait("Attached to main.dmb");
+	writeln!(stdin, "whatis 1").unwrap();
+	lines.wait("type = num");
+	writeln!(stdin).unwrap();
+	writeln!(stdin).unwrap();
+	writeln!(stdin, "break main.dm:3").unwrap();
+	lines.wait("Breakpoint 1 at main.dm:3.");
+	writeln!(stdin).unwrap();
+	writeln!(stdin, "info breakpoints\nquit").unwrap();
+	let status = child.wait().unwrap();
+	let printed = lines.rest();
+	assert_eq!(status.code(), Some(0), "{}", printed);
+	assert_eq!(printed.matches("type = num").count(), 3, "{}", printed);
+	assert_eq!(count(&world, "Render"), 3, "{:#?}", world.requests());
+	assert_eq!(count(&world, "BreakpointSet"), 1, "{:#?}", world.requests());
+	assert!(!printed.contains("Breakpoint 2"), "{}", printed);
+}

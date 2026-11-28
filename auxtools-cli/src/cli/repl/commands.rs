@@ -116,7 +116,7 @@ impl Repl {
 			}
 		};
 		if from_user {
-			self.last_repeatable = cmd.repeats.then(|| if cmd.name == "list" { "list".to_owned() } else { line.to_owned() });
+			self.last_repeatable = help::repeats(cmd.name).then(|| if cmd.name == "list" { "list".to_owned() } else { line.to_owned() });
 		}
 		self.execute(cmd, args)
 	}
@@ -478,7 +478,14 @@ impl Repl {
 				}
 			}
 			"listsize" => self.settings.listsize = number(&value)? as u32,
-			"style enabled" => self.settings.style = on_off(&value)?,
+			"style enabled" => {
+				self.settings.style = on_off(&value)?;
+				self.tui_refresh();
+			}
+			"style sources" => {
+				self.settings.sources = on_off(&value)?;
+				self.tui_refresh();
+			}
 			"tui mouse" => {
 				self.settings.mouse = on_off(&value)?;
 				self.tui_redraw();
@@ -520,6 +527,7 @@ impl Repl {
 			"pagination" => format!("State of pagination is {}.", shown(s.pagination)),
 			"listsize" => format!("Number of source lines to list is {}.", s.listsize),
 			"style enabled" => format!("CLI output styling is {}.", shown(s.style && self.color)),
+			"style sources" => format!("Source code styling is {}.", shown(s.sources && s.style && self.color)),
 			"tui mouse" => format!("Mouse support in the TUI is {}.", shown(s.mouse)),
 			"tui border-kind" => format!("The TUI border kind is \"{}\".", s.border.name()),
 			"tui compact-source" => format!("Compact source in the TUI is {}.", shown(s.compact_source)),

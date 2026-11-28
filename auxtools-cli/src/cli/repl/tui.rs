@@ -660,6 +660,7 @@ impl Repl {
 	}
 
 	fn tui_load_source(&mut self, file: &str, current: Option<u32>, follow: bool) {
+		self.sources_painted();
 		let root = self.root();
 		let lines = self
 			.sources
@@ -1043,7 +1044,7 @@ impl Repl {
 					return;
 				}
 				KeyCode::Char('d') if tui.editor.text.is_empty() && !tui.busy && tui.asking.is_none() => {
-					self.tui_submit("quit".to_owned());
+					self.tui_submit("quit".to_owned(), false);
 					return;
 				}
 				KeyCode::Char('p') => {
@@ -1117,7 +1118,7 @@ impl Repl {
 				};
 				if let Some(command) = command {
 					if !tui.busy {
-						self.tui_submit(command);
+						self.tui_submit(command, false);
 					}
 				}
 				return;
@@ -1160,21 +1161,22 @@ impl Repl {
 					tui.single_key_once = false;
 					tui.single_key = true;
 				}
-				self.tui_submit(line);
+				let recorded = tui.editor.added;
+				self.tui_submit(line, recorded);
 			}
 			KeyCode::Char(c) => tui.editor.insert(c),
 			_ => {}
 		}
 	}
 
-	fn tui_submit(&mut self, line: String) {
+	fn tui_submit(&mut self, line: String, recorded: bool) {
 		let prompt = self.prompt_text();
 		if let Some(tui) = self.screen.as_mut() {
 			tui.command_output(&format!("{}{}", prompt, line));
 			tui.busy = true;
 		}
-		if let Some(file) = super::history_file() {
-			if !line.trim().is_empty() {
+		if let Some(file) = super::history_file().filter(|_| recorded) {
+			{
 				if let Ok(mut out) = std::fs::OpenOptions::new().append(true).create(true).open(file) {
 					let _ = writeln!(out, "{}", line);
 				}

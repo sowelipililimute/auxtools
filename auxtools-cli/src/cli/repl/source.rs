@@ -11,6 +11,8 @@ use crate::cli::{proc_name, proc_ref, unexpected, Place, Result};
 #[derive(Default)]
 pub struct Sources {
 	texts: HashMap<PathBuf, Option<Vec<String>>>,
+	painted: HashMap<PathBuf, Option<Vec<String>>>,
+	pub painting: bool,
 	code_lines: HashMap<String, BTreeSet<u32>>,
 	pub listed: Option<(String, u32, u32)>
 }
@@ -18,6 +20,7 @@ pub struct Sources {
 impl Sources {
 	pub fn forget(&mut self) {
 		self.texts.clear();
+		self.painted.clear();
 		self.code_lines.clear();
 	}
 
@@ -26,9 +29,17 @@ impl Sources {
 			Some(root) => root.join(file),
 			None => PathBuf::from(file)
 		};
-		self.texts
+		let cache = if self.painting { &mut self.painted } else { &mut self.texts };
+		let painting = self.painting;
+		cache
 			.entry(path.clone())
-			.or_insert_with(|| std::fs::read_to_string(&path).ok().map(|text| text.lines().map(str::to_owned).collect()))
+			.or_insert_with(|| {
+				let text = std::fs::read_to_string(&path).ok()?;
+				Some(match painting {
+					true => super::highlight::painted(text.trim_end_matches(['\r', '\n'])),
+					false => text.lines().map(str::to_owned).collect()
+				})
+			})
 			.as_ref()
 	}
 
@@ -133,6 +144,7 @@ impl Repl {
 			return Ok(());
 		}
 		let root = self.root();
+		self.sources_painted();
 		let Some(text) = self.sources.text(root.as_deref(), &file).cloned() else {
 			return Err(format!(
 				"Cannot read {} from {}.",
@@ -333,6 +345,7 @@ impl Repl {
 			disassembly.file.as_ref().map(|file| format!(" ({})", file)).unwrap_or_default()
 		));
 		let mut line = None;
+		self.sources_painted();
 		for instruction in &disassembly.instructions {
 			if with_source && instruction.line.is_some() && instruction.line != line {
 				line = instruction.line;
@@ -342,7 +355,7 @@ impl Repl {
 					.as_deref()
 					.and_then(|file| self.sources.line(root.as_deref(), file, number))
 					.unwrap_or_default();
-				self.say(&self.paint(Tone::Dim, &format!("{}\t{}", number, text)));
+				self.say(&format!("{}\t{}", self.paint(Tone::Dim, &number.to_string()), text));
 			}
 			let marker = if current == Some(u32::from(instruction.offset)) { "=> " } else { "   " };
 			let text = if instruction.text.is_empty() {

@@ -17,6 +17,10 @@ auxtools repl --tui                   # start in the full-screen text UI
 Type `help` at the prompt for the command groups, `help COMMAND` for one command, and `apropos WORD`
 to search. A gdb command that does not apply to BYOND says why and what to use instead.
 
+As in gdb, pressing Enter on an empty line repeats the last command (`list` continues the listing),
+except commands that set or change something, such as `break`, `delete`, `set`, `call` or `quit`.
+The repeat adds nothing to the command history, which also skips a command typed twice in a row.
+
 ## How gdb's ideas map onto a world
 
 | gdb | auxtools REPL |
@@ -85,6 +89,14 @@ assignments, proc calls, `new` and `del` persist in the world. When the world is
 globals and global procs are in scope. `ptype`, `info types`, `info functions` and `rbreak` read the
 project's `.dme` in the background (beside the `.dmb`, or `--dme FILE`).
 
+## Source listings
+
+`list`, the source line printed at each stop, `disassemble /s` and the TUI's source window highlight
+DM: keywords, strings (including the text around `[...]` expressions in them), numbers, comments,
+preprocessor directives and type paths. The file is read with SpacemanDMM's lexer, so block comments
+and multi-line strings are coloured correctly. `set style sources off` turns it off, and output that
+is not a terminal, `NO_COLOR` and `set style enabled off` print plain text.
+
 ## The text user interface
 
 `--tui`, `tui enable`, `layout NAME` or Ctrl-X A switch to a full-screen view with the command line
@@ -121,7 +133,7 @@ from or resumes the world.
 - When stdin is not a terminal, the REPL reads commands from it with no prompt, colour or paging, so
   scripts and agents can drive it.
 - `set`/`show` cover `prompt`, `print elements|characters|depth|frame-arguments|runtimes|output`,
-  `hold-max`, `confirm`, `pagination`, `listsize`, `style enabled`, `tui mouse|border-kind|compact-source`
+  `hold-max`, `confirm`, `pagination`, `listsize`, `style enabled|sources`, `tui mouse|border-kind|compact-source`
   and `log-size`. `NO_COLOR` turns colour off.
 
 History is kept in `~/.local/state/auxtools/repl_history` (`%LOCALAPPDATA%\auxtools` on Windows).
