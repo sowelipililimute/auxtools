@@ -152,7 +152,7 @@ impl Repl {
 	fn foreground(&mut self, mut each: impl FnMut(&mut Self, Input) -> Option<Input>) -> Result<()> {
 		input::clear_interrupt();
 		loop {
-			match self.next_input(Some(Duration::from_millis(100))) {
+			match self.next_event(Some(Duration::from_millis(100))) {
 				Some(Input::Interrupt) => {
 					input::clear_interrupt();
 					return Ok(());
@@ -254,7 +254,7 @@ impl Repl {
 			if self.attached.is_none() {
 				break "world";
 			}
-			match self.next_input(Some(Duration::from_millis(100))) {
+			match self.next_event(Some(Duration::from_millis(100))) {
 				Some(Input::Interrupt) => {
 					input::clear_interrupt();
 					break "interrupted";

@@ -542,6 +542,7 @@ impl Repl {
 		attached.reconnecting = None;
 		attached.shutting_down = false;
 		attached.journal_after = 0;
+		attached.resumed_after = 0;
 		if let Err(Failure(_, why)) = self.greet(true) {
 			self.event(&self.paint(Tone::Error, &format!("After the reboot: {}", why)));
 		}

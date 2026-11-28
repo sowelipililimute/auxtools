@@ -218,7 +218,8 @@ pub struct Reader {
 	asks: Sender<Ask>,
 	pub printer: Option<Sender<String>>,
 	pub prompt: PromptText,
-	pub interactive: bool
+	pub interactive: bool,
+	broken: Arc<AtomicBool>
 }
 
 impl Reader {
@@ -246,12 +247,17 @@ impl Reader {
 			asks,
 			printer,
 			prompt,
-			interactive
+			interactive,
+			broken
 		}
 	}
 
 	pub fn ask(&self) {
 		let _ = self.asks.send(Ask::Line);
+	}
+
+	pub fn interrupt(&self) {
+		self.broken.store(true, Ordering::Relaxed);
 	}
 
 	pub fn stop(&self) {

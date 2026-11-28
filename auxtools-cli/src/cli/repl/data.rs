@@ -501,7 +501,7 @@ impl Repl {
 				}
 				return Ok(());
 			}
-			match self.next_input(Some(Duration::from_millis(100))) {
+			match self.next_event(Some(Duration::from_millis(100))) {
 				Some(Input::Interrupt) => {
 					input::clear_interrupt();
 					self.spawn_waiting = None;

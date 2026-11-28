@@ -433,7 +433,6 @@ impl Repl {
 		}
 		tui.layout_windows();
 		self.screen = Some(Box::new(tui));
-		self.reading = false;
 		self.tui_refresh();
 		Ok(())
 	}
@@ -1305,7 +1304,9 @@ impl Repl {
 		}
 		loop {
 			self.tui_render();
-			let input = self.next_input(Some(Duration::from_millis(250)));
+			let input = self.next_input_where(Some(Duration::from_millis(250)), |input| {
+				matches!(input, Input::Key(_) | Input::Interrupt)
+			});
 			match input {
 				Some(Input::Key(Event::Key(KeyEvent {
 					code: KeyCode::Enter,

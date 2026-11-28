@@ -406,3 +406,52 @@ fn an_empty_line_repeats_the_last_command_unless_it_sets_something() {
 	assert_eq!(count(&world, "BreakpointSet"), 1, "{:#?}", world.requests());
 	assert!(!printed.contains("Breakpoint 2"), "{}", printed);
 }
+
+#[test]
+fn stops_after_a_reboot_are_not_taken_for_stale_ones() {
+	let (_dir, dmb) = code("stale");
+	let state = State::default();
+	let mut stand_in = StandIn::new(answers(&dmb, state.clone()));
+	let pid = stand_in.spawn();
+	let mut child = repl(pid, &[]);
+	let mut stdin = child.stdin.take().unwrap();
+	let first = stand_in.world();
+	let mut lines = Lines::of(&mut child);
+	lines.wait("Attached to main.dmb");
+	writeln!(stdin, "break main.dm:3").unwrap();
+	lines.wait("Breakpoint 1 at main.dm:3.");
+	for n in 0..5 {
+		first.event(Response::Notification {
+			message: format!("note {}", n)
+		});
+	}
+	let claim = claim_of(&first);
+	*state.paused.lock().unwrap() = Some(stop(vec![claim]));
+	first.event(Response::BreakpointHit(stop(vec![claim])));
+	lines.wait("Breakpoint 1, /proc/main(n = 5)");
+	writeln!(stdin, "c&").unwrap();
+	wait_request(&first, "Continue");
+	state.loads.store(2, Ordering::SeqCst);
+	first.event(Response::Disconnect);
+	first.close();
+	let second = stand_in.world();
+	lines.wait("World rebooted (load 2).");
+	wait_request(&second, "BreakpointSet");
+	let claim = claim_of(&second);
+	*state.paused.lock().unwrap() = Some(stop(vec![claim]));
+	second.event(Response::BreakpointHit(stop(vec![claim])));
+	let before = lines.1.iter().filter(|line| line.contains("Breakpoint 1, /proc/main")).count();
+	let deadline = Instant::now() + LATE;
+	while lines.1.iter().filter(|line| line.contains("Breakpoint 1, /proc/main")).count() == before {
+		assert!(
+			Instant::now() < deadline,
+			"the first stop after the reboot was ignored:\n{}",
+			lines.1.join("\n")
+		);
+		if let Ok(line) = lines.0.recv_timeout(Duration::from_millis(100)) {
+			lines.1.push(line);
+		}
+	}
+	writeln!(stdin, "quit").unwrap();
+	child.wait().unwrap();
+}

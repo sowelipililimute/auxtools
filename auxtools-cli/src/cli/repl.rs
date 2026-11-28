@@ -108,7 +108,7 @@ pub struct Repl {
 	inputs: Receiver<Input>,
 	deferred: VecDeque<Input>,
 	reader: Reader,
-	reading: bool,
+	asked: u32,
 	screen: Option<Box<tui::Tui>>,
 	color: bool,
 	pub settings: Settings,
@@ -183,7 +183,7 @@ pub fn run(args: &args::Repl, pid: Option<u32>, response_timeout: Option<Duratio
 		inputs,
 		deferred: VecDeque::new(),
 		reader,
-		reading: false,
+		asked: 0,
 		screen: None,
 		color,
 		settings: Settings::default(),
@@ -319,22 +319,20 @@ impl Repl {
 				self.tui_step();
 				continue;
 			}
-			if !self.reading {
+			if self.asked == 0 {
 				self.update_prompt();
-				self.reading = true;
+				self.asked += 1;
 				self.reader.ask();
 			}
 			let input = self.next_input(Some(Duration::from_millis(500)));
 			match input {
 				Some(Input::Line(line)) => {
-					self.reading = false;
 					self.paged = Paging::default();
 					let line = input::joined(&line);
 					self.run_line(&line, true);
 				}
-				Some(Input::Cancelled) => self.reading = false,
+				Some(Input::Cancelled) => {}
 				Some(Input::Ended) => {
-					self.reading = false;
 					if !self.reader.interactive || self.screen.is_none() {
 						if self.reader.interactive {
 							self.say("quit");
@@ -351,8 +349,20 @@ impl Repl {
 		}
 	}
 
+	pub const fn reading(&self) -> bool {
+		self.asked > 0
+	}
+
+	const fn received(&mut self, input: Input) -> Input {
+		if matches!(input, Input::Line(_) | Input::Cancelled | Input::Ended) {
+			self.asked = self.asked.saturating_sub(1);
+		}
+		input
+	}
+
 	pub fn catch_up(&mut self) {
 		while let Ok(input) = self.inputs.try_recv() {
+			let input = self.received(input);
 			match input {
 				Input::World { .. } | Input::Closed { .. } | Input::Connected { .. } | Input::Stderr(_) => self.handle(input),
 				other => self.deferred.push_back(other)
@@ -361,19 +371,27 @@ impl Repl {
 	}
 
 	fn next_input(&mut self, wait: Option<Duration>) -> Option<Input> {
-		if let Some(input) = self.deferred.pop_front() {
-			return Some(input);
+		self.next_input_where(wait, |_| true)
+	}
+
+	pub fn next_event(&mut self, wait: Option<Duration>) -> Option<Input> {
+		self.next_input_where(wait, |input| !matches!(input, Input::Line(_) | Input::Cancelled | Input::Ended))
+	}
+
+	pub fn next_input_where(&mut self, wait: Option<Duration>, takes: impl Fn(&Input) -> bool) -> Option<Input> {
+		if let Some(at) = self.deferred.iter().position(&takes) {
+			return self.deferred.remove(at);
 		}
 		match wait {
 			Some(wait) => match self.inputs.recv_timeout(wait) {
-				Ok(input) => Some(input),
+				Ok(input) => Some(self.received(input)),
 				Err(RecvTimeoutError::Timeout) => None,
 				Err(RecvTimeoutError::Disconnected) => {
 					self.quitting.get_or_insert(1);
 					None
 				}
 			},
-			None => self.inputs.recv().ok()
+			None => self.inputs.recv().ok().map(|input| self.received(input))
 		}
 	}
 
@@ -450,7 +468,7 @@ impl Repl {
 			return;
 		}
 		let text = if self.styled() { text.to_owned() } else { strip_ansi(text) };
-		if self.reading {
+		if self.reading() {
 			if let Err(text) = self.reader.print(text) {
 				println_out(&text);
 			}
@@ -513,7 +531,7 @@ impl Repl {
 			screen.command_output(&painted);
 			return;
 		}
-		if self.reading {
+		if self.reading() {
 			if let Err(text) = self.reader.print(painted) {
 				eprintln!("{}", strip_ansi(&text));
 			}
@@ -600,15 +618,33 @@ impl Repl {
 		}
 		let was = self.reader.prompt.get();
 		self.reader.prompt.set(prompt, "> ");
-		self.reader.ask();
+		let mut breaking = self.reading() && self.reader.interactive;
+		if breaking {
+			self.reader.interrupt();
+		} else if !self.reading() {
+			self.asked += 1;
+			self.reader.ask();
+		}
 		let answer = loop {
-			match self.inputs.recv() {
-				Ok(Input::Line(line)) => break Some(line),
-				Ok(Input::Cancelled) | Ok(Input::Ended) | Err(_) => break None,
-				Ok(Input::Complete { reply, .. }) => {
+			let Ok(input) = self.inputs.recv() else { break None };
+			match self.received(input) {
+				Input::Line(line) if breaking => {
+					self.deferred.push_back(Input::Line(line));
+					breaking = false;
+					self.asked += 1;
+					self.reader.ask();
+				}
+				Input::Cancelled if breaking => {
+					breaking = false;
+					self.asked += 1;
+					self.reader.ask();
+				}
+				Input::Line(line) => break Some(line),
+				Input::Cancelled | Input::Ended => break None,
+				Input::Complete { reply, .. } => {
 					let _ = reply.send(vec![]);
 				}
-				Ok(other) => self.deferred.push_back(other)
+				other => self.deferred.push_back(other)
 			}
 		};
 		self.reader.prompt.set(&was, "> ");

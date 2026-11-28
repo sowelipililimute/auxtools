@@ -391,9 +391,16 @@ impl Repl {
 		let serial = self.stop_serial;
 		let deadline = self.timeout.filter(|_| self.batch).map(|timeout| Instant::now() + timeout);
 		self.tui_refresh();
+		let mut checked = Instant::now();
 		loop {
 			if self.stop_serial != serial {
 				return Ok(());
+			}
+			let pausing = self.attached.as_ref().is_some_and(|a| a.expect == Expect::Pause);
+			if pausing && checked.elapsed() >= Duration::from_secs(2) {
+				checked = Instant::now();
+				let _ = self.resync();
+				continue;
 			}
 			match self.attached.as_ref() {
 				None if self.batch => return Err(Failure(crate::cli::HUNG_UP, "The world exited before it stopped.".to_owned())),
@@ -416,20 +423,19 @@ impl Repl {
 					)
 				));
 			}
-			match self.next_input(Some(Duration::from_millis(100))) {
+			match self.next_event(Some(Duration::from_millis(100))) {
 				Some(Input::Interrupt) => {
 					input::clear_interrupt();
-					if let Some(attached) = self.attached.as_mut() {
-						if attached.paused.is_none() {
-							let _ = self.pause_world(Expect::Pause);
-						}
+					checked = Instant::now();
+					let _ = self.resync();
+					if self.attached.as_ref().is_some_and(|a| a.paused.is_none()) {
+						let _ = self.pause_world(Expect::Pause);
 					}
 				}
 				Some(input @ (Input::Line(_) | Input::Cancelled | Input::Ended)) => {
 					if self.screen.is_some() {
 						self.handle(input);
 					} else {
-						self.reading = false;
 						self.deferred.push_back(input);
 					}
 				}
@@ -456,7 +462,11 @@ impl Repl {
 			Some(rest) => (true, rest.trim()),
 			None => (false, args)
 		};
+		let background = background || (self.sourcing > 0 && self.reading());
 		self.world()?;
+		if self.attached.as_ref().is_some_and(|a| a.paused.is_none()) {
+			self.resync()?;
+		}
 		if self.attached.as_ref().is_some_and(|a| a.paused.is_none()) {
 			self.say("Continuing.");
 			if background {
@@ -598,8 +608,31 @@ impl Repl {
 		)
 	}
 
+	pub fn resync(&mut self) -> Result<()> {
+		self.catch_up();
+		let actual = match self.ask(Request::Status)? {
+			Response::Status { paused } => paused,
+			other => return Err(crate::cli::unexpected(&other))
+		};
+		self.catch_up();
+		let Some(attached) = self.attached.as_mut() else {
+			return Ok(());
+		};
+		match (actual, attached.paused.is_some()) {
+			(Some(stop), false) => self.stopped(stop, None),
+			(None, true) => {
+				attached.paused = None;
+				attached.ours = false;
+				self.update_prompt();
+			}
+			_ => {}
+		}
+		Ok(())
+	}
+
 	pub fn cmd_interrupt(&mut self) -> Result<()> {
 		self.world()?;
+		self.resync()?;
 		if self.attached.as_ref().is_some_and(|a| a.paused.is_some()) {
 			return Err("The world is already paused.".into());
 		}

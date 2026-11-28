@@ -114,7 +114,7 @@ file after adding a note or changing an `## Applies to` list.
 
 ### `auxtools-cli/src/cli/repl.rs`
 
-- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Repl`, `main_loop`, `next_input`, `catch_up`, `say`, `event`
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Repl`, `main_loop`, `next_input`, `next_event`, `next_input_where`, `received`, `ask_line`, `catch_up`, `say`, `event`
 
 ### `auxtools-cli/src/cli/repl/breaks.rs`
 
@@ -130,7 +130,7 @@ file after adding a note or changing an `## Applies to` list.
 
 ### `auxtools-cli/src/cli/repl/run.rs`
 
-- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Expect`, `classify`, `stopped`, `resume`, `wait_stop`
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Expect`, `classify`, `stopped`, `resume`, `resync`, `wait_stop`, `cmd_continue`
 
 ### `auxtools-cli/src/cli/repl/session.rs`
 
