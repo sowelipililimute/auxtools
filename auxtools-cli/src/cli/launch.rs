@@ -39,6 +39,28 @@ struct Options {
 }
 
 pub fn launch(args: &args::Launch, replaces_args: bool) -> Result<()> {
+	let options = options(args, replaces_args)?;
+	if args.detached {
+		run(&options, true)
+	} else if args.detach {
+		detach(&options, args.json)
+	} else {
+		run(&options, false)
+	}
+}
+
+pub struct Detached {
+	pub pid: u32,
+	pub launcher: u32,
+	pub log: PathBuf,
+	pub unavailable: Option<String>
+}
+
+pub fn start_detached(args: &args::Launch, replaces_args: bool) -> Result<Detached> {
+	started(&options(args, replaces_args)?)
+}
+
+fn options(args: &args::Launch, replaces_args: bool) -> Result<Options> {
 	let dmb = absolute(&args.dmb)?;
 	if !dmb.is_file() {
 		return Err(format!(
@@ -73,14 +95,7 @@ pub fn launch(args: &args::Launch, replaces_args: bool) -> Result<()> {
 		lcov: args.lcov.as_deref().map(absolute).transpose()?,
 		cobertura: args.cobertura.as_deref().map(absolute).transpose()?
 	};
-
-	if args.detached {
-		run(&options, true)
-	} else if args.detach {
-		detach(&options, args.json)
-	} else {
-		run(&options, false)
-	}
+	Ok(options)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -230,6 +245,29 @@ fn default_log(dmb: &Path) -> PathBuf {
 }
 
 fn detach(options: &Options, as_json: bool) -> Result<()> {
+	let Detached {
+		pid,
+		launcher: launcher_pid,
+		log,
+		unavailable
+	} = started(options)?;
+	if as_json {
+		say!(
+			"{}",
+			json!({ "pid": pid, "launcher": launcher_pid, "log": log, "unavailable": unavailable })
+		);
+	} else {
+		match unavailable {
+			Some(why) => say!("pid {}: running without debugging: {}. Use 'auxtools stop' to stop it.", pid, why),
+			None => say!("pid {}: started", pid)
+		}
+		say!("launcher: pid {}", launcher_pid);
+		say!("log: {}", log.display());
+	}
+	Ok(())
+}
+
+fn started(options: &Options) -> Result<Detached> {
 	let log = options.log.clone().unwrap_or_else(|| default_log(&options.dmb));
 	let stderr = File::create(&log)
 		.and_then(|_| OpenOptions::new().append(true).open(&log))
@@ -296,21 +334,12 @@ fn detach(options: &Options, as_json: bool) -> Result<()> {
 		_ => None
 	};
 	if let Some((pid, unavailable)) = started {
-		let pid: u32 = pid.parse().unwrap_or_default();
-		if as_json {
-			say!(
-				"{}",
-				json!({ "pid": pid, "launcher": launcher_pid, "log": log, "unavailable": unavailable })
-			);
-		} else {
-			match unavailable {
-				Some(why) => say!("pid {}: running without debugging: {}. Use 'auxtools stop' to stop it.", pid, why),
-				None => say!("pid {}: started", pid)
-			}
-			say!("launcher: pid {}", launcher_pid);
-			say!("log: {}", log.display());
-		}
-		return Ok(());
+		return Ok(Detached {
+			pid: pid.parse().unwrap_or_default(),
+			launcher: launcher_pid,
+			log,
+			unavailable: unavailable.map(str::to_owned)
+		});
 	}
 
 	let status = launcher.wait().ok().and_then(|status| status.code());

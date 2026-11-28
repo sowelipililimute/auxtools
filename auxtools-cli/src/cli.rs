@@ -18,6 +18,7 @@ mod json;
 mod launch;
 mod log;
 mod profile;
+mod repl;
 mod stop;
 mod trace;
 
@@ -72,15 +73,35 @@ pub fn run(args: &[String]) -> ! {
 	let code = match execute(args) {
 		Ok(()) => 0,
 		Err(Failure(code, message)) => {
-			eprintln!("error: {}", message);
+			if !message.is_empty() {
+				eprintln!("error: {}", message);
+			}
 			code
 		}
 	};
 	std::process::exit(code)
 }
 
+thread_local! {
+	static SAID: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = std::cell::RefCell::new(None);
+}
+
+pub fn said_to(hook: Option<Box<dyn FnMut(&str)>>) -> Option<Box<dyn FnMut(&str)>> {
+	SAID.with(|said| std::mem::replace(&mut *said.borrow_mut(), hook))
+}
+
 pub fn say(text: std::fmt::Arguments) {
 	use std::io::Write;
+	let hooked = SAID.with(|said| match said.borrow_mut().as_mut() {
+		Some(hook) => {
+			hook(&text.to_string());
+			true
+		}
+		None => false
+	});
+	if hooked {
+		return;
+	}
 	let mut stdout = io::stdout().lock();
 	if stdout.write_fmt(text).and_then(|()| stdout.flush()).is_err() {
 		std::process::exit(0);
@@ -125,6 +146,7 @@ fn execute(raw: &[String]) -> Result<()> {
 		Command::Version(version) => self::version(version.json),
 		Command::List(list) => self::list(list.json),
 		Command::Launch(launch) => launch::launch(&launch, raw.iter().any(|arg| arg == "--")),
+		Command::Repl(args) => repl::run(&args, cli.pid, cli.response_timeout, raw.iter().any(|arg| arg == "--")),
 		Command::Check(check) => check::check(&check),
 		Command::Wait(args::Wait { event: None }) => {
 			help::show(&["wait".to_owned()])?;
@@ -349,13 +371,18 @@ pub struct World {
 	patience: Duration,
 	unavailable: Option<String>,
 	breakpoints_set: u32,
-	watcher: bool
+	watcher: bool,
+	answered_after: u64
 }
 
 impl World {
 	fn connect(pid: u32) -> Result<Self> {
 		let client = Client::open(pid).map_err(|e| cannot_connect(pid, &e))?;
-		Ok(Self {
+		Ok(Self::with_client(pid, client))
+	}
+
+	fn with_client(pid: u32, client: Client) -> Self {
+		Self {
 			pid,
 			client,
 			events: vec![],
@@ -367,8 +394,9 @@ impl World {
 			patience: args::DEFAULT_RESPONSE_TIMEOUT,
 			unavailable: None,
 			breakpoints_set: 0,
-			watcher: false
-		})
+			watcher: false,
+			answered_after: 0
+		}
 	}
 
 	fn command(&mut self, command: Command) -> Result<()> {
@@ -466,6 +494,7 @@ impl World {
 			Command::Profile(args) => profile::profile(self, &args),
 			Command::Wait(args::Wait { event: None })
 			| Command::Launch(_)
+			| Command::Repl(_)
 			| Command::List(_)
 			| Command::Check(_)
 			| Command::Dap
@@ -514,7 +543,10 @@ impl World {
 		loop {
 			let response = match self.client.hear(until).map_err(|lost| self.lost(lost))? {
 				None => return Ok(None),
-				Some(Heard::Answer { to, response, .. }) => return Ok(Some((Some(to), response))),
+				Some(Heard::Answer { to, response, after }) => {
+					self.answered_after = after;
+					return Ok(Some((Some(to), response)));
+				}
 				Some(Heard::Event(response)) => response
 			};
 			match response {

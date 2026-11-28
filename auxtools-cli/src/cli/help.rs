@@ -531,6 +531,35 @@ Exit codes:
   3  World exited or rebooted."
 	},
 	Page {
+		path: &["repl"],
+		brief: "Debug interactively with gdb-style commands",
+		summary: "Debug a world interactively with gdb-style commands, in one session.",
+		usage: "auxtools [--pid PID] repl [DMB [-D NAME[=VALUE]]... [-- ARGS...]] [OPTIONS]",
+		arguments: "DMB   Launch this compiled world, as 'launch --detach', and attach.
+ARGS  Arguments for DreamDaemon when launching, replacing the defaults.",
+		sections: "Behavior:
+  Keeps one connection open, so breakpoints, watches, the selected frame and
+  value history last for the whole session. Without DMB or --pid, attaches to
+  the only compatible world, lists them when there are several, or starts
+  unattached. Type 'help' at the prompt for commands; gdb's names and
+  abbreviations work (b, c, n, s, bt, p, f, up, finish).
+
+  Execution commands wait until the world stops; Ctrl-C pauses it. Quitting,
+  detaching or losing the session never leaves the world paused: quit and
+  detach resume a pause this session made, and the server resumes a held
+  pause 60 seconds after the last debugger disconnects ('set hold-max').
+
+  The session starts by running ~/.config/auxtools/replrc, and a .auxtoolsrc
+  beside the .dme only in directories added with add-auto-load-safe-path.
+  When stdin is not a terminal, commands are read from it without a prompt.
+
+Exit codes:
+  0  The session ended normally.
+  1  A command failed in batch mode, or the session could not start.
+  2  In batch mode, an execution command waited longer than --timeout.
+  3  In batch mode, the world exited or rebooted during a command."
+	},
+	Page {
 		path: &["profile"],
 		brief: "Profile instruction execution time",
 		summary: "Measure execution time by proc, source line, and instruction.",

@@ -4,6 +4,7 @@ mod standin {
 	pub mod flags;
 	pub mod hold;
 	pub mod partial;
+	pub mod repl;
 	pub mod world;
 
 	pub const SHORTLY: std::time::Duration = std::time::Duration::from_millis(300);

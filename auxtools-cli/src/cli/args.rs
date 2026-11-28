@@ -108,6 +108,7 @@ commands! {
 		"wait" => Wait(Wait), World;
 		"trace" => Trace(Trace), World;
 		"profile" => Profile(Profile), World;
+		"repl" => Repl(Repl), World;
 	}
 	"Source code" {
 		"check" => Check(Check), Local;
@@ -537,6 +538,63 @@ pub struct Trace {
 }
 
 #[derive(Args)]
+pub struct Repl {
+	#[arg(value_name = "DMB", help = "Launch this compiled world and attach to it.")]
+	pub dmb: Option<PathBuf>,
+	#[arg(long, help = "Start in the full-screen text UI.")]
+	pub tui: bool,
+	#[arg(
+		long = "ex",
+		value_name = "COMMAND",
+		help = "Run COMMAND after attaching (also -ex). Repeatable,\nrun in order with -x files."
+	)]
+	pub commands: Vec<String>,
+	#[arg(short = 'x', value_name = "FILE", help = "Run the commands in FILE after attaching. Repeatable.")]
+	pub files: Vec<PathBuf>,
+	#[arg(
+		long,
+		help = "Exit after the -ex and -x commands (also -batch),\nresuming the world if this session paused it."
+	)]
+	pub batch: bool,
+	#[arg(
+		long,
+		value_name = "SECONDS",
+		value_parser = seconds,
+		help = "In batch mode, give up on an execution command after\nSECONDS and exit with code 2 (also -timeout).\n[default: unlimited]"
+	)]
+	pub timeout: Option<Duration>,
+	#[arg(long, help = "Skip ~/.config/auxtools/replrc and trusted .auxtoolsrc files.")]
+	pub nx: bool,
+	#[arg(
+		long,
+		value_name = "FILE",
+		help = "Read source and symbols from this .dme.\n[default: NAME.dme beside the world's NAME.dmb]"
+	)]
+	pub dme: Option<PathBuf>,
+	#[arg(
+		short = 'D',
+		value_name = "NAME[=VALUE]",
+		help = "Define a preprocessor macro. Repeatable. Passed to a\nlaunched world and used when reading symbols."
+	)]
+	pub defines: Vec<String>,
+	#[arg(long, value_name = "N", value_parser = port, help = "Listen on port N (DreamDaemon only). Requires DMB.")]
+	pub port: Option<u16>,
+	#[arg(
+		long,
+		value_name = "PATH",
+		help = "Use the BYOND installation at PATH. Requires DMB.\n[default: BYOND_SYSTEM, then standard install locations]"
+	)]
+	pub byond: Option<PathBuf>,
+	#[arg(
+		long,
+		help = "Stop before world code runs. Requires DMB. Not yet\nsupported by the debug server, so this is refused."
+	)]
+	pub paused: bool,
+	#[arg(last = true, value_name = "ARGS")]
+	pub args: Vec<String>
+}
+
+#[derive(Args)]
 pub struct Profile {
 	#[arg(value_name = "/PATH[#N]")]
 	pub procs: Vec<String>,
@@ -629,7 +687,36 @@ pub fn command() -> clap::Command {
 	help::attach(Cli::command())
 }
 
+const GDB_STYLE: &[(&str, &str)] = &[
+	("-ex", "--ex"),
+	("-batch", "--batch"),
+	("-timeout", "--timeout"),
+	("-tui", "--tui"),
+	("-nx", "--nx")
+];
+
+fn gdb_style(args: &[String]) -> Vec<String> {
+	let Some(at) = args.iter().position(|arg| arg == "repl") else {
+		return args.to_vec();
+	};
+	let mut given = args[..=at].to_vec();
+	let mut rest = args[at + 1..].iter();
+	for arg in rest.by_ref() {
+		if arg == "--" {
+			given.push(arg.clone());
+			break;
+		}
+		given.push(match GDB_STYLE.iter().find(|(gdb, _)| arg == gdb) {
+			Some((_, ours)) => (*ours).to_owned(),
+			None => arg.clone()
+		});
+	}
+	given.extend(rest.cloned());
+	given
+}
+
 pub fn parse(args: &[String]) -> Result<Cli, Unparsed> {
+	let args = &gdb_style(args);
 	let given = std::iter::once("auxtools".to_owned()).chain(args.iter().cloned());
 	let mut command = command();
 	let matches = command
@@ -676,6 +763,15 @@ pub fn rules(command: &Command) -> Result<(), String> {
 			)
 		}
 		Command::Trace(trace) => conflict(trace.by.is_some(), "--by", trace.log.is_some(), "--log"),
+		Command::Repl(repl) => {
+			let launches = repl.dmb.is_some();
+			requires(repl.port.is_some(), "--port", launches, "DMB")?;
+			requires(repl.byond.is_some(), "--byond", launches, "DMB")?;
+			requires(repl.paused, "--paused", launches, "DMB")?;
+			requires(!repl.args.is_empty(), "ARGS", launches, "DMB")?;
+			requires(repl.timeout.is_some(), "--timeout", repl.batch, "--batch")?;
+			conflict(repl.tui, "--tui", repl.batch, "--batch")
+		}
 		_ => Ok(())
 	}
 }

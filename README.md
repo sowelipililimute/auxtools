@@ -78,7 +78,8 @@ stops the world for every session, and any session can resume it.
 The `auxtools` CLI launches, inspects, steps, traces, profiles, and manages local worlds from a
 terminal or script, with `--json` output and configurable timeouts. Editors integrate through
 `auxtools dap`. See [Command-line workflow](docs/cli.md) for the command list, scripting options,
-example session, and exit codes.
+example session, and exit codes. For hands-on debugging, `auxtools repl` is a gdb-style interactive
+session with a full-screen text UI; see [Interactive debugging](docs/repl.md).
 
 ## Instruction profiling
 

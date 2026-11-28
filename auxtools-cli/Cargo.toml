@@ -23,6 +23,8 @@ dmasm = { workspace = true }
 dreammaker = { workspace = true }
 dap-types = { workspace = true }
 interprocess = "=2.4.7"
+reedline = { version = "=0.53.0", features = ["external_printer"] }
+crossterm = "=0.29.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

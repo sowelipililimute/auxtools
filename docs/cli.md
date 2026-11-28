@@ -13,12 +13,17 @@ schema, behavior, and exit codes. Editors integrate with auxtools by running `au
 | --- | --- |
 | World management | `launch`, `list`, `status`, `stop`, `reboot`, `reconnect`, `log` |
 | Inspection | `stack`, `vars`, `eval`, `proc`, `disassemble` |
-| Execution | `pause`, `continue`, `step-over`, `step-in`, `step-out`, `wait` (`pause`, `reload`, `reboot`), `trace`, `profile` |
+| Execution | `pause`, `continue`, `step-over`, `step-in`, `step-out`, `wait` (`pause`, `reload`, `reboot`), `trace`, `profile`, `repl` |
 | Source code | `check` |
 | Integration | `dap`, `help`, `version` (`--version`, `-V`) |
 
 For details on `profile` and `check`, see [Instruction profiling](profiling.md) and
 [Checking for known BYOND bugs](bug-checker.md).
+
+`auxtools repl` is an interactive, gdb-style session that keeps one connection open, so breakpoints,
+watches, frames and value history last across commands; it also has a full-screen text UI. It uses
+the same location, value, hit-count and runtime-filter syntax as the commands below. See
+[Interactive debugging with `auxtools repl`](repl.md).
 
 ## Example session
 
@@ -35,6 +40,18 @@ auxtools log --runtimes --follow
 auxtools wait reload
 auxtools reboot
 auxtools stop
+```
+
+The same session in the REPL:
+
+```text
+$ auxtools repl tgstation.dmb
+(aux tgstation running) break code/game/foo.dm:120
+(aux tgstation running) continue
+(aux tgstation paused) info locals
+(aux tgstation paused) print src.health
+(aux tgstation paused) next
+(aux tgstation paused) quit
 ```
 
 ## Selecting a world

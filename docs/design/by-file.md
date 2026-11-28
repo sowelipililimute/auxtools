@@ -92,6 +92,7 @@ file after adding a note or changing an `## Applies to` list.
 - [Keeping a numbered journal across world reboots](cli/0012-the-journal.md): `spawn`
 - [Exiting quietly when an output pipe closes](cli/0027-closed-output-pipes-end-the-cli-quietly.md): `say!`, `say_part!`, `say`, `run`
 - [Mapping DreamMaker debug file names to local paths](cli/0031-mapping-debug-file-names.md): `Place`, `World::name_in_world`
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `World::with_client`, `World::answered_after`, `said_to`
 
 ### `auxtools-cli/src/cli/check.rs`
 
@@ -110,6 +111,34 @@ file after adding a note or changing an `## Applies to` list.
 ### `auxtools-cli/src/cli/log.rs`
 
 - [Keeping a numbered journal across world reboots](cli/0012-the-journal.md): `journal_end`, `watch_through_reboots`, `reconnect`
+
+### `auxtools-cli/src/cli/repl.rs`
+
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Repl`, `main_loop`, `next_input`, `catch_up`, `say`, `event`
+
+### `auxtools-cli/src/cli/repl/breaks.rs`
+
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `place`, `reapply_all`, `code_changed`
+
+### `auxtools-cli/src/cli/repl/data.rs`
+
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `substitute`, `evaluate`, `wrapped`, `locate`
+
+### `auxtools-cli/src/cli/repl/input.rs`
+
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Input`, `Reader`, `PromptText`, `Printed`, `watch_interrupts`
+
+### `auxtools-cli/src/cli/repl/run.rs`
+
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Expect`, `classify`, `stopped`, `resume`, `wait_stop`
+
+### `auxtools-cli/src/cli/repl/session.rs`
+
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `Forward`, `greet`, `follow_journal`, `leave_world`, `connection_closed`, `reconnected`, `world_event`
+
+### `auxtools-cli/src/cli/repl/world.rs`
+
+- [The REPL's session, event ordering and pause ownership](cli/0035-the-repl-session.md): `cmd_log`
 
 ### `auxtools-cli/src/cli/stop.rs`
 
