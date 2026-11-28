@@ -21,8 +21,12 @@ enforces these compatibility floors with build environment choices and library a
   An import from a redistributable DLL indicates a misconfigured build.
 - `ci/check-windows.sh` checks every built file to verify that it is 32-bit x86, targets Windows 10
   or older, and imports only DLLs from an allowlist: `kernel32.dll`, `ntdll.dll`, `advapi32.dll`,
-  `ws2_32.dll`, `userenv.dll`, `bcrypt.dll`, `bcryptprimitives.dll`, and
-  `api-ms-win-core-synch-l1-2-0.dll`.
+  `ws2_32.dll`, `userenv.dll`, `bcrypt.dll`, `bcryptprimitives.dll`,
+  `api-ms-win-core-synch-l1-2-0.dll`, and `user32.dll`.
+- `auxtools.exe` imports `user32.dll` because crossterm, which the REPL's line editor and text UI
+  use, calls `GetForegroundWindow`, `GetKeyboardLayout`, and `ToUnicodeEx` to translate key presses
+  on Windows. BYOND needs it too: `dd.exe`, `dreamdaemon.exe`, and `byondcore.dll` all import
+  `user32.dll` (checked on BYOND 516.1689), so every system that runs a world has it.
 - The Windows test job (`test-windows`), which runs during a release, runs on `windows-2022`
   (Windows Server 2022, which is of the Windows 10 generation).
 
