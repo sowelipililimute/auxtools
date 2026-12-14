@@ -236,12 +236,19 @@ impl Repl {
 		} else {
 			self.list_place(args)?
 		};
-		use auxtools_cli::client::ops::Operations;
+		use auxtools_cli::client::ops::{Operations, Unplaced};
 		let world = self.world()?;
-		let named = world.name_in_world(&file)?;
+		let place = format!("{}:{}", file, line);
+		let named = world.name_in_world(&file, &place).map_err(|crate::cli::Failure(code, why)| {
+			crate::cli::Failure(code, why.replacen(&format!("cannot set breakpoint at {}", place), &place, 1))
+		})?;
 		let found = world.locate(&named, line)?;
 		if found.is_empty() {
-			self.say(&format!("Line {} of \"{}\" has no code.", line, file));
+			let text = match world.unplaced(&named) {
+				Unplaced::Ambiguous(files) => format!("{}.", crate::adapter::ambiguous_text(&named, &files)),
+				_ => format!("Line {} of \"{}\" has no code.", line, file)
+			};
+			self.say(&text);
 			return Ok(());
 		}
 		for at in found {
@@ -250,7 +257,7 @@ impl Repl {
 				line,
 				file,
 				proc_name(&at.proc),
-				at.offset
+				at.offset_words
 			));
 		}
 		Ok(())
@@ -274,9 +281,9 @@ impl Repl {
 			dme.map_or_else(|| "no .dme found".to_owned(), |dme| dme.display().to_string())
 		));
 		if self.attached.is_some() {
-			let has_lines = {
-				use auxtools_cli::client::ops::Operations;
-				self.world()?.has_lines()
+			let has_lines = match self.ask(Request::Files) {
+				Ok(Response::Files { files }) => files.iter().any(|file| file != HELPER_FILE),
+				_ => true
 			};
 			self.say(if has_lines {
 				"The world has line information (#define DEBUG)."
@@ -324,14 +331,14 @@ impl Repl {
 		}
 		let (code, proc, current) = if args.is_empty() {
 			let frame = self.selected_frame()?;
-			(frame.code, frame.instruction.proc.clone(), Some(frame.instruction.offset))
+			(frame.code, frame.instruction.proc.clone(), Some(frame.instruction.offset_words))
 		} else {
 			let info = self.find(args)?;
 			let current = self
 				.selected_frame()
 				.ok()
 				.filter(|frame| frame.instruction.proc == info.proc)
-				.map(|frame| frame.instruction.offset);
+				.map(|frame| frame.instruction.offset_words);
 			(info.code, info.proc, current)
 		};
 		let disassembly = match self.ask(Request::Disassemble { code })? {
@@ -357,7 +364,11 @@ impl Repl {
 					.unwrap_or_default();
 				self.say(&format!("{}\t{}", self.paint(Tone::Dim, &number.to_string()), text));
 			}
-			let marker = if current == Some(u32::from(instruction.offset)) { "=> " } else { "   " };
+			let marker = if current == Some(u32::from(instruction.offset_words)) {
+				"=> "
+			} else {
+				"   "
+			};
 			let text = if instruction.text.is_empty() {
 				disassembly
 					.error
@@ -366,7 +377,10 @@ impl Repl {
 			} else {
 				instruction.text.clone()
 			};
-			self.say(&format!("{}0x{:04x} <+{}>:\t{}", marker, instruction.offset, instruction.offset, text));
+			self.say(&format!(
+				"{}0x{:04x} <+{}>:\t{}",
+				marker, instruction.offset_words, instruction.offset_words, text
+			));
 		}
 		self.say("End of bytecode dump.");
 		Ok(())

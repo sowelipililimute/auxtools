@@ -250,16 +250,12 @@ pub(super) fn interruptible() {
 
 #[cfg(windows)]
 pub(super) fn interruptible() {
-	#[link(name = "kernel32")]
-	extern "system" {
-		fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
-	}
 	unsafe extern "system" fn interrupted(_: u32) -> i32 {
 		INTERRUPTED.store(true, Ordering::SeqCst);
 		1
 	}
 	unsafe {
-		SetConsoleCtrlHandler(Some(interrupted), 1);
+		winapi::um::consoleapi::SetConsoleCtrlHandler(Some(interrupted), 1);
 	}
 }
 

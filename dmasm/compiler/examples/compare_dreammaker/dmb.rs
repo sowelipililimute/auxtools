@@ -71,7 +71,9 @@ pub struct Instance {
     pub init: Option<u32>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Dmb {
+    pub major: u32,
     strings: Vec<Vec<u8>>,
     type_names: Vec<u32>,
     type_parents: Vec<Option<u32>>,
@@ -87,6 +89,10 @@ pub struct Dmb {
 }
 
 impl Dmb {
+    pub fn has_caller_and_callee(&self) -> bool {
+        self.major >= 516
+    }
+
     pub fn load(data: &[u8]) -> Result<Dmb> {
         let (major, lhs, body) = header_lines(data)?;
         let mut r = Reader {
@@ -115,6 +121,7 @@ impl Dmb {
 
         let type_count = r.word()?;
         let mut dmb = Dmb {
+            major,
             strings: vec![],
             type_names: vec![],
             type_parents: vec![],
@@ -137,7 +144,7 @@ impl Dmb {
 
         for _ in 0..r.word()? {
             dmb.mob_types.push(r.word()?);
-            r.object()?;
+            let _key = r.object()?;
             if r.u8()? >= 0x80 {
                 r.take(6)?;
             }
@@ -157,8 +164,8 @@ impl Dmb {
         for _ in 0..r.word()? {
             let path = r.object()?;
             let name = r.object()?;
-            r.object()?;
-            r.object()?;
+            let _desc = r.object()?;
+            let _category = r.object()?;
             r.take(2)?;
             if r.u8()? & 0x80 != 0 {
                 r.take(5)?;
@@ -243,17 +250,19 @@ impl Dmb {
         };
         let mut names: HashMap<u32, Vec<String>> = HashMap::new();
         let mut pos = 0;
-        while pos + 4 <= rsc.len() {
+        while pos + 5 <= rsc.len() {
             let len = u32::from_le_bytes(rsc[pos..pos + 4].try_into().unwrap()) as usize;
             let entry = &rsc[pos + 4..(pos + 5 + len).min(rsc.len())];
             pos += 5 + len;
-            if entry.len() < 18 {
+            if entry.len() < 19 || entry[0] == 0 {
                 continue;
             }
             let crc = u32::from_le_bytes(entry[2..6].try_into().unwrap());
             if let Some(end) = entry[18..].iter().position(|&b| b == 0) {
                 let name = String::from_utf8_lossy(&entry[18..18 + end]).into_owned();
-                names.entry(crc).or_default().push(name);
+                if !name.is_empty() {
+                    names.entry(crc).or_default().push(name);
+                }
             }
         }
         self.resource_names = crcs
@@ -274,6 +283,17 @@ impl Dmb {
             .iter()
             .find(|(_, i)| *i == id)
             .map(|(n, _)| n.as_str())
+    }
+}
+
+#[cfg(test)]
+impl Dmb {
+    pub fn with_strings(strings: Vec<Vec<u8>>) -> Self {
+        Self {
+            major: 516,
+            strings,
+            ..Self::default()
+        }
     }
 }
 

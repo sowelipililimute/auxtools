@@ -41,7 +41,7 @@ pub fn set_port(port: u16) {
 
 pub fn event_sent() {
 	EVENTS.store(true, Ordering::SeqCst);
-	auxtools::instruction_hook::hear_all();
+	auxtools::internals::instruction_hook::hear_all();
 }
 
 pub fn events_pending() -> bool {
@@ -89,7 +89,7 @@ fn watch() {
 			quiet_since = Instant::now();
 			continue;
 		}
-		auxtools::instruction_hook::hear_all();
+		auxtools::internals::instruction_hook::hear_all();
 		if quiet_since.elapsed() < PATIENCE {
 			continue;
 		}
@@ -100,7 +100,7 @@ fn watch() {
 			connection = TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok();
 			if connection.is_some() {
 				WOKE.store(true, Ordering::SeqCst);
-				auxtools::instruction_hook::hear_all();
+				auxtools::internals::instruction_hook::hear_all();
 			}
 		}
 		quiet_since = Instant::now();

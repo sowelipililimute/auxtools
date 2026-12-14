@@ -29,7 +29,7 @@ fn at(path: &str, offset: u32) -> InstructionRef {
 			path: path.to_owned(),
 			override_id: 0
 		},
-		offset
+		offset_words: offset
 	}
 }
 
@@ -66,7 +66,7 @@ fn answers(dmb: &Path, state: State) -> Answers {
 			Request::Uptime => Response::Uptime {
 				loaded: 0,
 				up: 1.0,
-				world_time: 10.0,
+				world_time_ds: 10.0,
 				loads: state.loads.load(Ordering::SeqCst).max(1),
 				last_reload: None,
 				started: true
@@ -237,8 +237,11 @@ fn a_batch_session_stops_prints_and_resumes_the_world_it_paused() {
 	let mut lines = Lines::of(&mut child);
 	wait_request(&world, "BreakpointSet");
 	let claim = claim_of(&world);
-	*state.paused.lock().unwrap() = Some(stop(vec![claim]));
+	// 'continue' asks for Status first and prints this once the world is
+	// running, so the stop below comes after it. Pausing earlier would race
+	// that Status request.
 	lines.wait("Continuing.");
+	*state.paused.lock().unwrap() = Some(stop(vec![claim]));
 	world.event(Response::BreakpointHit(stop(vec![claim])));
 	let status = child.wait().unwrap();
 	let printed = lines.rest();

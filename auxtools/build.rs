@@ -1,7 +1,16 @@
 fn main() {
+	println!("cargo:rerun-if-env-changed=DOCS_RS");
+	if std::env::var_os("CARGO_FEATURE_INTERNALS").is_some() {
+		let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
+		println!("cargo:include={manifest_dir}/src");
+	}
+	if std::env::var_os("DOCS_RS").is_some() {
+		return;
+	}
 	println!("cargo:rerun-if-changed=src/hooks.cpp");
 	println!("cargo:rerun-if-changed=src/hooks.h");
 	println!("cargo:rerun-if-changed=src/raw_types/funcs.cpp");
+	println!("cargo:rerun-if-changed=src/raw_types/funcs.h");
 	println!("cargo:rerun-if-changed=src/instruction_hook");
 
 	cc::Build::new()

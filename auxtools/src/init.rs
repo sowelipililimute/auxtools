@@ -1,65 +1,66 @@
-use crate::inventory;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::Byond;
 
 #[derive(PartialEq, Clone, Copy)]
+#[repr(u8)]
 pub enum InitLevel {
 	Full,
 	Partial,
 	None
 }
 
-pub static mut REQUIRED_INIT: InitLevel = InitLevel::Full;
+static REQUIRED_INIT: AtomicU8 = AtomicU8::new(InitLevel::Full as u8);
 
 pub fn get_init_level() -> InitLevel {
-	unsafe { REQUIRED_INIT }
+	match REQUIRED_INIT.load(Ordering::Relaxed) {
+		0 => InitLevel::Full,
+		1 => InitLevel::Partial,
+		_ => InitLevel::None
+	}
 }
 
 pub fn set_init_level(level: InitLevel) {
-	unsafe { REQUIRED_INIT = level }
+	REQUIRED_INIT.store(level as u8, Ordering::Relaxed);
 }
 
-pub type InitFunc = fn() -> Result<(), String>;
+pub struct LibraryInitFunc(pub fn(Byond) -> Result<(), String>);
 
-#[doc(hidden)]
-pub struct FullInitFunc(pub InitFunc);
+pub struct WorldInitFunc(pub fn(Byond) -> Result<(), String>);
 
-#[doc(hidden)]
-pub struct PartialInitFunc(pub InitFunc);
+pub struct WorldShutdownFunc(pub fn(Byond));
 
-#[doc(hidden)]
-pub struct PartialShutdownFunc(pub fn());
+pub struct LibraryShutdownFunc(pub fn(Byond));
 
-#[doc(hidden)]
-pub struct FullShutdownFunc(pub fn());
+inventory::collect!(LibraryInitFunc);
+inventory::collect!(WorldInitFunc);
+inventory::collect!(WorldShutdownFunc);
+inventory::collect!(LibraryShutdownFunc);
 
-inventory::collect!(FullInitFunc);
-inventory::collect!(PartialInitFunc);
-inventory::collect!(PartialShutdownFunc);
-inventory::collect!(FullShutdownFunc);
-
-pub fn run_full_init() -> Result<(), String> {
-	for func in inventory::iter::<FullInitFunc> {
-		func.0()?;
+pub fn run_library_init(byond: Byond) -> Result<(), String> {
+	for func in inventory::iter::<LibraryInitFunc> {
+		func.0(byond)?;
 	}
 
 	Ok(())
 }
 
-pub fn run_partial_init() -> Result<(), String> {
-	for func in inventory::iter::<PartialInitFunc> {
-		func.0()?;
+pub fn run_world_init(byond: Byond) -> Result<(), String> {
+	for func in inventory::iter::<WorldInitFunc> {
+		func.0(byond)?;
 	}
 
 	Ok(())
 }
 
-pub fn run_partial_shutdown() {
-	for func in inventory::iter::<PartialShutdownFunc> {
-		let _ = crate::guard(func.0);
+pub fn run_world_shutdown(byond: Byond) {
+	for func in inventory::iter::<WorldShutdownFunc> {
+		let _ = crate::catch_panic(|| func.0(byond));
 	}
 }
 
-pub fn run_full_shutdown() {
-	for func in inventory::iter::<FullShutdownFunc> {
-		let _ = crate::guard(func.0);
+pub fn run_library_shutdown(byond: Byond) {
+	for func in inventory::iter::<LibraryShutdownFunc> {
+		let _ = crate::catch_panic(|| func.0(byond));
 	}
 }

@@ -42,7 +42,7 @@ impl Repl {
 		if let Response::Uptime {
 			loaded,
 			up,
-			world_time,
+			world_time_ds: world_time,
 			loads,
 			last_reload,
 			..

@@ -27,14 +27,13 @@ Examples of issues `auxtools check` catches include:
 - `||=` and `&&=` bugs on `?.` chains
 - `pick()` ending in a zero weight before `516.1689`
 
-See the [proc compiler reference](dmasm-compiler.md#warnings) for the full list. Static checking
-cannot catch bugs that appear only at runtime.
+See the [proc compiler reference](dmasm-compiler.md#warnings) for the full list.
 
 ## Output and exit codes
 
-Text output prints each finding as `FILE:LINE: PROC: diagnostic` (or `FILE: PROC: diagnostic` when
-no line number is available). `--json` emits `{byond, procs, found, not_checked, parse_errors}`,
-where each entry in `found` carries a stable diagnostic `id`.
+Text output prints each finding as `FILE:LINE: PROC: diagnostic`. `--json` emits
+`{byond, procs, found, not_checked, parse_errors}`, where each entry in `found` carries a stable
+diagnostic `id`.
 
 Exit code `0` means no bugs were found, `5` means one or more bugs were found, and `1` means the
 project could not be read. Parse errors and procs that dmasm cannot compile are listed as unchecked

@@ -1,26 +1,23 @@
 # Handling Windows named pipe behavior in test helpers
 
-Test helpers that communicate over Windows named pipes work around three behaviors specific to
-named pipes on Windows: a pipe server can miss a client that disconnects before being accepted,
-switching a pipe to nonblocking mode can fail with `ERROR_PIPE_BUSY` after data has been written to
-it, and a nonblocking pipe returns zero bytes both when empty and when closed.
+Test helpers and fake servers that use Windows named pipes work around four Windows pipe behaviors:
 
-Each helper handles the corresponding quirk directly:
-
-- **Waking the listener on drop.** `StandIn`'s `Drop` implementation wakes its listener thread by
-  connecting to it so the thread observes the stop flag. Because one connection can be missed if the
-  client disconnects before the server accepts it, `Drop` retries connecting every 20 ms for up to
-  10 seconds until the thread exits.
-- **Enabling nonblocking mode before writing.** The stand-in world in the support crate calls
-  `set_nonblocking` on its stream before writing its hello message, allowing the test to close the
-  stream during a nonblocking read. Writing the hello before `set_nonblocking` causes intermittent
-  failures on Windows.
-- **Handling zero-byte reads.** On Windows, the stand-in's reader thread treats a zero-byte read as
-  "nothing yet", sleeps briefly, and reads again until the test closes the connection. Treating a
-  zero-byte read as the end of the stream on Windows ends the stand-in's connection while the
-  launcher is still talking to it. On other platforms, a zero-byte read ends the loop.
+- A pipe server can miss a client that disconnects before being accepted, so `launcher_test`'s
+  `StandIn` wakes its listener on drop by connecting to it and retrying (bounded) until the listener
+  thread ends, rather than connecting once.
+- Switching a pipe to nonblocking mode can fail with `ERROR_PIPE_BUSY` once data has been written to
+  it. The support crate's stand-in (`World::serve`) calls `set_nonblocking` before writing its
+  hello, because writing the hello first causes intermittent failures on Windows.
+- A nonblocking pipe returns zero bytes both when empty and when closed. On Windows, the stand-in's
+  reader treats a zero-byte read as "nothing yet" and reads again until the test closes the
+  connection. Treating it as end of stream ends the connection while the launcher is still talking.
+- On Windows, the client's end of a named pipe closes only after the server has read the client's
+  last request. The debug library reads every request, so the fake servers in `local.rs`'s unit
+  tests read every request too. `chatty`, which sends events nonstop, reads on a separate thread
+  while writing so a client's pipe closes the same way it does with a real world.
 
 ## Applies to
 
 - `tests/launcher_test/src/main.rs`: `Drop` for `StandIn`
-- `tests/support/src/standin.rs`: connection setup and reader thread
+- `tests/support/src/standin.rs`: `World::serve`
+- `auxtools-cli/src/local.rs`: `chatty` and the other fake servers in the `tests` module

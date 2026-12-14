@@ -1,34 +1,26 @@
 # Joining threads and skipping the pipe linger thread under Wine
 
-Under Wine, a process can hang or crash while exiting if one of its threads is starting or ending at
-the same moment. The launcher's connection code avoids this race across the three places where it
-uses threads, so a command that exits immediately after talking to a world finishes cleanly under
-Wine.
+Under Wine, a process can hang or crash while exiting if one of its threads starts or ends at that
+moment. The launcher joins its connection threads before exiting, joins probe workers once they
+have answered, and suppresses the pipe linger thread so commands that exit right after talking to a
+world finish cleanly.
 
 ## Connection and probe threads
 
-- **Client reader thread:** A client's reader thread ends when the world replies to `Disconnect`.
-  `Client::close` hangs up the connection and joins the reader thread before returning.
-- **Named pipe linger thread:** Dropping a named pipe that was written to normally starts the
-  `interprocess` crate's linger thread, which waits for the other end to read what was sent. Hanging
-  up a named pipe marks it as flushed (`skip_linger`), so dropping it starts no linger thread. The
-  world can still read what was sent after this end closes.
-- **World-list probe workers:** Listing worlds probes each world on a worker thread. Probe workers
-  are joined once they answer (`Probe::finished_by`). A worker that does not answer by the deadline
-  is left running, and its world is listed as not responding. Leaving that worker alive at exit is
-  accepted because it happens only for an unresponsive world.
+- `Client::close` hangs up and joins the client reader thread before returning.
+- Dropping a named pipe that was written to starts the `interprocess` crate's linger thread, which
+  waits for the other end to read. Hanging up marks the pipe as flushed (`skip_linger`), so no
+  linger thread starts, and the world can still read what was sent.
+- World-list probe workers are joined when they answer (`Probe::finished_by`). A worker whose world
+  does not answer by the deadline is left running at exit, and that world is listed as not
+  responding. This limit is accepted because it happens only for an unresponsive world.
 
-## Verifying thread exit in tests
+## Counting live threads in tests
 
-Tests verify that hello and probe threads have exited by counting threads by name in
-`/proc/self/task`. Only Linux exposes this listing, and on other platforms the count is `0`.
-
-A thread that has already been joined can still appear in `/proc/self/task` for a short time,
-because the kernel wakes the joining thread before finishing the joined thread's exit and removing
-it from the list. Such a thread has `PF_EXITING` (`0x4`) set in the flags of its `stat` file (the
-ninth field), so the counter excludes entries with that flag. Counting `/proc/self/task` entries
-alone would report a joined thread as still running and cause tests such as
-`a_listing_returns_after_its_probes_end` (which check immediately after a listing) to fail
+On Linux, a joined thread can still appear in `/proc/self/task` briefly because the kernel wakes the
+joiner before finishing the joined thread's exit. Such a thread has `PF_EXITING` set in its `stat`
+flags (the ninth field), so `threads_named` skips those entries. Counting entries alone would report
+a joined thread as still running and cause tests that check right after a listing to fail
 intermittently.
 
 ## Applies to

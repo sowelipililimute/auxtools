@@ -1,8 +1,8 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::BTreeMap};
 
 use crate::{
 	raw_types::{funcs, procs},
-	Proc, StringRef, Value
+	Byond, ByondStatic, Proc, StringRef, Value
 };
 
 #[derive(Clone)]
@@ -11,8 +11,12 @@ struct Names {
 	parameters: Vec<String>
 }
 
-thread_local! {
-	static LOCAL_NAMES: RefCell<HashMap<(procs::ProcId, usize), Names>> = RefCell::new(HashMap::new());
+type NamesByCode = BTreeMap<(procs::ProcId, usize), Names>;
+
+static LOCAL_NAMES: ByondStatic<RefCell<NamesByCode>> = ByondStatic::new(RefCell::new(BTreeMap::new()));
+
+fn with_names<R>(byond: Byond, work: impl FnOnce(&mut NamesByCode) -> R) -> Option<R> {
+	LOCAL_NAMES.get(byond).try_borrow_mut().ok().map(|mut names| work(&mut names))
 }
 
 /// Records local variable names for frames of `proc` executing the bytecode
@@ -24,35 +28,38 @@ thread_local! {
 /// over BYOND's proc table.
 ///
 /// Calling this again for the same proc and address replaces the previous
-/// record. Records are stored per thread (use on BYOND's thread) and cleared at
-/// shutdown. `bytecode` is used only as a lookup key and is never dereferenced.
+/// record. Records are cleared at shutdown. `bytecode` is used only as a
+/// lookup key and is never dereferenced.
 pub fn set_local_names(proc: &Proc, bytecode: *const u32, names: Vec<String>) {
 	let names = Names {
 		locals: names,
 		parameters: proc.parameter_names().into_iter().map(String::from).collect()
 	};
-	LOCAL_NAMES.with(|map| map.borrow_mut().insert((proc.id, bytecode as usize), names));
+	with_names(proc.byond(), |map| map.insert((proc.id(), bytecode as usize), names));
 }
 
 pub fn has_local_names(proc: &Proc, bytecode: *const u32) -> bool {
-	LOCAL_NAMES.with(|map| map.borrow().contains_key(&(proc.id, bytecode as usize)))
+	with_names(proc.byond(), |map| map.contains_key(&(proc.id(), bytecode as usize))).unwrap_or(false)
 }
 
 pub fn local_names_for(proc: &Proc, bytecode: *const u32) -> Vec<String> {
-	LOCAL_NAMES
-		.with(|map| map.borrow().get(&(proc.id, bytecode as usize)).map(|names| names.locals.clone()))
-		.unwrap_or_else(|| proc.local_names().into_iter().map(String::from).collect())
+	with_names(proc.byond(), |map| {
+		map.get(&(proc.id(), bytecode as usize)).map(|names| names.locals.clone())
+	})
+	.flatten()
+	.unwrap_or_else(|| proc.local_names().into_iter().map(String::from).collect())
 }
 
 pub fn parameter_names_for(proc: &Proc, bytecode: *const u32) -> Vec<String> {
-	LOCAL_NAMES
-		.with(|map| map.borrow().get(&(proc.id, bytecode as usize)).map(|names| names.parameters.clone()))
-		.unwrap_or_else(|| proc.parameter_names().into_iter().map(String::from).collect())
+	with_names(proc.byond(), |map| {
+		map.get(&(proc.id(), bytecode as usize)).map(|names| names.parameters.clone())
+	})
+	.flatten()
+	.unwrap_or_else(|| proc.parameter_names().into_iter().map(String::from).collect())
 }
 
-pub(crate) fn copy_local_names(from: *const u32, to: *const u32, procs: impl Fn(procs::ProcId) -> bool) {
-	LOCAL_NAMES.with(|map| {
-		let mut map = map.borrow_mut();
+pub(crate) fn copy_local_names(byond: Byond, from: *const u32, to: *const u32, procs: impl Fn(procs::ProcId) -> bool) {
+	with_names(byond, |map| {
 		let copied: Vec<_> = map
 			.iter()
 			.filter(|((proc, at), _)| *at == from as usize && procs(*proc))
@@ -62,8 +69,8 @@ pub(crate) fn copy_local_names(from: *const u32, to: *const u32, procs: impl Fn(
 	});
 }
 
-pub(crate) fn clear_local_names() {
-	LOCAL_NAMES.with(|map| map.borrow_mut().clear());
+pub(crate) fn clear_local_names(byond: Byond) {
+	with_names(byond, BTreeMap::clear);
 }
 
 /// A snapshot of a single DM call stack frame captured when reading
@@ -95,11 +102,6 @@ pub struct StackFrame {
 /// Snapshots of the active DM call stack (`active`) and every sleeping proc's
 /// stack (`suspended`), each ordered with the innermost frame first.
 ///
-/// The constructors and inspection methods (`new`, `active`, `suspended`,
-/// `suspended_first`, and `suspended_instances`) read BYOND's internal frame
-/// structures directly. Call them only on BYOND's thread after the library's
-/// first initialization, because the underlying pointers are null before then.
-///
 /// `suspended_first(limit)` reads at most `limit` sleeping procs in BYOND's
 /// queue order. Raw pointers returned by `suspended_instances` remain valid
 /// only until DM code runs again.
@@ -109,15 +111,15 @@ pub struct CallStacks {
 }
 
 impl StackFrame {
-	unsafe fn from_context(context: *mut procs::ExecutionContext) -> StackFrame {
+	unsafe fn from_context(byond: Byond, context: *mut procs::ExecutionContext) -> Option<StackFrame> {
 		let instance = *(*context).proc_instance();
 
-		let proc = Proc::from_id((*instance).proc).unwrap();
+		let proc = Proc::from_id(byond, (*instance).proc)?;
 		let offset = *(*context).bytecode_offset();
 		let bytecode = *(*context).bytecode();
-		let interned = |names: &[String]| names.iter().map(|name| StringRef::new(name).ok()).collect::<Vec<_>>();
-		let names = LOCAL_NAMES
-			.with(|map| (map.borrow().get(&(proc.id, bytecode as usize))).map(|names| (interned(&names.parameters), interned(&names.locals))));
+		let recorded = with_names(byond, |map| map.get(&(proc.id(), bytecode as usize)).cloned()).flatten();
+		let interned = |names: &[String]| names.iter().map(|name| byond.string_ref(name).ok()).collect::<Vec<_>>();
+		let names = recorded.map(|names| (interned(&names.parameters), interned(&names.locals)));
 		let (param_names, local_names) = names.unwrap_or_else(|| {
 			(
 				proc.parameter_names().into_iter().map(Some).collect(),
@@ -125,35 +127,35 @@ impl StackFrame {
 			)
 		});
 
-		let usr = Value::from_raw((*instance).usr);
-		let src = Value::from_raw((*instance).src);
-		let dot = Value::from_raw(*(*context).dot());
+		let usr = Value::from_raw_borrowed((*instance).usr);
+		let src = Value::from_raw_borrowed((*instance).src);
+		let dot = Value::from_raw_borrowed(*(*context).dot());
 
 		let args = (0..(*instance).args_count())
 			.map(|i| {
 				let name = param_names.get(i as usize).cloned().flatten();
-				(name, Value::from_raw(*((*instance).args()).add(i as usize)))
+				(name, Value::from_raw_borrowed(*((*instance).args()).add(i as usize)))
 			})
 			.collect();
 
 		let locals = (0..*(*context).locals_count())
 			.map(|i| {
 				let name = match local_names.get(i as usize) {
-					Some(Some(name)) => name.clone(),
-					_ => StringRef::new(&format!("<local {}>", i)).unwrap()
+					Some(Some(name)) => Some(name.clone()),
+					_ => byond.string_ref(format!("<local {}>", i)).ok()
 				};
-				(name, Value::from_raw(*(*(*context).locals()).add(i as usize)))
+				Some((name?, Value::from_raw_borrowed(*(*(*context).locals()).add(i as usize))))
 			})
-			.collect();
+			.collect::<Option<_>>()?;
 
 		let mut file_name = None;
 		let mut line_number = None;
-		if (*context).filename().valid() {
+		if (*context).filename().is_valid() {
 			file_name = Some(StringRef::from_id(*(*context).filename()));
 			line_number = Some(*(*context).line());
 		}
 
-		StackFrame {
+		Some(StackFrame {
 			context,
 			instance,
 			proc,
@@ -165,7 +167,7 @@ impl StackFrame {
 			locals,
 			file_name,
 			line_number
-		}
+		})
 	}
 }
 
@@ -174,34 +176,27 @@ enum CallStackKind {
 	Suspended
 }
 
-impl Default for CallStacks {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
 impl CallStacks {
-	pub fn new() -> CallStacks {
+	pub fn new(byond: Byond) -> CallStacks {
 		CallStacks {
-			active: Self::active(),
-			suspended: Self::suspended()
+			active: Self::active(byond),
+			suspended: Self::suspended(byond)
 		}
 	}
 
 	/// Returns the currently running proc's call stack, with the innermost
 	/// frame first.
 	///
-	/// Returns an empty `Vec` if no proc is running. Call on BYOND's thread
-	/// after the library's first initialization.
-	pub fn active() -> Vec<StackFrame> {
-		unsafe { CallStacks::from_context(*funcs::CURRENT_EXECUTION_CONTEXT, CallStackKind::Active) }
+	/// Returns an empty `Vec` if no proc is running.
+	pub fn active(byond: Byond) -> Vec<StackFrame> {
+		unsafe { CallStacks::from_context(byond, *funcs::CURRENT_EXECUTION_CONTEXT, CallStackKind::Active) }
 	}
 
-	pub fn suspended() -> Vec<Vec<StackFrame>> {
-		Self::suspended_first(usize::MAX)
+	pub fn suspended(byond: Byond) -> Vec<Vec<StackFrame>> {
+		Self::suspended_first(byond, usize::MAX)
 	}
 
-	pub fn suspended_first(limit: usize) -> Vec<Vec<StackFrame>> {
+	pub fn suspended_first(byond: Byond, limit: usize) -> Vec<Vec<StackFrame>> {
 		let mut suspended = vec![];
 
 		unsafe {
@@ -209,31 +204,27 @@ impl CallStacks {
 			for x in funcs::suspended_range().take(limit) {
 				let instance = *buffer.add(x);
 				let context = (*instance).context;
-				suspended.push(CallStacks::from_context(context, CallStackKind::Suspended));
+				suspended.push(CallStacks::from_context(byond, context, CallStackKind::Suspended));
 			}
 		}
 
 		suspended
 	}
 
-	pub fn suspended_instances() -> Vec<*mut procs::ProcInstance> {
+	pub fn suspended_instances(_: Byond) -> Vec<*mut procs::ProcInstance> {
 		unsafe {
 			let buffer = (*funcs::SUSPENDED_PROCS_BUFFER).buffer;
 			funcs::suspended_range().map(|x| *buffer.add(x)).collect()
 		}
 	}
 
-	fn from_context(mut context: *mut procs::ExecutionContext, kind: CallStackKind) -> Vec<StackFrame> {
+	fn from_context(byond: Byond, mut context: *mut procs::ExecutionContext, kind: CallStackKind) -> Vec<StackFrame> {
 		let mut frames = vec![];
 
-		loop {
-			if context.is_null() {
-				break;
-			}
-
+		while !context.is_null() {
 			unsafe {
-				frames.push(StackFrame::from_context(context));
-				context = *(*context).parent_context();
+				frames.extend(StackFrame::from_context(byond, context));
+				context = *(*context).next_context();
 			}
 		}
 

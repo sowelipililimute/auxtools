@@ -24,6 +24,7 @@ fn compile_for(byond: ByondVersion, code: &str) -> Result<String, String> {
         .unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::for_build(&tree, byond),
         ty: tree.root(),
         name: "f",
         value,
@@ -165,18 +166,42 @@ fn tan_folds_as_each_build_does() {
 
 #[test]
 fn a_colour_left_to_run_keeps_a_null_alpha_as_0() {
-    let code = ret(B515_1637, "rgb(10, 20, 50, null, COLORSPACE_HSL)");
-    assert!(code.ends_with("PushInt 0\nPushInt 2\nRgbEx"), "{}", code);
-    let code = ret(B515_1637, "rgb(a, 20, 50, null, COLORSPACE_HSL)");
-    assert!(code.ends_with("GetVar null\nPushInt 2\nRgbEx"), "{}", code);
-    assert_eq!(
-        ret(B516_1688, "rgb(10, 20, 50, null, COLORSPACE_HSL)"),
-        "PushVal \"#996f6600\""
-    );
+    for byond in [B515_1637, ByondVersion::new(515, 1643)] {
+        assert_eq!(
+            ret(byond, "rgb(10, 20, 50, null, COLORSPACE_HSL)"),
+            "PushVal \"#996e6600\""
+        );
+    }
+    for byond in [ByondVersion::new(515, 1644), B515_1647, B516_1688] {
+        assert_eq!(
+            ret(byond, "rgb(10, 20, 50, null, COLORSPACE_HSL)"),
+            "PushVal \"#996f6600\""
+        );
+    }
+    for byond in [B515_1637, ByondVersion::new(515, 1644), B516_1688] {
+        let code = ret(byond, "rgb(10, 20, 50, null, 4)");
+        assert!(code.ends_with("PushInt 0\nPushInt 4\nRgbEx"), "{}", code);
+        let code = ret(byond, "rgb(10, 20, 50, \"x\", 1.5)");
+        assert!(code.ends_with("PushInt 0\nPushVal 1.5\nRgbEx"), "{}", code);
+        let code = ret(byond, "rgb(a, 20, 50, null, COLORSPACE_HSL)");
+        assert!(code.ends_with("GetVar null\nPushInt 2\nRgbEx"), "{}", code);
+        let code = ret(byond, "rgb(a, 20, 50, \"x\", COLORSPACE_HSL)");
+        assert!(
+            code.ends_with("PushVal \"x\"\nPushInt 2\nRgbEx"),
+            "{}",
+            code
+        );
+        let code = ret(byond, "rgb(10, 20, 50, null, a)");
+        assert!(
+            code.ends_with("GetVar null\nGetVar arg(0)\nRgbEx"),
+            "{}",
+            code
+        );
+    }
 }
 
 #[track_caller]
-fn pushed_number(byond: ByondVersion, expr: &str) -> f32 {
+fn returned_nodes(byond: ByondVersion, expr: &str) -> Vec<dmasm_bytecode::Node> {
     let ctx = dreammaker::Context::default();
     byond.read_as(&ctx);
     let code = format!("/proc/f(a)\n\treturn {expr}\n");
@@ -195,6 +220,7 @@ fn pushed_number(byond: ByondVersion, expr: &str) -> f32 {
         .unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::for_build(&tree, byond),
         ty: tree.root(),
         name: "f",
         value,
@@ -204,9 +230,12 @@ fn pushed_number(byond: ByondVersion, expr: &str) -> f32 {
         byond,
         file_names: None,
     };
-    let compiled = compile_proc(&source).unwrap();
-    compiled
-        .nodes
+    compile_proc(&source).unwrap().nodes
+}
+
+#[track_caller]
+fn pushed_number(byond: ByondVersion, expr: &str) -> f32 {
+    returned_nodes(byond, expr)
         .iter()
         .find_map(|node| match node {
             dmasm_bytecode::Node::Instruction(
@@ -305,6 +334,47 @@ fn a_colour_or_style_macro_again_ends_it() {
 }
 
 #[test]
+fn a_macro_that_ends_a_colour_drops_greens_code_byte_before_it() {
+    let bytes = |t: &str| {
+        returned_nodes(B516_1688, &format!("\"{t}\""))
+            .into_iter()
+            .find_map(|node| match node {
+                dmasm_bytecode::Node::Instruction(
+                    dmasm_bytecode::Instruction::PushVal(dmasm_bytecode::Value::DMString(s)),
+                    _,
+                ) => Some(s.0),
+                _ => None,
+            })
+            .expect("a string is pushed")
+    };
+    assert_eq!(bytes(r"\green \red x"), b"\xFF\xFF\x1F x");
+    assert_eq!(bytes(r"\green \green x"), b"\xFF\xFF\x1E x");
+}
+
+#[test]
+fn strike_is_not_a_text_macro() {
+    for (string, sequence) in [
+        (r"\strike x", r"\strike"),
+        (r"\strike1", r"\strike1"),
+        (r"\q_r y", r"\q_r"),
+        (r"\xzz", r"\x"),
+        (r"\! y", r"\!"),
+        (r"\!a y", r"\!a"),
+        (r"\foo-bar", r"\foo-bar"),
+        (r"\foo.bar y", r"\foo.bar"),
+    ] {
+        let err =
+            compile_for(B516_1688, &format!("/proc/f(a)\n\treturn \"{string}\"\n")).unwrap_err();
+        assert!(
+            err.contains(&format!("`{sequence}`")),
+            "{}: {}",
+            string,
+            err
+        );
+    }
+}
+
+#[test]
 fn json_decode_takes_flags() {
     for byond in [B515_1637, B516_1688] {
         assert_eq!(ret(byond, "json_decode(a)"), "GetVar arg(0)\nJsonDecode");
@@ -365,8 +435,12 @@ fn rgb2num_of_a_constant_colour() {
             "PushInt 16\nPushInt 32\nPushInt 48\nNewList 3"
         );
         assert_eq!(
-            v("rgb2num(\"#102030\", COLORSPACE_HSV)"),
-            "PushVal \"#102030\"\nPushInt 1\nRgb2Num"
+            compile_for(
+                byond,
+                "var/colour_literal = \"#102030\"\n/proc/f(a)\n\treturn rgb2num(\"#102030\", COLORSPACE_HSV)\n",
+            )
+            .unwrap(),
+            "PushVal \"#102030\"\nPushInt 1\nRgb2Num\nRet\nEnd"
         );
         assert_eq!(
             v("rgb2num(\"#GGGGGG\")"),
@@ -700,20 +774,204 @@ fn a_colour_of_constants_is_its_text_in_any_colour_space() {
         text("rgb(0, 60, 25, space = COLORSPACE_HCY)"),
         "PushVal \"#991919\""
     );
-    assert_eq!(
-        ret(B515_1647, "rgb(330, 60, 75, space = COLORSPACE_HCY)"),
-        "PushVal \"#e6aac8\""
-    );
-    assert_eq!(
-        ret(B515_1647, "rgb(158, 53, 70, 64, COLORSPACE_HSV)"),
-        "PushVal \"#54b39040\""
-    );
-    assert!(ret(B515_1637, "rgb(158, 53, 70, 64, COLORSPACE_HSV)").ends_with("RgbEx"));
-    assert!(ret(B515_1637, "rgb(0, 0, 70, space = COLORSPACE_HSV)").ends_with("RgbEx"));
+    for byond in [B515_1637, ByondVersion::new(515, 1643)] {
+        assert_eq!(
+            ret(byond, "rgb(158, 53, 70, 64, COLORSPACE_HSV)"),
+            "PushVal \"#54b29040\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 70, space = COLORSPACE_HSV)"),
+            "PushVal \"#b2b2b2\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 70, space = COLORSPACE_HSL)"),
+            "PushVal \"#b3b3b3\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 70, space = COLORSPACE_HCY)"),
+            "PushVal \"#b2b2b2\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(330, 60, 75, space = COLORSPACE_HCY)"),
+            "PushVal \"#e6aac8\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(200, 100, 75, space = COLORSPACE_HSV)"),
+            "PushVal \"#0080bf\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 0.19607842, space = COLORSPACE_HSV)"),
+            "PushVal \"#000000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 0.19607842, space = COLORSPACE_HSL)"),
+            "PushVal \"#000000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 0.19607842, space = COLORSPACE_HCY)"),
+            "PushVal \"#000000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(h = 90, s = 100.4, v = 64)"),
+            "PushVal \"#51a300\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(h = -30, s = 150, v = 64)"),
+            "PushVal \"#a30029\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(1e9, 100, 100, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff00ff\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(1e18, 100, 100, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff0000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(-1e18, 100, 100, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff0000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(1e18, 100, 50, space = COLORSPACE_HSL)"),
+            "PushVal \"#ff0000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(1e18, 100, 50, space = COLORSPACE_HCY)"),
+            "PushVal \"#ff4949\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(-1e18, 100, 50, space = COLORSPACE_HCY)"),
+            "PushVal \"#ff4949\""
+        );
+    }
+    for byond in [ByondVersion::new(515, 1644), B515_1647, B516_1688] {
+        assert_eq!(
+            ret(byond, "rgb(1e9, 100, 100, space = COLORSPACE_HSV)"),
+            "PushVal \"#aa00ff\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(1e18, 100, 100, space = COLORSPACE_HSV)"),
+            "PushVal \"#ffaa00\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(-1e18, 100, 100, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff00aa\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(1e18, 100, 50, space = COLORSPACE_HSL)"),
+            "PushVal \"#ffaa00\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(1e18, 100, 50, space = COLORSPACE_HCY)"),
+            "PushVal \"#be7f00\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(-1e18, 100, 50, space = COLORSPACE_HCY)"),
+            "PushVal \"#ff33bb\""
+        );
+    }
+    for byond in [ByondVersion::new(515, 1644), B515_1647] {
+        assert_eq!(
+            ret(byond, "rgb(330, 60, 75, space = COLORSPACE_HCY)"),
+            "PushVal \"#e6aac8\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(158, 53, 70, 64, COLORSPACE_HSV)"),
+            "PushVal \"#54b39040\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 70, space = COLORSPACE_HSV)"),
+            "PushVal \"#b3b3b3\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 70, space = COLORSPACE_HCY)"),
+            "PushVal \"#b3b3b3\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 0.19607842, space = COLORSPACE_HSV)"),
+            "PushVal \"#010101\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 0.19607842, space = COLORSPACE_HSL)"),
+            "PushVal \"#010101\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 0, 0.19607842, space = COLORSPACE_HCY)"),
+            "PushVal \"#010101\""
+        );
+    }
     assert_eq!(
         ret(B515_1637, "rgb(0, 0, 71, space = COLORSPACE_HSV)"),
         "PushVal \"#b5b5b5\""
     );
+    for byond in [B515_1637, ByondVersion::new(515, 1644), B516_1688] {
+        assert_eq!(
+            ret(byond, "hsl2rgb(0, 0, 0.19607842)"),
+            "PushVal \"#000000\""
+        );
+        assert_eq!(ret(byond, "hsl2rgb(10, 20, 50)"), "PushVal \"#996f66\"");
+        assert_eq!(ret(byond, "rgb(1e20, -1e20, 300)"), "PushVal \"#ff00ff\"");
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1e6, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff0000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 1e10, 1e10, space = COLORSPACE_HSL)"),
+            "PushVal \"#ffffff\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 1e10, 1e10, space = COLORSPACE_HCY)"),
+            "PushVal \"#000000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(120, 100, 1e10, space = COLORSPACE_HCY)"),
+            "PushVal \"#00ff00\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1e6, space = COLORSPACE_HCY)"),
+            "PushVal \"#ffffff\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1e9, space = COLORSPACE_HCY)"),
+            "PushVal \"#ff0000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1.#INF, space = COLORSPACE_HCY)"),
+            "PushVal \"#000000\""
+        );
+    }
+    for byond in [
+        B515_1637,
+        ByondVersion::new(515, 1644),
+        ByondVersion::new(516, 1656),
+    ] {
+        assert_eq!(
+            ret(byond, "rgb(0, 1e10, 1e10, space = COLORSPACE_HSV)"),
+            "PushVal \"#000000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1e9, space = COLORSPACE_HSV)"),
+            "PushVal \"#000000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1.#INF, space = COLORSPACE_HSV)"),
+            "PushVal \"#000000\""
+        );
+    }
+    for byond in [ByondVersion::new(516, 1657), B516_1688] {
+        assert_eq!(
+            ret(byond, "rgb(0, 1e10, 1e10, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff0000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1e9, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff0000\""
+        );
+        assert_eq!(
+            ret(byond, "rgb(0, 100, 1.#INF, space = COLORSPACE_HSV)"),
+            "PushVal \"#ff0000\""
+        );
+    }
     assert!(text("rgb(a, 2, 3)").ends_with("Rgb"));
     assert!(text("rgb(h = a, s = 2, v = 3)").ends_with("RgbEx"));
 }
@@ -828,5 +1086,267 @@ fn an_implicit_value_in_a_safe_logical_assignment_is_refused_before_516_1673() {
     for body in ["b?.o = new", "b?.o += new", "b.o ||= new"] {
         let src = format!("{types}/proc/f(datum/thing/b)\n\t{body}\n");
         assert!(compile_for(B515_1637, &src).is_ok(), "{}", body);
+    }
+}
+
+#[test]
+fn vars_added_in_516_are_undefined_before_it() {
+    for code in [
+        "/proc/f(a)\n\treturn a:atom\n",
+        "/proc/f(a)\n\treturn a:icon_w\n",
+        "/proc/f(a)\n\treturn a:pixloc\n",
+        "/proc/f(atom/a)\n\treturn a:icon_w\n",
+        "/proc/f(sound/s)\n\treturn s.atom\n",
+    ] {
+        for byond in [B515_1637, B515_1647] {
+            let refused = compile_for(byond, code).unwrap_err();
+            assert!(
+                refused.contains("undefined"),
+                "{:?} {}: {}",
+                byond,
+                code,
+                refused
+            );
+        }
+        assert!(compile_for(B516_1659, code).is_ok(), "{}", code);
+    }
+}
+
+fn parse_errors(byond: ByondVersion, code: &str) -> usize {
+    let ctx = dreammaker::Context::default();
+    byond.read_as(&ctx);
+    let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), code.to_owned());
+    let mut parser = dreammaker::Parser::new(&ctx, pp);
+    parser.enable_procs();
+    parser.parse_object_tree();
+    let errors = ctx.errors();
+    errors
+        .iter()
+        .filter(|e| e.severity() == dreammaker::Severity::Error)
+        .count()
+}
+
+#[test]
+fn empty_parentheses_are_omitted_expressions_before_516_1682() {
+    let code = "/proc/g(a)\n/proc/f(a, list/l)\n\tg(())\n\tl[()] = 1\n\ta = \"[()]\"\n\ta = a ? () : ()\n\tCRASH(())\n\treturn ()\n";
+    let old = compile_for(B516_1659, code).unwrap();
+    assert_eq!(
+        old.lines().take(10).collect::<Vec<_>>(),
+        [
+            "PushVal null",
+            "CallGlob 1 /proc/g",
+            "Pop",
+            "PushInt 1",
+            "GetVar arg(1)",
+            "PushVal null",
+            "ListSet",
+            "PushVal null",
+            "Format \"[]\" 1",
+            "SetVar arg(0)",
+        ],
+    );
+    assert!(old.ends_with("PushVal null\nCrash\nEnd\nEnd"), "{}", old);
+    assert_eq!(parse_errors(B516_1659, code), 0);
+    assert_eq!(parse_errors(B516_1688, code), 7);
+    assert_eq!(parse_errors(B516_1659, "/proc/f(a)\n\ta = ()\n"), 1);
+}
+
+#[test]
+fn builtin_members_match_dreammaker_across_builds() {
+    let b1638 = ByondVersion::new(515, 1638);
+    let b1642 = ByondVersion::new(515, 1642);
+    let b1643 = ByondVersion::new(515, 1643);
+    let b1644 = ByondVersion::new(515, 1644);
+    let b1648 = ByondVersion::new(516, 1648);
+    let all = [
+        B515_1637, b1638, b1642, b1643, b1644, B515_1647, b1648, B516_1688,
+    ];
+
+    for byond in all {
+        assert!(
+            compile_for(byond, "/proc/f(image/i)\n\treturn i.vis_flags\n").is_err(),
+            "{}: /image/vis_flags",
+            byond
+        );
+        assert!(
+            compile_for(
+                byond,
+                "/proc/f(image/i, client/c)\n\ti.Bump(null)\n\ti.Move(null)\n\treturn list(i.contents, c.pixel_step_size, world.channel)\n"
+            )
+            .is_ok(),
+            "{}: build-independent additions",
+            byond
+        );
+        for missing in ["blend_mode", "density", "factor", "threshold", "transform"] {
+            assert!(
+                compile_for(
+                    byond,
+                    &format!("/proc/f(dm_filter/d)\n\treturn d.{}\n", missing)
+                )
+                .is_err(),
+                "{}: /dm_filter/{}",
+                byond,
+                missing
+            );
+        }
+    }
+
+    assert!(compile_for(B515_1637, "/proc/f(image/i)\n\treturn i.bounds\n").is_ok());
+    assert!(compile_for(B515_1637, "/proc/f(image/i)\n\ti.locs = null\n").is_err());
+    for byond in [b1638, b1642, b1643, b1644, B515_1647, b1648, B516_1688] {
+        assert!(
+            compile_for(byond, "/proc/f(image/i)\n\treturn i.bounds\n").is_err(),
+            "{}: /image/bounds",
+            byond
+        );
+    }
+
+    for byond in [B515_1637, b1638, b1642] {
+        assert!(
+            compile_for(
+                byond,
+                "/proc/f(mutable_appearance/m)\n\treturn list(m.loc, m.x, m.contents)\n"
+            )
+            .is_ok(),
+            "{}: ma inherits loc/x/contents",
+            byond
+        );
+        assert!(
+            compile_for(
+                byond,
+                "/proc/f(mutable_appearance/m)\n\treturn m.vis_flags\n"
+            )
+            .is_err(),
+            "{}: ma lacks vis_flags",
+            byond
+        );
+        assert!(
+            compile_for(
+                byond,
+                "/proc/f(mutable_appearance/m)\n\treturn m.vis_locs\n"
+            )
+            .is_err(),
+            "{}: ma lacks vis_locs",
+            byond
+        );
+    }
+
+    for byond in [b1643, b1644, B515_1647, b1648, B516_1688] {
+        for missing in ["loc", "x", "y", "z", "contents"] {
+            assert!(
+                compile_for(
+                    byond,
+                    &format!("/proc/f(mutable_appearance/m)\n\treturn m.{}\n", missing)
+                )
+                .is_err(),
+                "{}: ma/{}",
+                byond,
+                missing
+            );
+        }
+        assert!(
+            compile_for(
+                byond,
+                "/proc/f(mutable_appearance/m)\n\treturn list(m.vis_flags, m.vis_locs)\n"
+            )
+            .is_ok(),
+            "{}: ma vis_flags/vis_locs",
+            byond
+        );
+        assert!(
+            compile_for(
+                byond,
+                "/image/var/u = 1\n/proc/f(mutable_appearance/m)\n\treturn m.u\n"
+            )
+            .is_ok(),
+            "{}: ma inherits /image user vars",
+            byond
+        );
+    }
+
+    assert_eq!(parse_errors(b1643, "/mutable_appearance/proc/New()\n"), 0);
+    assert_eq!(parse_errors(b1644, "/mutable_appearance/proc/New()\n"), 1);
+
+    let scoped_bump = "/image/Bump()\n\treturn\n/proc/f()\n\treturn /mutable_appearance::Bump()\n";
+    assert!(compile_for(b1643, scoped_bump).is_err());
+    assert_eq!(
+        compile_for(b1644, scoped_bump).unwrap(),
+        "PushVal /image/Bump\nRet\nEnd"
+    );
+    let scoped_user =
+        "/image/proc/custom()\n\treturn\n/proc/f()\n\treturn /mutable_appearance::custom()\n";
+    assert_eq!(
+        compile_for(b1643, scoped_user).unwrap(),
+        "PushVal /image/proc/custom\nRet\nEnd"
+    );
+
+    for byond in [B515_1647, b1644] {
+        assert!(
+            compile_for(byond, "/proc/f(mutable_appearance/m)\n\treturn m.pixloc\n").is_err(),
+            "{}: ma/pixloc",
+            byond
+        );
+    }
+    for byond in [b1648, B516_1688] {
+        assert!(
+            compile_for(
+                byond,
+                "/proc/f(mutable_appearance/m, alist/a, pixloc/p, vector/v)\n\tm.pixloc = p\n\ta.RemoveAll(1)\n\tp.Copy()\n\tp.Interpolate(p, 0.5)\n\tp.Normalize()\n\tv.Copy()\n\treturn callee.invisibility\n"
+            )
+            .is_ok(),
+            "{}: 516 additions",
+            byond
+        );
+        let err = compile_for(byond, "/proc/f()\n\tcallee.invisibility = 1\n").unwrap_err();
+        assert!(err.contains("constant"), "{}: {}", byond, err);
+    }
+}
+
+#[test]
+fn alternating_builds_do_not_contaminate_builtin_tree_cache() {
+    let builds = [
+        B515_1637,
+        ByondVersion::new(515, 1638),
+        ByondVersion::new(515, 1643),
+        ByondVersion::new(515, 1644),
+        ByondVersion::new(516, 1648),
+        B515_1637,
+        ByondVersion::new(515, 1643),
+        ByondVersion::new(516, 1689),
+    ];
+    for byond in builds {
+        let tree = dmasm_compiler::compiler::builtin_object_tree(byond);
+        let has_legacy = tree
+            .expect("/image")
+            .get_var_declaration("bounds")
+            .is_some();
+        assert_eq!(
+            has_legacy,
+            byond.legacy_movable_image_builtins(),
+            "{}",
+            byond
+        );
+        let ma_has_loc = tree
+            .expect("/mutable_appearance")
+            .get_var_declaration("loc")
+            .is_some();
+        assert_eq!(
+            ma_has_loc,
+            byond.image_derived_mutable_appearance(),
+            "{}",
+            byond
+        );
+        let ma_has_new = tree.expect("/mutable_appearance").get_proc("New").is_some();
+        assert_eq!(
+            ma_has_new,
+            !byond.mutable_appearance_without_builtin_procs(),
+            "{}",
+            byond
+        );
+        let ma_has_pixloc = tree
+            .expect("/mutable_appearance")
+            .get_var_declaration("pixloc")
+            .is_some();
+        assert_eq!(ma_has_pixloc, byond.declares_516_builtins(), "{}", byond);
     }
 }

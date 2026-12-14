@@ -137,9 +137,16 @@ pub fn run() {
 		(None, "nothing_of_the_kind", "")
 	] {
 		let answer = info(&mut world, container, name);
-		assert!(answer["dataId"].is_null(), "{} can be watched: {}", name, answer);
-		let said = answer["description"].as_str().unwrap();
-		assert!(!said.is_empty() && (why.is_empty() || said == why), "{}: {}", name, said);
+		assert!(answer["dataId"].is_string() && answer["description"] == name, "{}: {}", name, answer);
+		let set = watch(&mut world, &[(&answer["dataId"], "", "")]);
+		let said = set[0]["message"].as_str().unwrap_or_default();
+		assert!(
+			set[0]["verified"] == false && !said.is_empty() && (why.is_empty() || said == why),
+			"{}: {:?}",
+			name,
+			set
+		);
+		world.wait_output(&format!("Cannot break when {} changes: {}", name, said));
 	}
 	ok("invalid watch target diagnostics");
 
@@ -224,10 +231,62 @@ pub fn run() {
 	watch(&mut world, &[(&anywhere["dataId"], "value.len > 0", "")]);
 	world.run_through("watch");
 	let said = "Data breakpoint on watched_number: condition `value.len > 0` failed: runtime error: Cannot read 3.len. Changes where the condition \
-	            fails are skipped. This message is shown once.";
+	            fails are skipped.";
 	assert_eq!(world.count(said), 1, "expected exactly one diagnostic matching {:?}", said);
-	assert_eq!(world.count("This message is shown once."), 1, "diagnostic was reported more than once");
+	assert_eq!(
+		world.count("Changes where the condition fails are skipped."),
+		1,
+		"diagnostic was reported more than once"
+	);
 	ok("watch condition errors reported once");
+
+	world.exception_filters(&["runtimes", "evalRuntimes"], &[]);
+	world.eval_global("watched_number = 1");
+	watch(&mut world, &[(&anywhere["dataId"], "value.len > 0", "")]);
+	world.run_through("watch");
+	assert!(!world.has_event("stopped"), "data breakpoint condition error paused on evalRuntimes");
+
+	world.eval_global("watched_number = 1");
+	let watched = id(&watch(&mut world, &[(&anywhere["dataId"], "", "")])[0]);
+	let eval_seq = world.send("evaluate", json!({ "expression": "list()[1]", "context": "repl" }));
+	world.stopped("exception");
+	let edit_watch = world.try_request(
+		"setDataBreakpoints",
+		json!({ "breakpoints": [{ "dataId": anywhere["dataId"], "condition": "value > 100" }] })
+	);
+	assert_eq!(edit_watch["success"], false, "editing watch during eval stop succeeded: {}", edit_watch);
+	let clear_watch = world.try_request("setDataBreakpoints", json!({ "breakpoints": [] }));
+	assert_eq!(
+		clear_watch["success"], false,
+		"clearing watch during eval stop succeeded: {}",
+		clear_watch
+	);
+	world.resume();
+	let eval_reply = world.response_for(eval_seq);
+	assert_eq!(eval_reply["success"], false, "{}", eval_reply);
+	world.run("watch");
+	let stop_now = world.stop();
+	assert_eq!((stop_now.reason.as_str(), &stop_now.hit), ("data breakpoint", &vec![watched]));
+	let unchanged = watch(&mut world, &[(&anywhere["dataId"], "", "")]);
+	assert_eq!(
+		(id(&unchanged[0]), &unchanged[0]["verified"], &unchanged[0]["message"]),
+		(watched, &json!(true), &Value::Null)
+	);
+	watch(&mut world, &[]);
+	world.resume_through("watch");
+
+	let eval_seq = world.send("evaluate", json!({ "expression": "list()[1]", "context": "repl" }));
+	world.stopped("exception");
+	let new_watch = world.try_request("setDataBreakpoints", json!({ "breakpoints": [{ "dataId": anywhere["dataId"] }] }));
+	assert_eq!(new_watch["success"], false, "adding watch during eval stop succeeded: {}", new_watch);
+	world.resume();
+	let eval_reply = world.response_for(eval_seq);
+	assert_eq!(eval_reply["success"], false, "{}", eval_reply);
+	let retried = watch(&mut world, &[(&anywhere["dataId"], "", "")]);
+	assert_eq!((&retried[0]["verified"], &retried[0]["message"]), (&json!(true), &Value::Null));
+	watch(&mut world, &[]);
+	world.exception_filters(&["runtimes"], &[]);
+	ok("watch condition errors do not pause on evalRuntimes and refused watch changes stay clean");
 
 	world.eval_global("watched_number = 1");
 	watch(&mut world, &[(&anywhere["dataId"], "", "")]);
@@ -332,5 +391,65 @@ pub fn run() {
 	world.resume_through("watch");
 	assert!(!world.has_event("breakpoint"), "unexpected additional watch update");
 	ok("restore only global watches after reboot");
+	same_value_writes(&mut world);
 	world.end();
+}
+
+fn same_value_writes(world: &mut World) {
+	let at = world.marks.clone();
+	let stop = |marker: &str, what: &str, id: u64| {
+		(
+			"data breakpoint".to_owned(),
+			format!("/sc_watch_same:{}", at.line(marker)),
+			what.to_owned(),
+			vec![id]
+		)
+	};
+
+	for (hit, expected_label) in [
+		("", "same-value writes skipped on local, global, list, and object"),
+		("== 2", "same-value writes do not increment hit counts")
+	] {
+		world.run_to("watch_same", "/sc_watch_same", "watch_same_start");
+		let frame = world.frame_id();
+		let locals = world.scope(&frame, "Locals");
+		let globals = world.scope(&frame, "Globals");
+		let first_ref = world.variables(&locals).into_iter().find(|v| v["name"] == "first_ref").unwrap()["variablesReference"].clone();
+		let asked = [
+			info(world, Some(&locals), "local_same"),
+			info(world, Some(&globals), "watched_same"),
+			info(world, None, "watched_same_list[1]"),
+			info(world, Some(&first_ref), "other")
+		];
+		let wanted: Vec<(&Value, &str, &str)> = asked.iter().map(|a| (&a["dataId"], "", hit)).collect();
+		let set = watch(world, &wanted);
+		let ids: Vec<u64> = set.iter().map(id).collect();
+		let (local_same, watched_same, list_entry, object_var) = (ids[0], ids[1], ids[2], ids[3]);
+
+		let seen = stops(world, "watch_same");
+		let expected = if hit.is_empty() {
+			vec![
+				stop("watch_same_local_2", "local_same changed: 1 → 2", local_same),
+				stop("watch_same_global_2", "watched_same changed: 1 → 2", watched_same),
+				stop("watch_same_list_2", "watched_same_list[1] changed: first → second", list_entry),
+				stop("watch_same_object_2", "first_ref.other changed: first → second", object_var),
+				stop("watch_same_local_3", "local_same changed: 2 → 3", local_same),
+				stop("watch_same_global_3", "watched_same changed: 2 → 3", watched_same),
+				stop("watch_same_list_3", "watched_same_list[1] changed: second → first", list_entry),
+				stop("watch_same_object_3", "first_ref.other changed: second → first", object_var),
+			]
+		} else {
+			vec![
+				stop("watch_same_local_3", "local_same changed: 2 → 3", local_same),
+				stop("watch_same_global_3", "watched_same changed: 2 → 3", watched_same),
+				stop("watch_same_list_3", "watched_same_list[1] changed: second → first", list_entry),
+				stop("watch_same_object_3", "first_ref.other changed: second → first", object_var),
+			]
+		};
+		assert_eq!(seen, expected);
+		assert_eq!(changed(world), (local_same, false, "target proc returned".to_owned()));
+		watch(world, &[]);
+		assert!(!world.has_event("breakpoint"), "unexpected additional watch update");
+		ok(expected_label);
+	}
 }

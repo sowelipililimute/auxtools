@@ -1,63 +1,58 @@
 # String reference ownership in world tables
 
-BYOND counts references to strings, and a reload writes string IDs into proc entries, type records,
-mob entries, variable tables, built-in value lists, and bytecode. If a string's reference count
-drops to zero while something still holds its ID, that ID can name a different string later. The
-debugger tracks every string it installs in world tables and releases a reference only when
-replacing its own string, while strings interned for assembled bytecode have their references
-leaked for the lifetime of the world.
+BYOND counts string references, so if a count reaches zero while something still holds the ID, that
+ID can later name another string. The debugger tracks every string it installs in world tables and
+releases a reference only when replacing its own string.
 
-## BYOND's references and table tracking
+## World tables
 
-BYOND manages string references differently across structures:
+BYOND's references differ by structure. Strings from the `.dmb` hold no reference the debugger may
+release. Adding a proc entry takes a reference to its path and each setting string, but none to its
+basename, and replacing one of those strings later releases BYOND's reference. An existing
+variable's entry holds a reference to its name, the world's table of variable names holds one to
+each built-in variable's name, and bytecode holds no counted reference.
 
-- Strings from the `.dmb` hold no reference that the debugger may release.
-- When BYOND adds a proc entry, it takes a reference to the path and to each setting string, but
-  none to the basename. Replacing one of those strings later releases BYOND's reference.
-- An existing variable's entry holds a reference to its name string.
-- The world's table of variable names holds a reference to each built-in variable's name string.
-- Bytecode refers to strings by ID and holds no counted reference.
-
-The debugger records every string it installs with one reference each and releases a reference only
-when replacing a string it owns:
-
-- `PROC_STRINGS`: strings in proc entries, keyed by proc and word. For a new proc, the path and
-  setting strings created by the reload are recorded as held, while the debugger leaks its own
-  reference to the basename.
-- `TYPE_STRINGS`: strings in a type's record or mob entry, keyed by type and place.
-- `TABLE_STRINGS`: strings in type variable tables created by the reload, keyed by type and
-  variable name.
-- `LISTED_STRINGS`: built-in value list entries written by the reload, keyed by type and name. Each
-  entry holds a reference to its name and to its text value.
-
-Strings from the `.dmb` are never released. A variable table that names an existing variable or a
-built-in variable takes no reference of its own for the name. All tracking tables are cleared when
-the world ends.
+Installed strings are tracked in `PROC_STRINGS`, `TYPE_STRINGS`, `TABLE_STRINGS`, and
+`LISTED_STRINGS`, all cleared at world end. For a new proc, the debugger records the path and
+setting strings it created as held and leaks its own reference to the basename. A variable table
+naming an existing or built-in variable takes no reference for the name, and strings from the `.dmb`
+are never released.
 
 ## Strings interned during assembly
 
-When the assembler requests a string's ID, `get_string_index` interns the string and leaks the
-reference immediately so the string is never released while code using it can still run. Replaced
-code stays in memory until the world ends.
+Each assembly collects one reference per distinct interned string (`CodeStrings`) and passes
+ownership to whatever holds the bytecode:
 
-Because `get_string_index` leaks on every lookup before assembly finishes, several cases accumulate
-unreleased references:
+- **Failed assemblies** release their references at once.
+- **Hot reloads** keep their strings for the world when `append` succeeds or fails after adding
+  procs, and release them if it fails after adding only variables. Replaced reload code stays in
+  memory and can still run on sleeping frames, so reload strings stay held until the world ends.
+- **Evaluations** hold their strings in each cache entry until the cache empties. A run releases its
+  strings only when no new stub frame is asleep (see
+  [what an evaluation caches and returns](0012-what-an-evaluation-caches-and-returns.md)), the code
+  has no `spawn`, and the call returned its list or ended with a runtime error. A `spawn` keeps them
+  because the spawned block runs later from the same bytecode. Otherwise they are kept for the
+  world. A run cut off by the world ending forgets its strings instead of releasing them. Internal
+  evaluations follow these same rules.
+- **Spawned evaluations** hold their strings from queueing until `spawn_done` applies the same rule.
+- **Installed stub code** holds one extra reference per string while installed, because the debugger
+  still reads stub bytecode after a run is released (disassembly, function breakpoints on a stub,
+  and line breakpoint indexing, which reads every proc's file operand). Previous code's references
+  are released when new code is installed and forgotten at world end.
 
-- A lookup leaks a reference even if its code is never installed, such as when reload assembly
-  fails on a later instruction. Code assembled for an evaluation runs once and is replaced by the
-  next evaluation, and its references are leaked as well.
-- `get_variable_name_index` calls `get_string_index` before searching the world's table of variable
-  names, so a variable-name lookup leaks a reference whether or not it finds the name. A found name
-  is an index into that table, and the code holds no string ID for it.
-- Each lookup of the same string adds one more reference.
-
-As a result, strings interned for assembled code are never released, and neither are strings looked
-up for code that failed to assemble or for an evaluation.
+`KEPT_FOR_WORLD` holds at most one reference per string and is forgotten, not released, at world
+end. A variable name lookup during assembly creates the name string only for the lookup and releases
+it at once: a name found in the world's table of variable names is already held by that table and
+bytecode refers to it by table index, so assembly needs no reference.
 
 ## Applies to
 
 - `debug_server/src/hot_reload.rs`: `PROC_STRINGS`, `hold_setting`, `TYPE_STRINGS`,
   `TABLE_STRINGS`, `hold_table_strings`, `LISTED_STRINGS`, `hold_listed`, `inherit_listed`,
-  `append_entries`
+  `append_entries`, `append`, `assemble_with`
 - `debug_server/src/reload_inherit.rs`: `copy_table_entry`
-- `debug_server/src/assemble_env.rs`: `get_string_index`, `get_variable_name_index`
+- `debug_server/src/assemble_env.rs`: `CodeStrings`, `KEPT_FOR_WORLD`, `HELD_BY_INSTALLED`,
+  `Assembled::install`, `assemble`, `variable_name_index`, `get_string_index`,
+  `get_variable_name_index`
+- `debug_server/src/server/eval.rs`: `Evaluation::run_stub`, `eval_code`
+- `debug_server/src/server/spawn.rs`: `Spawn`, `Spawns::running`, `next_spawn`, `spawn_done`

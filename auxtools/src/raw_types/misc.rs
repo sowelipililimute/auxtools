@@ -106,73 +106,91 @@ impl Parameters_V2 {
 /// Points the misc bytecode entry `id` directly at `new_bytecode`
 /// (`new_bytecode_count` words) for every proc sharing that entry.
 ///
-/// Performs no copying and does not manage the buffer's lifetime. The caller
-/// must ensure `new_bytecode` outlives every frame that may execute it. Prefer
+/// Performs no copying and does not manage the buffer's lifetime. Returns
+/// `false` without changing anything if BYOND has no entry `id`. Prefer
 /// `Proc::set_bytecode` for managed bytecode replacement.
 ///
-/// # Panics
+/// # Safety
 ///
-/// Panics if BYOND raises an error for `id`.
-pub fn set_bytecode(id: BytecodeId, new_bytecode: *mut u32, new_bytecode_count: u16) {
-	let mut misc: *mut c_void = std::ptr::null_mut();
-	unsafe {
-		assert_eq!(super::funcs::get_misc_by_id(&mut misc, id.as_misc_id()), 1);
+/// The caller must ensure `new_bytecode` outlives every frame that may execute
+/// it.
+pub unsafe fn set_bytecode(id: BytecodeId, new_bytecode: *mut u32, new_bytecode_count: u16) -> bool {
+	let misc = misc_entry(id.as_misc_id());
+	if misc.is_null() {
+		return false;
 	}
+	(*misc).bytecode.bytecode = new_bytecode;
+	(*misc).bytecode.count = new_bytecode_count;
+	true
+}
 
-	let misc = misc as *mut Misc_V2;
-	unsafe {
-		(*misc).bytecode.bytecode = new_bytecode;
-		(*misc).bytecode.count = new_bytecode_count;
+unsafe fn misc_entry(id: MiscId) -> *mut Misc_V2 {
+	let mut misc: *mut c_void = std::ptr::null_mut();
+	if super::funcs::get_misc_by_id(&mut misc, id) != 1 {
+		return std::ptr::null_mut();
 	}
+	misc as *mut Misc_V2
 }
 
 /// Increments a misc entry's reference count permanently so BYOND never frees
 /// it.
 ///
-/// Call on BYOND's thread. Accepts any misc ID type (`MiscId`, `BytecodeId`,
-/// `LocalsId`, or `ParametersId`).
+/// Accepts any misc ID type (`MiscId`, `BytecodeId`, `LocalsId`, or
+/// `ParametersId`). Returns `false` without changing anything if BYOND has no
+/// entry `id`.
 ///
-/// # Panics
+/// # Safety
 ///
-/// Panics if BYOND raises an error for `id`.
-pub fn add_ref<T: AsMiscId>(id: &T) {
-	let mut misc: *mut c_void = std::ptr::null_mut();
-	unsafe {
-		assert_eq!(super::funcs::get_misc_by_id(&mut misc, id.as_misc_id()), 1);
+/// Must be called on BYOND's thread.
+pub unsafe fn add_ref<T: AsMiscId>(id: &T) -> bool {
+	let misc = misc_entry(id.as_misc_id());
+	if misc.is_null() {
+		return false;
 	}
-
-	let misc = misc as *mut Misc_V2;
-	unsafe {
-		(*misc).locals.refcount += 1;
-	}
+	let Some(next) = (*misc).locals.refcount.checked_add(1) else {
+		return false;
+	};
+	(*misc).locals.refcount = next;
+	true
 }
 
-pub fn get_bytecode(id: BytecodeId) -> (*mut u32, u16) {
-	let mut misc: *mut c_void = std::ptr::null_mut();
-	unsafe {
-		assert_eq!(super::funcs::get_misc_by_id(&mut misc, id.as_misc_id()), 1);
+pub(crate) unsafe fn refcount(id: MiscId) -> Option<u32> {
+	let misc = misc_entry(id);
+	if misc.is_null() {
+		return None;
 	}
-
-	let misc = misc as *mut Misc_V2;
-	unsafe { ((*misc).bytecode.bytecode, (*misc).bytecode.count) }
+	Some((*misc).locals.refcount)
 }
 
-pub fn get_locals(id: LocalsId) -> (*const strings::VariableId, usize) {
-	let mut misc: *mut c_void = std::ptr::null_mut();
-	unsafe {
-		assert_eq!(super::funcs::get_misc_by_id(&mut misc, id.as_misc_id()), 1);
+/// Returns the bytecode pointer and word count for misc entry `id`.
+///
+/// Returns a null pointer if BYOND has no entry `id`.
+pub unsafe fn get_bytecode(id: BytecodeId) -> (*mut u32, u16) {
+	let misc = misc_entry(id.as_misc_id());
+	if misc.is_null() {
+		return (std::ptr::null_mut(), 0);
 	}
-
-	let misc = misc as *mut Misc_V2;
-	unsafe { ((*misc).locals.names, (*misc).locals.count as usize) }
+	((*misc).bytecode.bytecode, (*misc).bytecode.count)
 }
 
-pub fn get_parameters(id: ParametersId) -> (*const ParametersData, usize) {
-	let mut misc: *mut c_void = std::ptr::null_mut();
-	unsafe {
-		assert_eq!(super::funcs::get_misc_by_id(&mut misc, id.as_misc_id()), 1);
+/// Returns the local variable ID pointer and count for misc entry `id`.
+///
+/// Returns a null pointer if BYOND has no entry `id`.
+pub unsafe fn get_locals(id: LocalsId) -> (*const strings::VariableId, usize) {
+	let misc = misc_entry(id.as_misc_id());
+	if misc.is_null() {
+		return (std::ptr::null(), 0);
 	}
+	((*misc).locals.names, (*misc).locals.count as usize)
+}
 
-	let misc = misc as *mut Misc_V2;
-	unsafe { ((*misc).parameters.data, (*misc).parameters.count()) }
+/// Returns the parameter data pointer and count for misc entry `id`.
+///
+/// Returns a null pointer if BYOND has no entry `id`.
+pub unsafe fn get_parameters(id: ParametersId) -> (*const ParametersData, usize) {
+	let misc = misc_entry(id.as_misc_id());
+	if misc.is_null() {
+		return (std::ptr::null(), 0);
+	}
+	((*misc).parameters.data, (*misc).parameters.count())
 }

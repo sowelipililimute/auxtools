@@ -39,7 +39,7 @@ impl Resources {
 				continue;
 			}
 			for name in spellings {
-				if name.to_ascii_lowercase().ends_with(".dmf") {
+				if [".dmf", ".dms"].iter().any(|extension| name.to_ascii_lowercase().ends_with(extension)) {
 					continue;
 				}
 				let Some(path) = resolve(root, &dirs, name) else {
@@ -196,8 +196,13 @@ fn existing(root: &Path, path: &Path) -> Option<PathBuf> {
 	use std::path::Component;
 	let mut found = PathBuf::new();
 	for part in path.components() {
-		let Component::Normal(part) = part else {
-			continue;
+		let part = match part {
+			Component::Normal(part) => part,
+			Component::CurDir => continue,
+			kept => {
+				found.push(kept);
+				continue;
+			}
 		};
 		let exact = found.join(part);
 		if root.join(&exact).exists() {
@@ -218,21 +223,8 @@ fn existing(root: &Path, path: &Path) -> Option<PathBuf> {
 
 fn rsc_names(data: &[u8]) -> HashMap<u32, Vec<String>> {
 	let mut names: HashMap<u32, Vec<String>> = HashMap::new();
-	let mut at = 0;
-	while at + 5 <= data.len() {
-		let length = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
-		let record = &data[at + 4..(at + 5 + length).min(data.len())];
-		at += 5 + length;
-		if record.len() < 19 || record[0] == 0 {
-			continue;
-		}
-		let crc = u32::from_le_bytes(record[2..6].try_into().unwrap());
-		if let Some(end) = record[18..].iter().position(|&b| b == 0) {
-			let name = String::from_utf8_lossy(&record[18..18 + end]).into_owned();
-			if !name.is_empty() {
-				names.entry(crc).or_default().push(name);
-			}
-		}
+	for entry in auxtools_dm::rsc::names(data) {
+		names.entry(entry.crc).or_default().push(entry.name);
 	}
 	names
 }
@@ -260,6 +252,32 @@ mod tests {
 		let names = rsc_names(&rsc);
 		assert_eq!(names.get(&7), Some(&vec!["a.dmi".to_owned(), "icons/a.dmi".to_owned()]));
 		assert_eq!(names.get(&8), None);
+	}
+
+	#[test]
+	fn a_file_dir_outside_the_project_directory_is_searched_there() {
+		let top = std::env::temp_dir().join(format!("auxtools-resources-{}", std::process::id()));
+		let project = top.join("project");
+		std::fs::create_dir_all(project.join("shared")).unwrap();
+		std::fs::create_dir_all(top.join("shared")).unwrap();
+		std::fs::write(top.join("shared/a.dmi"), "outside").unwrap();
+		std::fs::write(top.join("shared/b.dmi"), "outside").unwrap();
+		std::fs::write(project.join("shared/b.dmi"), "inside").unwrap();
+		let absolute = top.join("shared").to_string_lossy().replace('\\', "/");
+		let found = (
+			resolve(&project, &["../shared".to_owned()], "a.dmi"),
+			resolve(&project, &["../shared".to_owned()], "b.dmi"),
+			resolve(&project, std::slice::from_ref(&absolute), "a.dmi")
+		);
+		std::fs::remove_dir_all(&top).unwrap();
+		assert_eq!(
+			found,
+			(
+				Some(PathBuf::from("../shared/a.dmi")),
+				Some(PathBuf::from("../shared/b.dmi")),
+				Some(Path::new(&absolute).join("a.dmi"))
+			)
+		);
 	}
 
 	#[test]

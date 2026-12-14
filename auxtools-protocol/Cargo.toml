@@ -11,7 +11,7 @@ license = "GPL-3.0"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-bincode = "1"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 dmasm = { workspace = true }
 
 [lints]

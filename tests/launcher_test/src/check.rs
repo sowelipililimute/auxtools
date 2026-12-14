@@ -97,10 +97,7 @@ pub fn checks() {
 			&["--byond-version", "516"],
 			"error: invalid value '516' for --byond-version: expected a BYOND build such as 516.1689. Run 'auxtools check --help' for usage.\n"
 		),
-		(
-			&["--pid", "1"],
-			"error: --pid cannot be used with 'check': it does not select an existing world\n"
-		)
+		(&["--pid", "1"], "error: --pid cannot be used with 'check'\n")
 	] {
 		let (code, out, err) = check(&dir, args);
 		assert_eq!((code, out.as_str(), err.as_str()), (1, "", said), "`auxtools check {}`", args.join(" "));

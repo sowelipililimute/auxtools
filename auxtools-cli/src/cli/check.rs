@@ -4,6 +4,7 @@ use std::{
 };
 
 use dmasm::{
+	diagnostic::{Diagnostic, Id},
 	reload::{ParseOptions, ProcKey, Snapshot},
 	ByondVersion
 };
@@ -47,7 +48,22 @@ struct Panicked {
 	message: String
 }
 
-fn catching_panics<T>(run: impl FnOnce() -> T) -> std::result::Result<T, Panicked> {
+struct Panics(Arc<Mutex<Option<Panicked>>>);
+
+impl Panics {
+	fn take_last(&self) -> Option<Panicked> {
+		self.0.lock().unwrap().take()
+	}
+}
+
+fn not_checked_because(error: &Diagnostic, panics: &Panics) -> String {
+	match (error.id, panics.take_last()) {
+		(Id::CompilerPanicked, Some(panic)) => format!("{} at {}: {}", error, panic.place, panic.message),
+		_ => error.to_string()
+	}
+}
+
+fn catching_panics<T>(run: impl FnOnce(&Panics) -> T) -> std::result::Result<T, Panicked> {
 	let here = std::thread::current().id();
 	let last = Arc::new(Mutex::new(None));
 	let elsewhere = Arc::new(std::panic::take_hook());
@@ -61,7 +77,8 @@ fn catching_panics<T>(run: impl FnOnce() -> T) -> std::result::Result<T, Panicke
 			message: panic.payload_as_str().unwrap_or_default().to_owned()
 		});
 	}));
-	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+	let panics = Panics(last.clone());
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&panics)));
 	std::panic::set_hook(Box::new(move |panic| restored(panic)));
 	result.map_err(|_| {
 		last.lock().unwrap().take().unwrap_or(Panicked {
@@ -90,12 +107,12 @@ pub fn check(args: &args::Check) -> Result<()> {
 		defines: args.defines.iter().map(|define| parse_define(define)).collect(),
 		byond: Some((major, build))
 	};
-	let read = catching_panics(|| -> Result<_> {
-		let mut snapshot = Snapshot::parse(&name, &options).map_err(|e| format!("{}", e))?;
+	let read = catching_panics(|panics| -> Result<_> {
+		let mut snapshot = Snapshot::parse(&name, &options).map_err(|e| e.to_string())?;
 		snapshot.set_byond(ByondVersion::new(major, build));
 
 		let unread: Vec<String> = snapshot.parse_errors().iter().map(ToString::to_string).collect();
-		let found = snapshot.known_bugs();
+		let found = snapshot.known_bugs_describing(|error| not_checked_because(error, panics));
 		let procs = snapshot.procs().count() - found.not_checked.len();
 		Ok((unread, found, procs))
 	});
@@ -161,7 +178,7 @@ pub fn check(args: &args::Check) -> Result<()> {
 		summary += &format!(", {}", counted(unread.len(), "parse error", "parse errors"));
 	}
 	if !found.bugs.is_empty() {
-		return Err(Failure(FOUND, format!("{}", summary)));
+		return Err(Failure(FOUND, summary));
 	}
 	if !args.json {
 		say!("{}", summary);
@@ -171,21 +188,37 @@ pub fn check(args: &args::Check) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-	use super::catching_panics;
+	use dmasm::diagnostic::{Diagnostic, Id};
+
+	use super::{catching_panics, not_checked_because};
 
 	#[test]
 	fn only_a_panic_nothing_caught_is_reported() {
-		let caught = catching_panics(|| {
+		let caught = catching_panics(|_| {
 			let inner = std::panic::catch_unwind(|| panic!("caught inside"));
 			inner.is_err()
 		});
 		assert_eq!(caught, Ok(true));
 
-		let reported = catching_panics(|| -> u32 { panic!("nothing caught {}", 7) }).unwrap_err();
+		let reported = catching_panics(|_| -> u32 { panic!("nothing caught {}", 7) }).unwrap_err();
 		assert_eq!(reported.message, "nothing caught 7");
 		assert!(reported.place.contains("check.rs:"), "{}", reported.place);
 
-		let after = catching_panics(|| 5);
+		let after = catching_panics(|_| 5);
 		assert_eq!(after, Ok(5));
+	}
+
+	#[test]
+	fn a_compiler_panic_says_where_and_what() {
+		let said = catching_panics(|panics| {
+			let refused = Diagnostic::error(Id::ExpectedLValue, "expected an assignable expression");
+			let _ = std::panic::catch_unwind(|| panic!("no operand {}", 2));
+			let panicked = Diagnostic::error(Id::CompilerPanicked, "the compiler panicked");
+			(not_checked_because(&panicked, panics), not_checked_because(&refused, panics))
+		})
+		.unwrap();
+		let (place, message) = said.0.strip_prefix("the compiler panicked at ").unwrap().rsplit_once(": ").unwrap();
+		assert!(place.contains("check.rs:") && message == "no operand 2", "{}", said.0);
+		assert_eq!(said.1, "expected an assignable expression");
 	}
 }

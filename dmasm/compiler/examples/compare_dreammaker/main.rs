@@ -120,7 +120,7 @@ fn main() -> ExitCode {
                         let allowed = if k.on_rounding_glibc {
                             compare::Allowed::RoundedAngles
                         } else {
-                            compare::Allowed::Anything
+                            compare::Allowed::Mismatch
                         };
                         (k.path.clone(), allowed)
                     })

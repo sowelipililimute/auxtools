@@ -1,45 +1,25 @@
 # Resources before the world has loaded them
 
-When the launcher starts a world, the debugger attaches before BYOND loads the world's resources.
-Calling `fcopy_rsc()` during that window allocates cache IDs that BYOND later reuses for other
-files from the build. Any other world loads the debug library after its resources are already
-loaded.
+A launched world's debugger attaches before BYOND loads the world's resources, whereas any other
+world loads the debug library after its resources are loaded. Calling `fcopy_rsc()` before
+resources load allocates cache IDs that BYOND later reuses for other files from the build.
 
-## Built resources in `.dmb` and `.rsc`
+Until resources are loaded, the assembler never calls `fcopy_rsc()`. Instead, it finds a file's ID
+by content, looking up its BYOND CRC (`byond_crc`) in the `.dmb`'s resource table. `built_file`
+reads the names of in-use records in the `.rsc` next to the `.dmb` to tell which files came with
+the build. Both files come from the command line captured at attach (see
+[attaching to a launched DreamDaemon](0021-attaching-to-a-launched-dreamdaemon.md)), and their
+layouts are in [reading `.dmb` tables](../cli/0001-read-dmb-tables-in-dreammakers-order.md).
 
-The `.dmb`'s resource table lists each built resource's CRC by resource ID, using BYOND's own CRC
-computed by `byond_crc` in `auxtools-dm/src/dmb_tables.rs`. The `.rsc` file next to the `.dmb` is a
-sequence of records:
+Resources count as loaded unless the launch path says otherwise: the launcher's attach marks them
+loading, the helper `/world/New` marks them loaded, and a world without that hook is marked loaded
+at once. `world/New` runs once the world has read its data and before any client logs in. Because
+the helper `/world/New` reports before `..()` (before the world's own `New`), waiting reloads apply
+before any client can see the world.
 
-| Offset in the record | Size | Field |
-|---|---|---|
-| 0 | `u32` | length: the number of bytes after the in-use flag |
-| 4 | `u8` | in-use flag |
-| 5 | `u8` | type |
-| 6 | `u32` | CRC |
-| 10 | `u32` | time |
-| 14 | `u32` | time |
-| 18 | `u32` | data length |
-| 22 | NUL-terminated | name, with backslashes |
-| after the name | | data |
-
-The next record begins `5 + length` bytes after the start of the current record. `built_file` reads
-the names of in-use `.rsc` records to tell which files came with the build, skipping unused records
-and converting backslashes in names to slashes.
-
-## Waiting for resources to load
-
-- Resources count as loaded unless the launch path says otherwise. The launcher's attach marks them
-  as loading, and the helper `/world/New` marks them as loaded. A world without that hook is marked
-  as loaded immediately.
-- `world/New` runs once the world has read its data and before any client logs in. The helper
-  `/world/New` reports to the debugger before calling `..()`, and therefore before the world's own
-  `New`, so reloads that waited for resources are applied before any client can see the world.
-- Until resources are loaded, the assembler does not call `fcopy_rsc()`. Instead, it resolves a
-  file's ID by content by looking up the file's BYOND CRC in the `.dmb`'s resource table.
-- A reload that names a file not in the build waits until resources are loaded. Once one reload
-  waits, every later reload waits as well so reloads are always applied in the order they were
-  sent.
+While resources are not loaded, a reload waits if it names a file not in the build or carries
+resource files to reload (built or not). Once one reload waits, every later reload waits too, so
+reloads always apply in the order sent.
 
 ## Applies to
 

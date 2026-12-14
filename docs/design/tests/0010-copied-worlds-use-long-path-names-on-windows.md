@@ -1,15 +1,13 @@
 # Using long path names for copied test worlds on Windows
 
-On Windows, `dap_test` converts the directory of any copied world that includes a skin or script to
-its long path name with `GetLongPathNameW` before building it.
-
-Windows can name the temporary directory in 8.3 short form, such as `RUNNER~1` on CI runners. When a
-world sits under an 8.3 path, DreamMaker rejects included `.dmf` or `.dms` files as outside the
-world, causing compilation to fail. Calling `long_name` avoids that failure on Windows and returns
-the directory unchanged on other platforms.
+On Windows, `dap_test` expands a copied world's directory to its long path name via `long_name`
+(`GetLongPathNameW`) before building it. Windows can give the temporary directory an 8.3 short name
+such as `RUNNER~1` on CI runners, and under an 8.3 path DreamMaker rejects included `.dmf` and
+`.dms` files as outside the world and fails the build.
 
 ## Applies to
 
 - `tests/dap_test/src/groups/reloading.rs`: `long_name`
 - `tests/dap_test/src/groups/skins.rs`: caller of `long_name`
 - `tests/dap_test/src/groups/scripts.rs`: caller of `long_name`
+- `tests/dap_test/src/groups/breakpoints.rs`: `files_with_one_name`

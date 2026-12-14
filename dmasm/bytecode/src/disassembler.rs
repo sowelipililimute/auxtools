@@ -5,6 +5,10 @@ pub trait DisassembleEnv {
     fn get_variable_name(&mut self, index: u32) -> Option<Vec<u8>>;
     fn get_proc_name(&mut self, index: u32) -> Option<String>;
     fn value_to_string_data(&mut self, tag: u32, data: u32) -> Option<Vec<u8>>;
+
+    fn has_caller_and_callee(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, PartialEq)]

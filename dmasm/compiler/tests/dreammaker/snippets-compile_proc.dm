@@ -8,6 +8,54 @@
 	var/const/k = 1000
 /proc/f()
 	return (7 && /datum/t::k)
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	g().x
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	a.g()
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	(a.g())
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	g()
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	l[1].g()
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	l[1].d.g()
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	a.g().d.g()
+// Guards: a_discarded_call_is_a_call_statement (compile_proc.rs)
+/datum/var/datum/d
+/datum/var/x
+/datum/proc/g()
+/datum/proc/f(datum/a, list/l)
+	a.g().x
 // Guards: a_dropped_if_forgets_the_cache (compile_proc.rs)
 /datum/t
 	var/list/l = list(1)
@@ -423,6 +471,21 @@ var/g
 // Guards: cmptext_with_more_than_two (compile_proc.rs)
 /proc/f(a)
 	return cmptext(a, "A", "b")
+// Guards: an_assignment_to_a_computed_target_keeps_its_value_with_push_top (compile_proc.rs)
+/datum/var/x
+/datum/proc/g()
+/proc/f(datum/a, list/l, c)
+	return a.g().x = c
+// Guards: an_assignment_to_a_computed_target_keeps_its_value_with_push_top (compile_proc.rs)
+/datum/var/x
+/datum/proc/g()
+/proc/f(datum/a, list/l, c)
+	return l[1].x = c
+// Guards: an_assignment_to_a_computed_target_keeps_its_value_with_push_top (compile_proc.rs)
+/datum/var/x
+/datum/proc/g()
+/proc/f(datum/a, list/l, c)
+	return a.x = c
 // Guards: chain_kept_after_call (compile_proc.rs)
 /datum/var/datum/m
 /datum/var/x
@@ -781,6 +844,42 @@ var/gx = 1
 /proc/f(list/L)
 	animate(arglist(L))
 	return animate(arglist(L))
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	return (a in b):s
+/datum/t
+	var/static/s
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	a in b
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	a == b
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	cmptext(a, b)
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	if ((a in b))
+		return 1
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	if (TRUE && (a in b))
+		return 1
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	return (a == b) ? 1 : 2
+// Guards: a_comparison_leaves_its_result_in_the_test_flag (compile_proc.rs)
+/datum/var/x
+/proc/f(a, b)
+	return (a in b):x
 // Guards: or_assign_saves_the_cache_for_some_values (compile_proc.rs)
 var/gx = 1
 /datum/t

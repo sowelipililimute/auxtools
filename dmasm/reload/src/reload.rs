@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub use dreammaker::ast::InputType;
 use dreammaker::ast::{Block, Parameter, Statement};
 use dreammaker::objtree::{ObjectTree, ProcValue, TypeRef};
 use dreammaker::preprocessor::DefineHistory;
 use dreammaker::{Context, FileId, Severity};
 
 use crate::compiler::{
-    compile_proc, definition_order, definition_order_at, CompiledProc, ProcSource,
+    compile_proc, definition_order, definition_order_at, CompiledProc, ProcSource, VisitingOrder,
 };
 use crate::diagnostic::{Diagnostic, Id};
 use crate::syntax;
@@ -18,13 +19,16 @@ mod moved;
 mod reparent;
 #[path = "reload_retargeted.rs"]
 mod retargeted;
+use crate::encodings::{var_flags, ChoiceSource, InClause};
 use crate::{ByondVersion, Instruction, Node, StaticScope};
 pub use reparent::{Reparented, ReparentedType};
 
 mod global_init;
 pub mod locals;
 mod resources;
-pub use global_init::{GlobalInit, StaticOwner};
+pub use global_init::{
+    init_fingerprint, BuiltStatic, BuiltStaticKind, BuiltStaticValue, GlobalInit, StaticOwner,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -52,27 +56,8 @@ pub struct ProcReload {
     pub params: Vec<Param>,
     pub settings: Option<ProcSettings>,
     pub statics: Vec<StaticVar>,
-    #[cfg_attr(feature = "serde", serde(default, with = "warning_texts"))]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub warnings: Vec<Diagnostic>,
-}
-
-#[cfg(feature = "serde")]
-mod warning_texts {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    use crate::diagnostic::{Diagnostic, Id};
-
-    pub fn serialize<S: Serializer>(warnings: &[Diagnostic], to: S) -> Result<S::Ok, S::Error> {
-        to.collect_seq(warnings.iter().map(ToString::to_string))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Diagnostic>, D::Error> {
-        let texts = Vec::<String>::deserialize(from)?;
-        Ok(texts
-            .into_iter()
-            .map(|text| Diagnostic::warning(Id::Text, text))
-            .collect())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,13 +71,63 @@ pub struct StaticVar {
     pub constant: bool,
 }
 
+const EXTRA_INPUT_FLAGS: InputType = InputType::COMMAND_TEXT.union(InputType::COLOR);
+
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "ParamWire", into = "ParamWire")
+)]
 pub struct Param {
     pub name: String,
-    pub input: u32,
-    pub input_extra: u32,
+    pub input: InputType,
     pub in_list: InList,
+}
+
+impl Param {
+    pub const fn input_words(&self) -> (u32, u32) {
+        let valid = self.input.difference(InputType::LIST);
+        let low = valid.bits() & 0xFFFF;
+        let extra = valid.intersection(EXTRA_INPUT_FLAGS).bits() >> 16;
+        (low, extra)
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename = "Param")]
+struct ParamWire {
+    name: String,
+    input: u32,
+    input_extra: u32,
+    in_list: InList,
+}
+
+#[cfg(feature = "serde")]
+impl From<Param> for ParamWire {
+    fn from(param: Param) -> Self {
+        let (input, input_extra) = param.input_words();
+        ParamWire {
+            name: param.name,
+            input,
+            input_extra,
+            in_list: param.in_list,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<ParamWire> for Param {
+    fn from(wire: ParamWire) -> Self {
+        let extra = (wire.input_extra << 16) & EXTRA_INPUT_FLAGS.bits();
+        let bits = (wire.input & 0xFFFF) | extra;
+        Param {
+            name: wire.name,
+            input: InputType::from_bits_truncate(bits),
+            in_list: wire.in_list,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,10 +140,18 @@ pub enum InList {
 
 fn builtin_in_list(in_list: Option<&dreammaker::ast::Expression>) -> Option<u32> {
     use dreammaker::ast::{Expression, Follow, Term};
-    const NO_RANGE: u32 = 0x7D;
-    const NOT_RANGED: u32 = 0x7F;
+    let unranged = |source| InClause {
+        source,
+        range: InClause::NOT_RANGED,
+    };
     let Some(expression) = in_list else {
-        return Some(NO_RANGE << 8 | 1);
+        return Some(
+            InClause {
+                source: ChoiceSource::View,
+                range: InClause::NO_RANGE,
+            }
+            .encode(),
+        );
     };
     let Expression::Base { term, follow } = expression else {
         return None;
@@ -121,25 +164,28 @@ fn builtin_in_list(in_list: Option<&dreammaker::ast::Expression>) -> Option<u32>
         })
         .collect::<Option<_>>()?;
     let is_usr = |e: &Expression| matches!(e, Expression::Base { term, follow } if follow.is_empty() && matches!(&term.elem, Term::Ident(i) if i.as_str() == "usr"));
-    match (&term.elem, fields.as_slice()) {
-        (Term::Ident(name), []) if name.as_str() == "world" => Some(NOT_RANGED << 8 | 0x10),
+    let clause = match (&term.elem, fields.as_slice()) {
+        (Term::Ident(name), []) if name.as_str() == "world" => unranged(ChoiceSource::World),
         (Term::Ident(name), [] | ["contents"]) if name.as_str() == "usr" => {
-            Some(NOT_RANGED << 8 | 8)
+            unranged(ChoiceSource::Usr)
         }
-        (Term::Ident(name), ["loc"]) if name.as_str() == "usr" => Some(NOT_RANGED << 8 | 3),
+        (Term::Ident(name), ["loc"]) if name.as_str() == "usr" => unranged(ChoiceSource::UsrLoc),
         (Term::Call(name, args), []) => {
-            let kind = match name.as_str() {
-                "view" => 1,
-                "oview" => 2,
-                "range" => 5,
-                "orange" => 6,
+            let source = match name.as_str() {
+                "view" => ChoiceSource::View,
+                "oview" => ChoiceSource::OView,
+                "range" => ChoiceSource::Range,
+                "orange" => ChoiceSource::ORange,
                 _ => return None,
             };
-            let mut range = NO_RANGE;
+            let mut range = InClause::NO_RANGE;
             for arg in args.iter() {
                 match arg {
                     Expression::Base { term, follow } if follow.is_empty() => match term.elem {
-                        Term::Int(n) if (0..NO_RANGE as i32).contains(&n) && range == NO_RANGE => {
+                        Term::Int(n)
+                            if (0..InClause::NO_RANGE as i32).contains(&n)
+                                && range == InClause::NO_RANGE =>
+                        {
                             range = n as u32
                         }
                         _ if is_usr(arg) => {}
@@ -148,10 +194,11 @@ fn builtin_in_list(in_list: Option<&dreammaker::ast::Expression>) -> Option<u32>
                     _ => return None,
                 }
             }
-            Some(range << 8 | kind)
+            InClause { source, range }
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(clause.encode())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,44 +236,57 @@ impl Default for ProcSettings {
 }
 
 impl ProcSettings {
+    pub const HIDDEN: u32 = 0x001;
+    pub const SRC_EQUALS: u32 = 0x002;
+    pub const WAITFOR: u32 = 0x004;
+    pub const INVISIBILITY_SET: u32 = 0x008;
+    pub const INVISIBILITY_NONZERO: u32 = 0x010;
+    pub const NO_CATEGORY: u32 = 0x020;
+    pub const NO_POPUP_MENU: u32 = 0x040;
+    pub const LONG_RECORD: u32 = 0x080;
+    pub const BACKGROUND: u32 = 0x100;
+    pub const INSTANT: u32 = 0x200;
+    const NEEDS_LONG_RECORD: u32 =
+        Self::INVISIBILITY_SET | Self::INVISIBILITY_NONZERO | Self::BACKGROUND | Self::INSTANT;
+
     pub fn flags(&self) -> u32 {
         let mut flags = 0;
         if self.hidden {
-            flags |= 0x01;
+            flags |= Self::HIDDEN;
         }
         if self.src.is_some_and(|(equals, _)| equals) {
-            flags |= 0x02;
+            flags |= Self::SRC_EQUALS;
         }
         if self.waitfor {
-            flags |= 0x04;
+            flags |= Self::WAITFOR;
         }
         if self.no_category {
-            flags |= 0x20;
+            flags |= Self::NO_CATEGORY;
         }
         if let Some(invisibility) = self.invisibility {
-            flags |= 0x08;
+            flags |= Self::INVISIBILITY_SET;
             if invisibility != 0 {
-                flags |= 0x10;
+                flags |= Self::INVISIBILITY_NONZERO;
             }
         }
         if !self.popup_menu {
-            flags |= 0x40;
+            flags |= Self::NO_POPUP_MENU;
         }
         if self.background {
-            flags |= 0x100;
+            flags |= Self::BACKGROUND;
         }
         if self.instant {
-            flags |= 0x200;
+            flags |= Self::INSTANT;
         }
-        if flags & 0x318 != 0 {
-            flags |= 0x80;
+        if flags & Self::NEEDS_LONG_RECORD != 0 {
+            flags |= Self::LONG_RECORD;
         }
         flags
     }
 
     pub fn packed(&self) -> u32 {
         let (range, kind) = match self.src {
-            None => (0xFF, 0),
+            None => (InClause::SETTING_UNRANGED, ChoiceSource::None.word()),
             Some((_, word)) => (word >> 8, word & 0xFF),
         };
         let invisibility = match self.invisibility {
@@ -237,7 +297,16 @@ impl ProcSettings {
         range | kind << 8 | invisibility << 16
     }
 
-    pub const FLAGS: u32 = 0x3FF;
+    pub const FLAGS: u32 = Self::HIDDEN
+        | Self::SRC_EQUALS
+        | Self::WAITFOR
+        | Self::INVISIBILITY_SET
+        | Self::INVISIBILITY_NONZERO
+        | Self::NO_CATEGORY
+        | Self::NO_POPUP_MENU
+        | Self::LONG_RECORD
+        | Self::BACKGROUND
+        | Self::INSTANT;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -609,6 +678,7 @@ const PRELUDE: &str = "<hot reload prelude>";
 pub struct Snapshot {
     ctx: Context,
     tree: ObjectTree,
+    order: VisitingOrder,
     procs: BTreeMap<ProcKey, (String, String, usize)>,
     defines: Option<DefineHistory>,
     stopped: bool,
@@ -616,23 +686,43 @@ pub struct Snapshot {
     byond: ByondVersion,
     root: Option<PathBuf>,
     debug_names: HashMap<PathBuf, String>,
-    default_lines: std::sync::Mutex<HashMap<ProcKey, DefaultLines>>,
+    recorded_lines: std::sync::Mutex<HashMap<ProcKey, RecordedLines>>,
     folded: std::collections::BTreeSet<dreammaker::Location>,
     mended: HashSet<FileId>,
-    moved_defaults: Vec<(FileId, String, u32)>,
+    built_defaults: Vec<MovedDefault>,
     skin: Option<PathBuf>,
     maps: Vec<PathBuf>,
+    scripts: Vec<PathBuf>,
     resource_index: std::sync::OnceLock<resources::Index>,
+    default_scope_reads: std::sync::OnceLock<Vec<(String, Vec<String>)>>,
+    declarations: std::sync::OnceLock<Declarations>,
 }
+
+type Declarations = HashMap<(crate::compiler::Declared, String), Vec<(String, bool)>>;
 
 pub struct FileReload {
     pub changes: Changes,
     patched: Vec<(ProcKey, ProcValue)>,
     files: Vec<FileId>,
-    moved: Vec<(FileId, String, u32)>,
+    moved: Vec<MovedDefault>,
+    readers: Vec<ProcKey>,
 }
 
-type DefaultLines = Vec<(Vec<u8>, u32)>;
+#[derive(Clone)]
+struct MovedDefault {
+    ty: dreammaker::objtree::TypeIndex,
+    name: dreammaker::ast::Ident,
+    from: Vec<dreammaker::Location>,
+    to: dreammaker::Location,
+    expression: Option<dreammaker::ast::Expression>,
+}
+
+type RecordedLines = std::collections::BTreeSet<u32>;
+
+struct Patched {
+    previous: Vec<(ProcKey, Option<ProcValue>)>,
+    moved: Vec<MovedDefault>,
+}
 
 type ProcDeclaration = (
     dreammaker::ast::ProcDeclKind,
@@ -647,21 +737,25 @@ type FunctionMacro = (String, Vec<String>, bool, Vec<dreammaker::lexer::Token>);
 struct ValueOf<'a> {
     proc_path: Option<&'a str>,
     statics: &'a [(String, u32, String)],
+    later: &'a [(String, String)],
     declared: &'a str,
 }
 
 struct Reparsed {
     file: FileId,
     procs: Vec<(ProcKey, ProcValue, ProcValue)>,
-    moved: Vec<(String, u32)>,
+    moved: Vec<MovedDefault>,
 }
 
 impl Snapshot {
     pub fn parse(dme: &Path, options: &ParseOptions) -> Result<Snapshot, String> {
         let ctx = Context::default();
-        if let Some((major, build)) = options.byond {
-            ByondVersion::new(major, build).read_as(&ctx);
-        }
+        options
+            .byond
+            .map_or(ByondVersion::LATEST, |(major, build)| {
+                ByondVersion::new(major, build)
+            })
+            .read_as(&ctx);
         let mut pp = dreammaker::Preprocessor::new(&ctx, dme.to_owned())
             .map_err(|e| format!("could not read {}: {}", dme.display(), e))?;
 
@@ -691,6 +785,7 @@ impl Snapshot {
         };
         let skin = pp.skins().last().cloned();
         let maps = pp.maps().to_vec();
+        let scripts = pp.scripts().to_vec();
         let defines = pp.finalize();
         let mut snapshot = Self::from_tree(ctx, tree);
         snapshot.defines = Some(defines);
@@ -703,6 +798,7 @@ impl Snapshot {
         };
         snapshot.skin = skin.map(relative);
         snapshot.maps = maps.into_iter().map(relative).collect();
+        snapshot.scripts = scripts.into_iter().map(relative).collect();
         if snapshot.root.is_some() {
             let read: HashSet<PathBuf> = snapshot
                 .files()
@@ -716,7 +812,7 @@ impl Snapshot {
                 .collect();
         }
         if let Some((major, build)) = options.byond {
-            snapshot.byond = ByondVersion::new(major, build);
+            snapshot.set_byond(ByondVersion::new(major, build));
         }
         snapshot.fold_const_initializers();
         Ok(snapshot)
@@ -748,72 +844,77 @@ impl Snapshot {
                 before.insert((*key).clone(), self.compile(key));
             }
         }
-        let previous: Vec<(ProcKey, Option<ProcValue>)> = pairs
+        let moved: Vec<MovedDefault> = reparsed
             .iter()
-            .map(|(key, _, new_value)| {
-                (
-                    (*key).clone(),
-                    self.patched.insert((*key).clone(), (*new_value).clone()),
-                )
+            .flat_map(|file| file.moved.iter().cloned())
+            .collect();
+        let readers: Vec<(ProcKey, Result<CompiledProc, Diagnostic>)> = self
+            .default_readers(&moved)
+            .into_iter()
+            .filter(|key| {
+                !pairs.iter().any(|(had, old_value, new_value)| {
+                    *had == key && old_value.code != new_value.code
+                })
+            })
+            .map(|key| {
+                let compiled = self.compile(&key);
+                (key, compiled)
             })
             .collect();
-        let moved: Vec<(FileId, String, u32)> = reparsed
-            .iter()
-            .flat_map(|file| {
-                file.moved
-                    .iter()
-                    .map(move |(name, line)| (file.file, name.clone(), *line))
-            })
-            .collect();
-        let reader = {
-            let all: Vec<&(FileId, String, u32)> =
-                moved.iter().chain(&self.moved_defaults).collect();
-            let changed = pairs
+        let undo = self.patch(
+            pairs
                 .iter()
-                .filter(|(_, old_value, new_value)| old_value.code != new_value.code)
-                .map(|(key, ..)| *key);
-            self.records_moved_default(&all, changed)
-        };
-        if reader.is_none() {
-            for (key, old_value, new_value) in &pairs {
-                let recompiled = |snapshot: &Snapshot| {
-                    snapshot.compile_code(key).and_then(|mut reload| {
-                        snapshot.compile_in_lists(key, &mut reload, |_, _| false)?;
-                        Ok(reload)
-                    })
-                };
-                let reload = if old_value.code != new_value.code {
-                    recompiled(self)
-                } else if let Some(old_code) = before.remove(*key) {
-                    match line_change(old_code, self.compile(key), old_value, new_value) {
-                        LineChange::Same => continue,
-                        LineChange::Moved(lines) => {
-                            changes.plan.line_moves.push(LineMove {
-                                proc: (*key).clone(),
-                                lines,
-                            });
-                            continue;
-                        }
-                        LineChange::Recompile => recompiled(self),
+                .map(|(key, _, new_value)| ((*key).clone(), (*new_value).clone())),
+            &moved,
+        );
+        for (key, old_value, new_value) in &pairs {
+            let reload = if old_value.code != new_value.code {
+                self.compile_with_lists(key)
+            } else if let Some(old_code) = before.remove(*key) {
+                match line_change(old_code, self.compile(key), old_value, new_value) {
+                    LineChange::Same => continue,
+                    LineChange::Moved(lines) => {
+                        changes.plan.line_moves.push(LineMove {
+                            proc: (*key).clone(),
+                            lines,
+                        });
+                        continue;
                     }
-                } else {
-                    continue;
-                };
-                match reload {
-                    Ok(reload) => changes.plan.reloads.push(reload),
-                    Err(e) => changes.refused.push(self.uncompiled(key, &e)),
+                    LineChange::Recompile => self.compile_with_lists(key),
                 }
+            } else {
+                continue;
+            };
+            match reload {
+                Ok(reload) => changes.plan.reloads.push(reload),
+                Err(e) => changes.refused.push(self.uncompiled(key, &e)),
             }
         }
-        for (key, value) in previous {
-            match value {
-                Some(value) => self.patched.insert(key, value),
-                None => self.patched.remove(&key),
+        let reloaded: HashSet<ProcKey> = changes
+            .plan
+            .reloads
+            .iter()
+            .map(|r| r.proc.clone())
+            .collect();
+        for (key, before) in &readers {
+            if reloaded.contains(key) {
+                continue;
+            }
+            let (Ok(before), Ok(after)) = (before, self.compile(key)) else {
+                continue;
             };
+            follow_reader(
+                &mut changes.plan,
+                &mut changes.refused,
+                key,
+                reader_change(before, &after),
+                || {
+                    self.compile_with_lists(key)
+                        .map_err(|e| self.uncompiled(key, &e))
+                },
+            );
         }
-        if let Some(key) = reader {
-            return Err(format!("{key} reads a moved variable default via `::`"));
-        }
+        self.unpatch(undo);
         changes.keep_new_code(|key| {
             let (.., new_value) = pairs.iter().find(|(had, ..)| *had == key)?;
             new_value.code.as_ref()
@@ -829,6 +930,7 @@ impl Snapshot {
                 .collect(),
             files,
             moved,
+            readers: readers.into_iter().map(|(key, _)| key).collect(),
         })
     }
 
@@ -884,25 +986,33 @@ impl Snapshot {
             }
             new.add(ty, id);
         }
-        if old.vars != new.vars {
+        if !old.same_vars(&new) {
             return Err("file variables changed".to_owned());
         }
         if old.declarations != new.declarations {
             return Err("proc declarations changed".to_owned());
         }
-        let moved: Vec<(&String, u32)> = old
-            .var_lines
-            .iter()
-            .filter_map(|(k, line)| {
-                new.var_lines
-                    .get(k)
-                    .filter(|n| *n != line)
-                    .map(|_| (&k.1, *line))
-            })
-            .collect();
-        if !moved.is_empty() {
-            if let Some(key) = self.reads_moved_default(id, &moved) {
-                return Err(format!("{key} reads a moved variable default via `::`"));
+        let mut moved = vec![];
+        for ty in tree.iter_types() {
+            let Some(built) = self.find_type(&ty.get().path) else {
+                continue;
+            };
+            for (name, var) in ty.get().vars.iter() {
+                let Some(had) = built.get().vars.get(name) else {
+                    continue;
+                };
+                if var.value.location.file == id
+                    && had.value.location.file == id
+                    && default_locations(&had.value) != default_locations(&var.value)
+                {
+                    moved.push(MovedDefault {
+                        ty: built.index(),
+                        name: name.clone(),
+                        from: default_locations(&had.value),
+                        to: var.value.location,
+                        expression: var.value.expression.clone(),
+                    });
+                }
             }
         }
         let mut pairs = vec![];
@@ -973,26 +1083,63 @@ impl Snapshot {
         Ok(Reparsed {
             file: id,
             procs: pairs,
-            moved: moved
-                .into_iter()
-                .map(|(name, line)| (name.clone(), line))
-                .collect(),
+            moved,
         })
     }
 
     pub fn keep(&mut self, reload: FileReload) {
-        let default_lines = self.default_lines.get_mut().unwrap();
-        for (key, _) in &reload.patched {
-            default_lines.remove(key);
+        let recorded_lines = self.recorded_lines.get_mut().unwrap();
+        for key in reload
+            .patched
+            .iter()
+            .map(|(key, _)| key)
+            .chain(&reload.readers)
+        {
+            recorded_lines.remove(key);
         }
         self.patched.extend(reload.patched);
         self.mended.extend(reload.files);
-        for moved in reload.moved {
-            if !self.moved_defaults.contains(&moved) {
-                self.moved_defaults.push(moved);
+        for built in self.move_defaults(&reload.moved) {
+            if !self
+                .built_defaults
+                .iter()
+                .any(|had| had.ty == built.ty && had.name == built.name)
+            {
+                self.built_defaults.push(built);
             }
         }
         self.resource_index = Default::default();
+    }
+
+    pub fn with_kept<R>(&mut self, reload: &FileReload, f: impl FnOnce(&Snapshot) -> R) -> R {
+        let undo = self.patch(reload.patched.iter().cloned(), &reload.moved);
+        let result = f(self);
+        self.unpatch(undo);
+        result
+    }
+
+    fn patch(
+        &mut self,
+        patched: impl Iterator<Item = (ProcKey, ProcValue)>,
+        moved: &[MovedDefault],
+    ) -> Patched {
+        let previous = patched
+            .map(|(key, value)| (key.clone(), self.patched.insert(key, value)))
+            .collect();
+        Patched {
+            previous,
+            moved: self.move_defaults(moved),
+        }
+    }
+
+    fn unpatch(&mut self, undo: Patched) {
+        self.move_defaults(&undo.moved);
+        for (key, value) in undo.previous {
+            match value {
+                Some(value) => self.patched.insert(key, value),
+                None => self.patched.remove(&key),
+            };
+        }
     }
 
     pub fn has_patches(&self) -> bool {
@@ -1001,7 +1148,11 @@ impl Snapshot {
 
     pub fn without_patches<R>(&mut self, f: impl FnOnce(&Snapshot) -> R) -> R {
         let patched = std::mem::take(&mut self.patched);
+        let built = std::mem::take(&mut self.built_defaults);
+        let moved = self.move_defaults(&built);
         let result = f(self);
+        self.move_defaults(&moved);
+        self.built_defaults = built;
         self.patched = patched;
         result
     }
@@ -1009,8 +1160,30 @@ impl Snapshot {
     pub fn clear_patches(&mut self) {
         self.patched.clear();
         self.mended.clear();
-        self.moved_defaults.clear();
+        let built = std::mem::take(&mut self.built_defaults);
+        self.move_defaults(&built);
+        self.recorded_lines.get_mut().unwrap().clear();
         self.resource_index = Default::default();
+    }
+
+    fn move_defaults(&mut self, moved: &[MovedDefault]) -> Vec<MovedDefault> {
+        let mut back = vec![];
+        for moved in moved {
+            let Some(var) = self.tree[moved.ty].vars.get_mut(&moved.name) else {
+                continue;
+            };
+            let to = var.value.location;
+            let expression = std::mem::replace(&mut var.value.expression, moved.expression.clone());
+            var.value.location = moved.to;
+            back.push(MovedDefault {
+                ty: moved.ty,
+                name: moved.name.clone(),
+                from: default_locations(&var.value),
+                to,
+                expression,
+            });
+        }
+        back
     }
 
     fn contents_of(&self, file: FileId) -> Result<FileContents<'_>, String> {
@@ -1040,9 +1213,8 @@ impl Snapshot {
         Ok(contents)
     }
 
-    pub fn from_tree(ctx: Context, mut tree: ObjectTree) -> Snapshot {
-        crate::compiler::new_tree();
-        crate::compiler::resolve_proc_references(&mut tree);
+    pub fn from_tree(ctx: Context, tree: ObjectTree) -> Snapshot {
+        let order = VisitingOrder::new(&tree);
         let mut procs = BTreeMap::new();
         for ty in tree.iter_types() {
             for name in ty.get().procs.keys() {
@@ -1063,6 +1235,7 @@ impl Snapshot {
         Snapshot {
             ctx,
             tree,
+            order,
             procs,
             defines: None,
             stopped: false,
@@ -1070,36 +1243,35 @@ impl Snapshot {
             byond: ByondVersion::LATEST,
             root: None,
             debug_names: HashMap::new(),
-            default_lines: std::sync::Mutex::new(HashMap::new()),
+            recorded_lines: std::sync::Mutex::new(HashMap::new()),
             folded: Default::default(),
             mended: Default::default(),
-            moved_defaults: vec![],
+            built_defaults: vec![],
             skin: None,
             maps: vec![],
+            scripts: vec![],
             resource_index: Default::default(),
+            default_scope_reads: Default::default(),
+            declarations: Default::default(),
         }
     }
 
     fn fold_const_initializers(&mut self) {
-        let described: Vec<(dreammaker::Location, String)> = self
+        let any_error = self
             .ctx
             .errors()
             .iter()
-            .filter(|e| e.severity() == Severity::Error)
-            .map(|e| (e.location(), e.description().to_owned()))
-            .collect();
-        let errors: Vec<dreammaker::Location> = described.iter().map(|(at, _)| *at).collect();
-        if errors.is_empty() {
+            .any(|e| e.severity() == Severity::Error);
+        if !any_error {
             return;
         }
-        let mut names: HashSet<String> = HashSet::new();
         loop {
             let mut found = vec![];
             for ty in self.tree.iter_types() {
                 for (name, var) in ty.get().vars.iter() {
                     let location = var.value.location;
                     if var.value.constant.is_some()
-                        || !errors.contains(&location)
+                        || !var.value.evaluation_failed
                         || self.folded.contains(&location)
                     {
                         continue;
@@ -1109,13 +1281,17 @@ impl Snapshot {
                     };
                     let is_const = ty
                         .get_var_declaration(name.as_str())
-                        .is_some_and(|d| d.var_type.flags.is_const());
+                        .is_some_and(|d| is_tree_constant(name.as_str(), d.get()));
                     if !is_const {
                         continue;
                     }
-                    if let Some(constant) =
-                        crate::compiler::fold_initializer(&self.tree, ty, expression, self.byond)
-                    {
+                    if let Some(constant) = crate::compiler::fold_initializer(
+                        &self.tree,
+                        &self.order,
+                        ty,
+                        expression,
+                        self.byond,
+                    ) {
                         found.push((ty.index(), name.clone(), constant, location));
                     }
                 }
@@ -1128,13 +1304,6 @@ impl Snapshot {
                     var.value.constant = Some(constant);
                 }
                 self.folded.insert(location);
-                names.insert(name.to_string());
-            }
-        }
-        for (location, description) in described {
-            let of = description.strip_prefix("recursive constant reference: ");
-            if of.is_some_and(|name| names.contains(name)) {
-                self.folded.insert(location);
             }
         }
     }
@@ -1145,6 +1314,8 @@ impl Snapshot {
 
     pub fn set_byond(&mut self, byond: ByondVersion) {
         self.byond = byond;
+        self.order = VisitingOrder::for_build(&self.tree, byond);
+        self.declarations = Default::default();
     }
 
     pub fn tree(&self) -> &ObjectTree {
@@ -1177,6 +1348,10 @@ impl Snapshot {
         &self.maps
     }
 
+    pub fn scripts(&self) -> &[PathBuf] {
+        &self.scripts
+    }
+
     pub fn client_script(&self) -> Result<Option<ClientScript>, String> {
         let Some(value) = self
             .find_type("/client")
@@ -1199,6 +1374,41 @@ impl Snapshot {
     pub fn proc_file(&self, key: &ProcKey) -> Option<String> {
         let (_, value) = self.find(key)?;
         Some(self.file_name(value.location.file))
+    }
+
+    pub fn proc_file_id(&self, key: &ProcKey) -> Option<FileId> {
+        let (_, value) = self.find(key)?;
+        let file = value.location.file;
+        (file != FileId::UNKNOWN && file != FileId::BUILTINS).then_some(file)
+    }
+
+    pub fn proc_local_scopes(&self, key: &ProcKey) -> Option<locals::LocalScopes> {
+        let (ty, value) = self.find(key)?;
+        let code = value.code.as_ref()?;
+        let file = value.location.file;
+        let default_file = (file != FileId::UNKNOWN && file != FileId::BUILTINS).then_some(file);
+        Some(locals::scopes_in_proc(
+            code,
+            default_file,
+            &value.end_lines,
+            &value.parameters,
+            Some(locals::FoldContext {
+                tree: &self.tree,
+                order: &self.order,
+                ty,
+                byond: self.byond,
+            }),
+        ))
+    }
+
+    pub fn proc_duplicate_local_scopes(&self, key: &ProcKey) -> Option<locals::LocalScopes> {
+        let (_, value) = self.find(key)?;
+        let code = value.code.as_ref()?;
+        if !locals::has_repeated_ordinary_locals(code) {
+            return None;
+        }
+        let extracted = self.proc_local_scopes(key)?;
+        extracted.has_duplicate_names().then_some(extracted)
     }
 
     pub fn proc_code(&self, key: &ProcKey) -> Option<&Block> {
@@ -1238,6 +1448,7 @@ impl Snapshot {
                     value_location(expression, value.location),
                     static_proc_path(&s.scope),
                     &visible_statics(&declared, &s.name, static_number(&s.scope)),
+                    &later_statics(&declared, &s.name, static_number(&s.scope)),
                 )?)),
                 _ => None,
             };
@@ -1309,6 +1520,7 @@ impl Snapshot {
         self.compile_synthetic(ty, "(in list)", block, location, true, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile_value(
         &self,
         ty: TypeRef,
@@ -1317,12 +1529,22 @@ impl Snapshot {
         location: dreammaker::Location,
         proc_path: Option<&str>,
         statics: &[(String, u32, String)],
+        later: &[(String, String)],
     ) -> Result<ProcReload, Diagnostic> {
         use dreammaker::ast::{Expression, Ident, PathOp, Prefab, RelativePath, Spanned, Term};
         let mut expression = expression.clone();
         let made = constructed_type(declared, &expression);
         if let (Some(declared), Expression::Base { term, .. }) = (made, &mut expression) {
-            if let Term::NewImplicit { args } = &term.elem {
+            let implicit_args = match &term.elem {
+                Term::NewImplicit { args } => Some(args.clone()),
+                Term::NewMiniExpr { expr, args }
+                    if expr.ident.as_str() == "__IMPLIED_TYPE__" && expr.fields.is_empty() =>
+                {
+                    Some(args.clone())
+                }
+                _ => None,
+            };
+            if let Some(args) = implicit_args {
                 let mut parts = declared.split('/').filter(|part| !part.is_empty());
                 let Some(first) = parts.next() else {
                     return Err(Diagnostic::error(
@@ -1336,7 +1558,7 @@ impl Snapshot {
                 }
                 term.elem = Term::NewPrefab {
                     prefab: Box::new(Prefab::from(path)),
-                    args: args.clone(),
+                    args,
                 };
             }
         }
@@ -1350,6 +1572,7 @@ impl Snapshot {
             Some(ValueOf {
                 proc_path,
                 statics,
+                later,
                 declared,
             }),
         )
@@ -1395,9 +1618,9 @@ impl Snapshot {
         debug_info: bool,
         value_of: Option<ValueOf<'_>>,
     ) -> Result<ProcReload, Diagnostic> {
-        let (proc_path, statics, value_type) = match value_of {
-            Some(of) => (of.proc_path, of.statics, Some(of.declared)),
-            None => (None, &[][..], None),
+        let (proc_path, statics, later, value_type) = match value_of {
+            Some(of) => (of.proc_path, of.statics, of.later, Some(of.declared)),
+            None => (None, &[][..], &[][..], None),
         };
         let value = ProcValue {
             location,
@@ -1409,10 +1632,12 @@ impl Snapshot {
             next_lines: Box::new([]),
             end_lines: Box::new([]),
             operator_lines: Box::new([]),
+            parse_order: 0,
         };
         let file = self.debug_file_name(location.file);
         let source = ProcSource {
             tree: &self.tree,
+            order: &self.order,
             ty,
             name,
             value: &value,
@@ -1424,7 +1649,7 @@ impl Snapshot {
         };
         let path = format!("{}/{}", ty.get().path, name);
         let compiled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::compiler::compile_proc_as(&source, proc_path, statics, value_type)
+            crate::compiler::compile_static_value(&source, proc_path, statics, later, value_type)
         })) {
             Ok(Ok(compiled)) => compiled,
             Ok(Err(e)) => return Err(e.diagnostic()),
@@ -1469,6 +1694,7 @@ impl Snapshot {
         let file = self.debug_file_name(value.location.file);
         let source = ProcSource {
             tree: &self.tree,
+            order: &self.order,
             ty,
             name,
             value,
@@ -1486,6 +1712,13 @@ impl Snapshot {
     }
 
     pub fn known_bugs(&self) -> KnownBugs {
+        self.known_bugs_describing(Diagnostic::to_string)
+    }
+
+    pub fn known_bugs_describing(
+        &self,
+        mut not_checked_because: impl FnMut(&Diagnostic) -> String,
+    ) -> KnownBugs {
         let mut found = KnownBugs::default();
         for key in self.procs() {
             let file = self.proc_file(key).unwrap_or_default();
@@ -1499,9 +1732,11 @@ impl Snapshot {
                         proc: key.clone(),
                         text: bug.text,
                     })),
-                Err(error) => found
-                    .not_checked
-                    .push((key.clone(), file, error.to_string())),
+                Err(error) => {
+                    found
+                        .not_checked
+                        .push((key.clone(), file, not_checked_because(&error)))
+                }
             }
         }
         found
@@ -1625,92 +1860,76 @@ impl Snapshot {
         }
     }
 
-    fn reads_moved_default(&self, file: FileId, moved: &[(&String, u32)]) -> Option<ProcKey> {
-        let file_name = self.debug_file_name(file).into_bytes();
-        let names: HashSet<&str> = moved.iter().map(|(name, _)| name.as_str()).collect();
-        let candidates: Vec<ProcKey> = self
+    fn default_readers(&self, moved: &[MovedDefault]) -> Vec<ProcKey> {
+        let lines = |locations: &[dreammaker::Location]| -> Vec<(FileId, u32)> {
+            locations.iter().map(|l| (l.file, l.line)).collect()
+        };
+        let moved: Vec<&MovedDefault> = moved
+            .iter()
+            .filter(|m| {
+                m.expression.is_some()
+                    && lines(&m.from) != lines(&locations_of(m.to, m.expression.as_ref()))
+            })
+            .collect();
+        if moved.is_empty() {
+            return vec![];
+        }
+        let mut names: HashSet<&str> = moved.iter().map(|m| m.name.as_str()).collect();
+        self.add_defaults_that_read(&mut names);
+        let old_lines: HashSet<u32> = moved
+            .iter()
+            .flat_map(|m| m.from.iter().map(|l| l.line))
+            .collect();
+        let candidates: Vec<&ProcKey> = self
             .procs
             .keys()
             .filter(|key| {
                 self.find(key)
                     .is_some_and(|(_, value)| names_any(value, &HashSet::new(), &names))
             })
-            .cloned()
             .collect();
-        let mut default_lines = self.default_lines.lock().unwrap();
-        for key in candidates {
-            if !default_lines.contains_key(&key) {
-                let lines = self.recorded_defaults(&key);
-                default_lines.insert(key.clone(), lines);
-            }
-            if default_lines[&key]
-                .iter()
-                .any(|(f, line)| *f == file_name && moved.iter().any(|(_, old)| old == line))
-            {
-                return Some(key);
-            }
-        }
-        None
-    }
-
-    fn records_moved_default<'k>(
-        &self,
-        moved: &[&(FileId, String, u32)],
-        mut keys: impl Iterator<Item = &'k ProcKey>,
-    ) -> Option<ProcKey> {
-        if moved.is_empty() {
-            return None;
-        }
-        let names: HashSet<&str> = moved.iter().map(|(_, name, _)| name.as_str()).collect();
-        let places: Vec<(Vec<u8>, u32)> = moved
-            .iter()
-            .map(|(file, _, line)| (self.debug_file_name(*file).into_bytes(), *line))
-            .collect();
-        keys.find(|key| {
-            let Some((_, value)) = self.find(key) else {
-                return false;
-            };
-            if !names_any(value, &HashSet::new(), &names) {
-                return false;
-            }
-            let Ok(code) = self.compile(key) else {
-                return false;
-            };
-            let mut at = self.debug_file_name(value.location.file).into_bytes();
-            code.nodes.iter().any(|node| match node {
-                Node::Instruction(Instruction::DbgFile(name), _) => {
-                    at = name.0.clone();
-                    false
-                }
-                Node::Instruction(Instruction::DbgLine(line), _) => places
+        let mut recorded_lines = self.recorded_lines.lock().unwrap();
+        candidates
+            .into_iter()
+            .filter(|key| {
+                recorded_lines
+                    .entry((*key).clone())
+                    .or_insert_with(|| {
+                        self.compile(key)
+                            .map(|code| dbg_lines(&code.nodes).into_iter().collect())
+                            .unwrap_or_default()
+                    })
                     .iter()
-                    .any(|(file, moved)| *file == at && moved == line),
-                _ => false,
+                    .any(|line| old_lines.contains(line))
             })
-        })
-        .cloned()
+            .cloned()
+            .collect()
     }
 
-    fn recorded_defaults(&self, key: &ProcKey) -> Vec<(Vec<u8>, u32)> {
-        let (Some((_, value)), Ok(code)) = (self.find(key), self.compile(key)) else {
-            return vec![];
-        };
-        let own_file = self.debug_file_name(value.location.file).into_bytes();
-        let own = proc_lines(value);
-        let mut file = own_file.clone();
-        let mut lines = vec![];
-        for node in &code.nodes {
-            match node {
-                Node::Instruction(Instruction::DbgFile(name), _) => file = name.0.clone(),
-                Node::Instruction(Instruction::DbgLine(line), _)
-                    if !(file == own_file && own.contains(line)) =>
-                {
-                    lines.push((file.clone(), *line))
+    fn add_defaults_that_read<'a>(&'a self, names: &mut HashSet<&'a str>) {
+        if names.is_empty() {
+            return;
+        }
+        let readers = self
+            .default_scope_reads
+            .get_or_init(|| default_scope_reads(&self.tree));
+        loop {
+            let known = names.len();
+            for (name, read) in readers {
+                if read.iter().any(|field| names.contains(field.as_str())) {
+                    names.insert(name);
                 }
-                _ => {}
+            }
+            if names.len() == known {
+                return;
             }
         }
-        lines
+    }
+
+    fn compile_with_lists(&self, key: &ProcKey) -> Result<ProcReload, Diagnostic> {
+        let mut reload = self.compile_code(key)?;
+        self.compile_in_lists(key, &mut reload, |_, _| false)?;
+        Ok(reload)
     }
 
     fn place(&self, location: dreammaker::Location) -> (String, u32, u16) {
@@ -1728,7 +1947,7 @@ impl Snapshot {
             .replace('\\', "/")
     }
 
-    fn debug_file_name(&self, file: FileId) -> String {
+    pub fn debug_file_name(&self, file: FileId) -> String {
         let path = self.ctx.file_path(file);
         match self.debug_names.get(&crate::debug_files::normalize(&path)) {
             Some(name) => name.clone(),
@@ -1760,6 +1979,11 @@ pub fn diff(old: &Snapshot, new: &Snapshot, changed_files: Option<&HashSet<PathB
 
     let mut realigned = Realigned::new();
     let new_procs = compare_types(old, new, &mut changes, &mut realigned);
+    for name in lookups_changed(old, new) {
+        if !changes.colon_names.contains(&name) {
+            changes.colon_names.push(name);
+        }
+    }
     let old_key = |key: &ProcKey| old_key(&realigned, key);
     let depth = |path: &str| {
         let mut depth = 0;
@@ -1875,10 +2099,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot, changed_files: Option<&HashSet<PathB
                     proc: old_key,
                     lines,
                 }),
-                LineChange::Recompile => match new.compile_code(key).and_then(|mut reload| {
-                    new.compile_in_lists(key, &mut reload, |_, _| false)?;
-                    Ok(reload)
-                }) {
+                LineChange::Recompile => match new.compile_with_lists(key) {
                     Ok(reload) => changes.plan.reloads.push(ProcReload {
                         settings: None,
                         proc: old_key,
@@ -1943,6 +2164,45 @@ fn names_any(value: &ProcValue, names: &HashSet<&str>, defaults: &HashSet<&str>)
     found
 }
 
+fn declarations(s: &Snapshot) -> &Declarations {
+    s.declarations.get_or_init(|| s.order.declarations(&s.tree))
+}
+
+fn lookups_changed(old: &Snapshot, new: &Snapshot) -> Vec<String> {
+    let (old, new) = (declarations(old), declarations(new));
+    let mut changed: Vec<String> = old
+        .iter()
+        .filter(|(key, found)| new.get(*key) != Some(*found))
+        .chain(new.iter().filter(|(key, _)| !old.contains_key(*key)))
+        .map(|((_, name), _)| name.clone())
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
+fn default_scope_reads(tree: &ObjectTree) -> Vec<(String, Vec<String>)> {
+    use dreammaker::ast::Follow;
+    let mut readers = vec![];
+    for ty in tree.iter_types() {
+        for (name, var) in ty.get().vars.iter() {
+            let Some(expression) = &var.value.expression else {
+                continue;
+            };
+            let mut read = vec![];
+            syntax::walk_expression(expression, &mut |node| {
+                if let syntax::Node::Follow(Follow::StaticField(field)) = node {
+                    read.push(field.to_string());
+                }
+            });
+            if !read.is_empty() {
+                readers.push((name.to_string(), read));
+            }
+        }
+    }
+    readers
+}
+
 pub(crate) fn colon_fields<'a>(
     term: &dreammaker::ast::Term,
     follow: &'a [dreammaker::ast::Spanned<dreammaker::ast::Follow>],
@@ -1957,31 +2217,56 @@ pub(crate) fn colon_calls<'a>(
     colon_names_of(term, follow).filter_map(|(name, call)| call.then_some(name))
 }
 
+fn unparenthesised(mut term: &dreammaker::ast::Term) -> &dreammaker::ast::Term {
+    use dreammaker::ast::{Expression, Term};
+    while let Term::Expr(inner) = term {
+        match &**inner {
+            Expression::Base {
+                term: inner,
+                follow,
+            } if follow.is_empty() => term = &inner.elem,
+            _ => break,
+        }
+    }
+    term
+}
+
 pub(crate) fn colon_names_of<'a>(
     term: &dreammaker::ast::Term,
     follow: &'a [dreammaker::ast::Spanned<dreammaker::ast::Follow>],
 ) -> impl Iterator<Item = (&'a str, bool)> {
     use dreammaker::ast::{Follow, PropertyAccessKind, Term};
-    let after_index = std::iter::once(matches!(term, Term::Call(..) | Term::GlobalCall(..))).chain(
-        follow
-            .iter()
-            .map(|f| matches!(f.elem, Follow::Index(..) | Follow::Call(..))),
-    );
+    let loose = match unparenthesised(term) {
+        Term::Ident(name) if name.as_str() == "." => true,
+        Term::Ident(_)
+        | Term::GlobalIdent(_)
+        | Term::List(_)
+        | Term::SizedList(_)
+        | Term::Alist(_) => false,
+        _ => true,
+    };
     follow
         .iter()
-        .zip(after_index)
-        .filter_map(|(f, after_index)| {
-            let (kind, name, call) = match &f.elem {
-                Follow::Field(kind, name) => (*kind, name.as_str(), false),
-                Follow::Call(kind, name, _) => (*kind, name.as_str(), true),
-                _ => return None,
+        .scan(loose, |loose, f| {
+            let was_loose = *loose;
+            *loose = match &f.elem {
+                Follow::Index(..) | Follow::Call(..) => true,
+                Follow::Field(..) => was_loose,
+                Follow::StaticField(_) | Follow::Unary(_) | Follow::ProcReference(_) => false,
             };
-            match kind {
+            let entry = match &f.elem {
+                Follow::Field(kind, name) => Some((*kind, name.as_str(), false)),
+                Follow::Call(kind, name, _) => Some((*kind, name.as_str(), true)),
+                _ => None,
+            }
+            .and_then(|(kind, name, call)| match kind {
                 PropertyAccessKind::Colon | PropertyAccessKind::SafeColon => Some((name, call)),
                 PropertyAccessKind::Scope => None,
-                _ => after_index.then_some((name, call)),
-            }
+                _ => was_loose.then_some((name, call)),
+            });
+            Some(entry)
         })
+        .flatten()
 }
 
 fn colon_reads_any(value: &ProcValue, names: &HashSet<&str>) -> bool {
@@ -2025,12 +2310,13 @@ fn const_users(old: &Snapshot, new: &Snapshot, realigned: &Realigned, changes: &
         .chain(&changes.colon_names)
         .map(String::as_str)
         .collect();
-    let moved: HashSet<&str> = changes
+    let mut moved: HashSet<&str> = changes
         .defaults_changed
         .iter()
         .chain(&changes.defaults_moved)
         .map(String::as_str)
         .collect();
+    new.add_defaults_that_read(&mut moved);
     let reloaded: HashSet<ProcKey> = changes
         .plan
         .reloads
@@ -2123,45 +2409,49 @@ fn const_users(old: &Snapshot, new: &Snapshot, realigned: &Realigned, changes: &
                 None
             }
         };
-        let code = |nodes: &[Node]| -> Vec<Node> {
-            nodes
-                .iter()
-                .filter(|n| !matches!(n, Node::Instruction(Instruction::DbgLine(_), _)))
-                .cloned()
-                .collect()
+        let change = match compiled {
+            Some((before, after)) => reader_change(&before, &after),
+            None => LineChange::Recompile,
         };
-        if let Some((before, after)) = compiled.filter(|(b, a)| code(&b.nodes) == code(&a.nodes)) {
-            if let Some(lines) = line_map(&before.nodes, &after.nodes) {
-                let lines: Vec<(u32, u32)> = lines.into_iter().collect();
-                match changes
-                    .plan
-                    .line_moves
-                    .iter_mut()
-                    .find(|m| m.proc == old_key)
-                {
-                    Some(found) => found.lines = lines,
-                    None if lines.iter().any(|(o, n)| o != n) => {
-                        changes.plan.line_moves.push(LineMove {
-                            proc: old_key,
-                            lines,
-                        })
-                    }
-                    None => {}
-                }
-                continue;
-            }
-        }
-        let reload = new.compile_code(key).and_then(|mut reload| {
-            new.compile_in_lists(key, &mut reload, |_, _| false)?;
-            Ok(reload)
-        });
-        changes.plan.line_moves.retain(|m| m.proc != old_key);
-        match reload {
-            Ok(reload) => changes.plan.reloads.push(ProcReload {
-                proc: old_key,
-                ..reload
+        follow_reader(
+            &mut changes.plan,
+            &mut changes.refused,
+            &old_key,
+            change,
+            || {
+                new.compile_with_lists(key)
+                    .map(|reload| ProcReload {
+                        proc: old_key.clone(),
+                        ..reload
+                    })
+                    .map_err(|e| new.uncompiled(key, &e))
+            },
+        );
+    }
+}
+
+fn follow_reader(
+    plan: &mut Plan,
+    refused: &mut Vec<Refusal>,
+    key: &ProcKey,
+    change: LineChange,
+    recompile: impl FnOnce() -> Result<ProcReload, Refusal>,
+) {
+    match change {
+        LineChange::Same => {}
+        LineChange::Moved(lines) => match plan.line_moves.iter_mut().find(|m| m.proc == *key) {
+            Some(found) => found.lines = lines,
+            None => plan.line_moves.push(LineMove {
+                proc: key.clone(),
+                lines,
             }),
-            Err(e) => changes.refused.push(new.uncompiled(key, &e)),
+        },
+        LineChange::Recompile => {
+            plan.line_moves.retain(|m| m.proc != *key);
+            match recompile() {
+                Ok(reload) => plan.reloads.push(reload),
+                Err(refusal) => refused.push(refusal),
+            }
         }
     }
 }
@@ -2200,7 +2490,7 @@ fn local_consts<'a>(
             })
             .collect();
         let value = var.value.as_ref().and_then(|value| {
-            crate::compiler::fold_in_scope(&s.tree, ty, value, &in_scope, s.byond)
+            crate::compiler::fold_in_scope(&s.tree, &s.order, ty, value, &in_scope, s.byond)
         });
         if let Some(value) = &value {
             folded.insert(
@@ -2243,10 +2533,7 @@ fn local_const_users(old: &Snapshot, new: &Snapshot, realigned: &Realigned, chan
         if now.is_empty() || local_consts(old, old_ty, old_value) == now {
             continue;
         }
-        let reload = new.compile_code(key).and_then(|mut reload| {
-            new.compile_in_lists(key, &mut reload, |_, _| false)?;
-            Ok(reload)
-        });
+        let reload = new.compile_with_lists(key);
         changes.plan.line_moves.retain(|m| m.proc != old_key);
         match reload {
             Ok(reload) => changes.plan.reloads.push(ProcReload {
@@ -2267,17 +2554,38 @@ fn local_const_users(old: &Snapshot, new: &Snapshot, realigned: &Realigned, chan
     }
 }
 
-fn read_alone(s: &Snapshot, value: &ProcValue) -> HashSet<usize> {
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+enum NodeId {
+    Expression(*const dreammaker::ast::Expression),
+    Term(*const dreammaker::ast::Term),
+    Statement(*const dreammaker::ast::Statement),
+}
+
+impl NodeId {
+    const fn expression(expression: &dreammaker::ast::Expression) -> Self {
+        Self::Expression(std::ptr::from_ref(expression))
+    }
+
+    const fn term(term: &dreammaker::ast::Term) -> Self {
+        Self::Term(std::ptr::from_ref(term))
+    }
+
+    const fn statement(statement: &dreammaker::ast::Statement) -> Self {
+        Self::Statement(std::ptr::from_ref(statement))
+    }
+}
+
+fn read_alone(s: &Snapshot, value: &ProcValue) -> HashSet<NodeId> {
     use dreammaker::ast::{BinaryOp, Expression, Follow, Statement, Term};
-    let mut alone: HashSet<usize> = HashSet::new();
-    let mark = |alone: &mut HashSet<usize>, e: &Expression| {
-        alone.insert(e as *const Expression as usize);
+    let mut alone: HashSet<NodeId> = HashSet::new();
+    let mark = |alone: &mut HashSet<NodeId>, e: &Expression| {
+        alone.insert(NodeId::expression(e));
     };
-    let local_value = |alone: &mut HashSet<usize>, var: &dreammaker::ast::VarStatement| {
+    let local_value = |alone: &mut HashSet<NodeId>, var: &dreammaker::ast::VarStatement| {
         let flags = var.var_type.flags;
         if let Some(e) = var.value.as_ref() {
             if !flags.is_static() && !flags.is_const() {
-                alone.insert(e as *const Expression as usize);
+                alone.insert(NodeId::expression(e));
             }
         }
     };
@@ -2316,15 +2624,14 @@ fn read_alone(s: &Snapshot, value: &ProcValue) -> HashSet<usize> {
         syntax::Node::Expression(expression) => match expression {
             Expression::AssignOp { rhs, .. } => mark(&mut alone, rhs),
             Expression::TernaryOp { if_, else_, .. }
-                if alone.contains(&(expression as *const Expression as usize)) =>
+                if alone.contains(&NodeId::expression(expression)) =>
             {
                 mark(&mut alone, if_);
                 mark(&mut alone, else_);
             }
             Expression::Base { term, follow } => {
-                if follow.is_empty() && alone.contains(&(expression as *const Expression as usize))
-                {
-                    alone.insert(&term.elem as *const Term as usize);
+                if follow.is_empty() && alone.contains(&NodeId::expression(expression)) {
+                    alone.insert(NodeId::term(&term.elem));
                     if let Term::Expr(inner) = &term.elem {
                         mark(&mut alone, inner);
                     }
@@ -2332,7 +2639,7 @@ fn read_alone(s: &Snapshot, value: &ProcValue) -> HashSet<usize> {
                 let args: &[Expression] = match &term.elem {
                     Term::Call(name, args) if !builtin(name.as_str()) => args,
                     Term::ParentCall(args) | Term::SelfCall(args) => args,
-                    Term::List(args) | Term::Alist(args) => args,
+                    Term::List(args) | Term::Alist(args) | Term::SizedList(args) => args,
                     Term::NewImplicit { args: Some(args) }
                     | Term::NewPrefab {
                         args: Some(args), ..
@@ -2408,9 +2715,7 @@ fn folds_changed(
             follow: chain.to_vec().into_boxed_slice(),
         };
         let head = match &term.elem {
-            Term::Ident(head) => {
-                local_types.get(&(&term.elem as *const Term as usize, head.to_string()))
-            }
+            Term::Ident(head) => local_types.get(&(NodeId::term(&term.elem), head.to_string())),
             _ => None,
         };
         let locals: Vec<(&str, &str)> = match (&term.elem, head) {
@@ -2418,15 +2723,22 @@ fn folds_changed(
             _ => vec![],
         };
         let folded = |s: &Snapshot| {
-            crate::compiler::fold_in_proc(&s.tree, s.find_type(ty)?, &expression, &locals, s.byond)
+            crate::compiler::fold_in_proc(
+                &s.tree,
+                &s.order,
+                s.find_type(ty)?,
+                &expression,
+                &locals,
+                s.byond,
+            )
         };
         folded(old) != folded(new)
     };
-    let locals: HashSet<(usize, String)> = local_types.keys().cloned().collect();
+    let locals: HashSet<(NodeId, String)> = local_types.keys().cloned().collect();
     let alone = read_alone(new, value);
     let read_alone = |e: &Expression, chain: usize| {
         matches!(e, Expression::Base { follow, .. } if follow.len() == chain)
-            && alone.contains(&(e as *const Expression as usize))
+            && alone.contains(&NodeId::expression(e))
     };
     let mut found = false;
     syntax::walk_proc(value, &mut |node| {
@@ -2434,12 +2746,12 @@ fn folds_changed(
             || match node {
                 syntax::Node::Term(term @ Term::Ident(name)) => {
                     consts.contains(name.as_str())
-                        && !locals.contains(&(term as *const Term as usize, name.to_string()))
-                        && !alone.contains(&(term as *const Term as usize))
+                        && !locals.contains(&(NodeId::term(term), name.to_string()))
+                        && !alone.contains(&NodeId::term(term))
                         && bound_value(old, name) != bound_value(new, name)
                 }
                 syntax::Node::Term(term @ Term::GlobalIdent(name)) => {
-                    !alone.contains(&(term as *const Term as usize)) && global_changed(name)
+                    !alone.contains(&NodeId::term(term)) && global_changed(name)
                 }
                 syntax::Node::Expression(expression @ Expression::Base { term, follow }) => {
                     let field = |f: &Spanned<Follow>| {
@@ -2467,7 +2779,7 @@ fn folds_changed(
                             let is_const = |s: &Snapshot| {
                                 s.find_type(&path)
                                     .and_then(|t| t.get_var_declaration(name.as_str()))
-                                    .is_some_and(|d| d.get().var_type.flags.is_const())
+                                    .is_some_and(|d| is_tree_constant(name.as_str(), d.get()))
                             };
                             !(read_alone(expression, 1) && is_const(new))
                                 && default(old) != default(new)
@@ -2507,14 +2819,16 @@ fn chain_rebinds(
         }
         let locals: Vec<(&str, &str)> = match &term.elem {
             Term::Ident(head) => local_types
-                .get(&(&term.elem as *const Term as usize, head.to_string()))
+                .get(&(NodeId::term(&term.elem), head.to_string()))
                 .map(|path| vec![(head.as_str(), path.as_str())])
                 .unwrap_or_default(),
             _ => vec![],
         };
         let globals = |s: &Snapshot| {
             s.find_type(ty).map(|t| {
-                crate::compiler::chain_targets_in_proc(&s.tree, t, expression, &locals, s.byond)
+                crate::compiler::chain_targets_in_proc(
+                    &s.tree, &s.order, t, expression, &locals, s.byond,
+                )
             })
         };
         found = globals(old) != globals(new);
@@ -2534,6 +2848,11 @@ fn implicit_type_changes(
         match expr {
             Expression::Base { term, follow } if follow.is_empty() => match &term.elem {
                 Term::NewImplicit { .. } | Term::__IMPLIED_TYPE__ => true,
+                Term::NewMiniExpr { expr, .. }
+                    if expr.ident.as_str() == "__IMPLIED_TYPE__" && expr.fields.is_empty() =>
+                {
+                    true
+                }
                 Term::Locate { args, .. } => args.is_empty(),
                 Term::Call(name, args) => name.as_str() == "astype" && args.len() == 1,
                 Term::Expr(inner) => takes_type(inner),
@@ -2548,11 +2867,31 @@ fn implicit_type_changes(
             _ => false,
         }
     }
-    fn destination_casts(expr: &Expression, casts: &mut HashSet<usize>) {
+    fn uses_implied_type(expr: &Expression) -> bool {
+        let mut used = false;
+        syntax::walk_expression(expr, &mut |node| {
+            if used {
+                return;
+            }
+            if let syntax::Node::Term(term) = node {
+                used = match term {
+                    Term::NewImplicit { .. } | Term::__IMPLIED_TYPE__ => true,
+                    Term::NewMiniExpr { expr, .. } => {
+                        expr.ident.as_str() == "__IMPLIED_TYPE__" && expr.fields.is_empty()
+                    }
+                    Term::Locate { args, .. } => args.is_empty(),
+                    Term::Call(name, args) => name.as_str() == "astype" && args.len() == 1,
+                    _ => false,
+                };
+            }
+        });
+        used
+    }
+    fn destination_casts(expr: &Expression, casts: &mut HashSet<NodeId>) {
         match expr {
             Expression::Base { term, follow } if follow.is_empty() => match &term.elem {
                 Term::Call(name, args) if name.as_str() == "astype" && args.len() == 1 => {
-                    casts.insert(&term.elem as *const Term as usize);
+                    casts.insert(NodeId::term(&term.elem));
                 }
                 Term::Expr(inner) => destination_casts(inner, casts),
                 _ => {}
@@ -2572,7 +2911,7 @@ fn implicit_type_changes(
             _ => {}
         }
     }
-    fn declared_casts(vars: &[VarStatement], casts: &mut HashSet<usize>) {
+    fn declared_casts(vars: &[VarStatement], casts: &mut HashSet<NodeId>) {
         for var in vars.iter().filter(|var| !var.var_type.type_path.is_empty()) {
             if let Some(value) = &var.value {
                 destination_casts(value, casts);
@@ -2601,8 +2940,8 @@ fn implicit_type_changes(
             }
             syntax::Node::Term(term @ Term::Call(name, args))
                 if matches!(name.as_str(), "astype" | "istype")
-                    && args.len() == 1
-                    && !casts.contains(&(term as *const Term as usize)) =>
+                    && ((args.len() == 1 && !casts.contains(&NodeId::term(term)))
+                        || (args.len() == 2 && uses_implied_type(&args[1]))) =>
             {
                 (&args[0], false)
             }
@@ -2616,15 +2955,19 @@ fn implicit_type_changes(
         }
         let locals: Vec<(&str, &str)> = match &term.elem {
             Term::Ident(head) => local_types
-                .get(&(&term.elem as *const Term as usize, head.to_string()))
+                .get(&(NodeId::term(&term.elem), head.to_string()))
                 .map(|path| vec![(head.as_str(), path.as_str())])
                 .unwrap_or_default(),
             _ => vec![],
         };
         let implicit = |s: &Snapshot| {
             s.find_type(ty).map(|t| match place {
-                true => crate::compiler::place_type_in_proc(&s.tree, t, expr, &locals, s.byond),
-                false => crate::compiler::value_type_in_proc(&s.tree, t, expr, &locals, s.byond),
+                true => crate::compiler::place_type_in_proc(
+                    &s.tree, &s.order, t, expr, &locals, s.byond,
+                ),
+                false => crate::compiler::value_type_in_proc(
+                    &s.tree, &s.order, t, expr, &locals, s.byond,
+                ),
             })
         };
         found = implicit(old) != implicit(new);
@@ -2677,6 +3020,26 @@ fn line_change(
     LineChange::Moved(lines.into_iter().collect())
 }
 
+fn without_lines(nodes: &[Node]) -> Vec<&Node> {
+    nodes
+        .iter()
+        .filter(|n| !matches!(n, Node::Instruction(Instruction::DbgLine(_), _)))
+        .collect()
+}
+
+fn reader_change(before: &CompiledProc, after: &CompiledProc) -> LineChange {
+    if without_lines(&before.nodes) != without_lines(&after.nodes)
+        || dbg_lines(&before.nodes).len() != dbg_lines(&after.nodes).len()
+    {
+        return LineChange::Recompile;
+    }
+    match line_map(&before.nodes, &after.nodes) {
+        Some(lines) if lines.iter().all(|(o, n)| o == n) => LineChange::Same,
+        Some(lines) => LineChange::Moved(lines.into_iter().collect()),
+        None => LineChange::Recompile,
+    }
+}
+
 fn line_map(old: &[Node], new: &[Node]) -> Option<BTreeMap<u32, u32>> {
     let (old_lines, new_lines) = (dbg_lines(old), dbg_lines(new));
     let mut lines = BTreeMap::new();
@@ -2722,7 +3085,6 @@ fn signature(
 }
 
 fn params(v: &ProcValue) -> Vec<Param> {
-    use dreammaker::ast::InputType;
     v.parameters
         .iter()
         .filter(|p| !p.absolute && p.name.as_str() != "...")
@@ -2742,44 +3104,104 @@ fn params(v: &ProcValue) -> Vec<Param> {
             }
             Param {
                 name: p.name.as_str().to_owned(),
-                input: input.bits() & 0xFFFF,
-                input_extra: (input.bits() >> 16) & 0x3,
+                input: input.difference(InputType::LIST),
                 in_list: builtin_in_list(p.in_list.as_ref()).map_or(InList::Kept, InList::Builtin),
             }
         })
         .collect()
 }
 
+struct FileVar {
+    declaration: Option<(
+        dreammaker::ast::VarType,
+        dreammaker::objtree::VarDeclarationSyntax,
+    )>,
+    expression: Option<dreammaker::ast::Expression>,
+}
+
+#[derive(PartialEq)]
+struct VarShape {
+    var_type: Option<dreammaker::ast::VarType>,
+    absolute: bool,
+    block: Option<usize>,
+    path: Vec<dreammaker::ast::Ident>,
+    order: Option<usize>,
+    expression: Option<dreammaker::ast::Expression>,
+}
+
 #[derive(Default)]
 struct FileContents<'a> {
-    vars: BTreeMap<
-        (String, String),
-        (
-            Option<dreammaker::ast::VarType>,
-            Option<dreammaker::ast::Expression>,
-        ),
-    >,
-    var_lines: BTreeMap<(String, String), u32>,
+    vars: BTreeMap<(String, String), FileVar>,
     declarations: BTreeMap<(String, String), ProcDeclaration>,
     procs: BTreeMap<(String, String), Vec<KeyedProc<'a>>>,
 }
 
 impl<'a> FileContents<'a> {
+    fn same_vars(&self, other: &Self) -> bool {
+        self.var_shapes() == other.var_shapes()
+    }
+
+    fn var_shapes(&self) -> BTreeMap<(String, String), VarShape> {
+        let mut declared: Vec<(
+            &(String, String),
+            &dreammaker::objtree::VarDeclarationSyntax,
+        )> = self
+            .vars
+            .iter()
+            .filter_map(|(key, var)| Some((key, &var.declaration.as_ref()?.1)))
+            .collect();
+        declared.sort_by_key(|(_, syntax)| syntax.parse_order);
+        let mut block_ids: HashMap<dreammaker::objtree::VarBlock, usize> = HashMap::new();
+        let mut ranks: HashMap<&(String, String), (Option<usize>, usize)> = HashMap::new();
+        for (rank, (key, syntax)) in declared.into_iter().enumerate() {
+            let block = syntax.block.map(|block| {
+                let next = block_ids.len();
+                *block_ids.entry(block).or_insert(next)
+            });
+            ranks.insert(key, (block, rank));
+        }
+        self.vars
+            .iter()
+            .map(|(key, var)| {
+                let (var_type, absolute, block, path, order) = match &var.declaration {
+                    Some((var_type, syntax)) => {
+                        let (block, rank) = ranks[key];
+                        (
+                            Some(var_type.clone()),
+                            syntax.absolute,
+                            block,
+                            syntax.path.iter().map(|(ident, _)| ident.clone()).collect(),
+                            Some(rank),
+                        )
+                    }
+                    None => (None, false, None, vec![], None),
+                };
+                (
+                    key.clone(),
+                    VarShape {
+                        var_type,
+                        absolute,
+                        block,
+                        path,
+                        order,
+                        expression: var.expression.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn add(&mut self, ty: TypeRef<'a>, file: FileId) {
         let path = &ty.get().path;
         for (name, var) in ty.get().vars.iter() {
             let declared = var.declaration.as_ref().filter(|d| d.location.file == file);
-            if var.value.location.file == file && var.value.expression.is_some() {
-                self.var_lines
-                    .insert((path.clone(), name.to_string()), var.value.location.line);
-            }
             if var.value.location.file == file || declared.is_some() {
                 self.vars.insert(
                     (path.clone(), name.to_string()),
-                    (
-                        declared.map(|d| d.var_type.clone()),
-                        var.value.expression.clone(),
-                    ),
+                    FileVar {
+                        declaration: declared.map(|d| (d.var_type.clone(), d.syntax.clone())),
+                        expression: var.value.expression.clone(),
+                    },
                 );
             }
         }
@@ -2930,6 +3352,13 @@ fn proc_settings(v: &ProcValue, base: ProcSettings) -> Result<ProcSettings, Stri
 
 fn verb_src(value: &dreammaker::ast::Expression, equals: bool) -> Option<u32> {
     use dreammaker::ast::{Expression, Follow, Term};
+    let src_equals = |source| {
+        InClause {
+            source,
+            range: InClause::SETTING_UNRANGED,
+        }
+        .encode()
+    };
     if equals {
         if let Expression::Base { term, follow } = value {
             if let Term::Ident(name) = &term.elem {
@@ -2942,8 +3371,8 @@ fn verb_src(value: &dreammaker::ast::Expression, equals: bool) -> Option<u32> {
                         })
                         .collect();
                     match (fields.as_slice(), follow.len()) {
-                        ([], 0) => return Some(0xFF << 8 | 0x20),
-                        (["loc"], 1) => return Some(0xFF << 8 | 0x03),
+                        ([], 0) => return Some(src_equals(ChoiceSource::UsrSelf)),
+                        (["loc"], 1) => return Some(src_equals(ChoiceSource::UsrLoc)),
                         _ => {}
                     }
                 }
@@ -3047,7 +3476,9 @@ fn inits<'a>(t: TypeRef, memo: &'a mut HashMap<usize, Vec<Init>>) -> &'a [Init] 
                 let flags = declaration
                     .map(|d| d.get().var_type.flags)
                     .unwrap_or_default();
-                if flags.is_static() || flags.is_const() {
+                if flags.is_static()
+                    || declaration.is_some_and(|d| is_tree_constant(name.as_str(), d.get()))
+                {
                     continue;
                 }
                 if let Some(value) = &var.value.expression {
@@ -3104,6 +3535,7 @@ fn type_macro_is(expression: &mut dreammaker::ast::Expression, path: &str) {
             | Term::ParentCall(args)
             | Term::List(args)
             | Term::Alist(args)
+            | Term::SizedList(args)
             | Term::GlobalCall(_, args) => all(args),
             Term::NewImplicit { args } | Term::NewMiniExpr { args, .. } => {
                 args.iter_mut().for_each(|args| all(args))
@@ -3292,15 +3724,18 @@ fn align(
     old_values: &[&ProcValue],
     new_values: &[&ProcValue],
 ) -> Vec<Option<usize>> {
+    const DIFFERENT_FILE: u32 = 0;
+    const SAME_FILE: u32 = 2;
+    const SAME_BODY: u32 = 3;
     let (n, m) = (old_values.len(), new_values.len());
     let weight = |i: usize, j: usize| -> u32 {
         if old.file_name(old_values[i].location.file) != new.file_name(new_values[j].location.file)
         {
-            0
+            DIFFERENT_FILE
         } else if old_values[i].code == new_values[j].code {
-            3
+            SAME_BODY
         } else {
-            2
+            SAME_FILE
         }
     };
     let mut best = vec![vec![0u32; m + 1]; n + 1];
@@ -3655,9 +4090,7 @@ fn compare_types(
                 {
                     var_default(old, new, path, name.as_str(), false, changes);
                 }
-                Some(old_var)
-                    if old.place(old_var.value.location) != new.place(var.value.location) =>
-                {
+                Some(old_var) if !same_default(old, &old_var.value, new, &var.value) => {
                     if !changes.defaults_moved.iter().any(|c| c == name.as_str()) {
                         changes.defaults_moved.push(name.to_string());
                     }
@@ -3763,7 +4196,7 @@ fn compare_types(
                     Refusal::new(
                         Id::DefinitionOrderChanged,
                         path.clone(),
-                        "definition order changed (DreamMaker places a declaration at the type's first declaration)",
+                        "definition order changed",
                     )
                     .at(new, at),
                 );
@@ -3952,17 +4385,20 @@ fn new_var(
 }
 
 fn declared_elsewhere(n: TypeRef, name: &str) -> Option<String> {
-    let declares = |t: TypeRef| {
+    let declares = |t: TypeRef, hide_builtin: bool| {
         t.get()
             .vars
             .get(name)
-            .is_some_and(|v| v.declaration.is_some())
+            .and_then(|v| v.declaration.as_ref())
+            .is_some_and(|d| !(hide_builtin && d.location.file == FileId::BUILTINS))
     };
+    let mut hide_builtin = n.hides_builtin_var(name);
     let mut at = n.parent_type().filter(|t| !t.is_root());
     while let Some(t) = at {
-        if declares(t) {
+        if declares(t, hide_builtin) {
             return Some(t.get().path.clone());
         }
+        hide_builtin |= t.hides_builtin_var(name);
         at = t.parent_type().filter(|t| !t.is_root());
     }
     if n.is_root() {
@@ -3980,8 +4416,16 @@ fn declared_elsewhere(n: TypeRef, name: &str) -> Option<String> {
     };
     n.tree()
         .iter_types()
-        .find(|t| *t != n && declares(*t) && descends(*t))
+        .find(|t| *t != n && declares(*t, true) && descends(*t))
         .map(|t| t.get().path.clone())
+}
+
+pub(super) fn is_tree_constant(
+    name: &str,
+    declaration: &dreammaker::objtree::VarDeclaration,
+) -> bool {
+    declaration.var_type.flags.is_const()
+        && (declaration.location.file != FileId::BUILTINS || name == "parent_type")
 }
 
 fn needs_constant(var: &dreammaker::objtree::TypeVar) -> bool {
@@ -4065,20 +4509,20 @@ fn refused_const_warning(place: &str, name: &str, why: &str) -> Diagnostic {
     note(
         Id::ConstRefusedByDreamMaker,
         place,
-        format!("`const` variable `{name}`: DreamMaker refuses this initializer because {why} (constant initializer required). Accepted for hot reload, but a rebuild will fail."),
+        format!("`const` variable `{name}`: DreamMaker refuses this initializer because {why}. Accepted for hot reload, but a rebuild will fail."),
     )
 }
 
 fn byond_flags(flags: dreammaker::ast::VarTypeFlags, global: bool) -> u32 {
     let mut byond_flags = 0;
     if flags.is_static() || global {
-        byond_flags |= 1;
+        byond_flags |= var_flags::STATIC;
     }
     if flags.is_const() {
-        byond_flags |= 3;
+        byond_flags |= var_flags::STATIC | var_flags::CONST;
     }
     if flags.is_tmp() {
-        byond_flags |= 4;
+        byond_flags |= var_flags::TMP;
     }
     byond_flags
 }
@@ -4098,7 +4542,13 @@ pub(crate) fn constructed_type<'d>(
     let Expression::Base { term, .. } = expression else {
         return None;
     };
-    if !matches!(term.elem, Term::NewImplicit { .. }) {
+    let is_implicit_new = matches!(term.elem, Term::NewImplicit { .. })
+        || matches!(
+            &term.elem,
+            Term::NewMiniExpr { expr, .. }
+                if expr.ident.as_str() == "__IMPLIED_TYPE__" && expr.fields.is_empty()
+        );
+    if !is_implicit_new {
         return None;
     }
     let path = declared.trim_start_matches('/');
@@ -4116,8 +4566,16 @@ fn visible_statics(
 ) -> Vec<(String, u32, String)> {
     declared
         .iter()
-        .position(|local| local.name == name && local.nth == nth)
+        .position(|local| local.name == name && local.nth_of_name == nth)
         .map(|at| locals::visible_at(declared, at))
+        .unwrap_or_default()
+}
+
+fn later_statics(declared: &[locals::Declared], name: &str, nth: u32) -> Vec<(String, String)> {
+    declared
+        .iter()
+        .position(|local| local.name == name && local.nth_of_name == nth)
+        .map(|at| locals::later_at(declared, at))
         .unwrap_or_default()
 }
 
@@ -4146,7 +4604,7 @@ fn static_initial(
         .map(|d| d.var_type.type_path.to_string())
         .unwrap_or_default();
     let code = snapshot
-        .compile_value(n, expression, &declared, location, None, &[])
+        .compile_value(n, expression, &declared, location, None, &[], &[])
         .map_err(|e| e.to_string())?;
     Ok((ConstValue::Null, Some(Box::new(code))))
 }
@@ -4244,9 +4702,19 @@ fn redeclare(
 
 fn defined_on<'a>(t: TypeRef<'a>, name: &str) -> Option<TypeRef<'a>> {
     let mut at = Some(t);
+    let mut hide_builtin = false;
     while let Some(ty) = at {
         if ty.get().vars.contains_key(name) {
-            return Some(ty);
+            let hidden = hide_builtin
+                && ty
+                    .get_var_declaration(name)
+                    .is_some_and(|decl| decl.location.file == FileId::BUILTINS);
+            if !hidden {
+                return Some(ty);
+            }
+        }
+        if ty.hides_builtin_var(name) {
+            hide_builtin = true;
         }
         at = ty.parent_type();
     }
@@ -4266,6 +4734,45 @@ fn var_constant(var: &dreammaker::objtree::TypeVar) -> Option<ConstValue> {
             None => const_value(&expression.simple_evaluate(var.value.location).ok()?),
         },
     }
+}
+
+fn default_locations(value: &dreammaker::objtree::VarValue) -> Vec<dreammaker::Location> {
+    locations_of(value.location, value.expression.as_ref())
+}
+
+fn locations_of(
+    location: dreammaker::Location,
+    expression: Option<&dreammaker::ast::Expression>,
+) -> Vec<dreammaker::Location> {
+    use dreammaker::ast::Expression;
+    let mut locations = vec![location];
+    if let Some(expression) = expression {
+        syntax::walk_expression(expression, &mut |node| {
+            if let syntax::Node::Expression(Expression::Base { term, follow }) = node {
+                locations.push(term.location);
+                locations.extend(follow.iter().map(|f| f.location));
+            }
+        });
+    }
+    locations
+}
+
+fn same_default(
+    old: &Snapshot,
+    old_value: &dreammaker::objtree::VarValue,
+    new: &Snapshot,
+    new_value: &dreammaker::objtree::VarValue,
+) -> bool {
+    if old_value.constant != new_value.constant || old_value.expression != new_value.expression {
+        return false;
+    }
+    let (old_locations, new_locations) =
+        (default_locations(old_value), default_locations(new_value));
+    old_locations.len() == new_locations.len()
+        && old_locations
+            .iter()
+            .zip(&new_locations)
+            .all(|(o, n)| old.place(*o) == new.place(*n))
 }
 
 fn var_default(
@@ -4331,7 +4838,7 @@ fn var_default(
     if n.is_root() || flags.is_static() {
         return;
     }
-    if flags.is_const() {
+    if is_tree_constant(name, declaration.get()) {
         if is_new {
             return;
         }
@@ -4412,16 +4919,43 @@ fn var_default(
         && (in_var_table || BUILTIN_VARS.contains(&name))
         && !matches!(name, "name" | "text")
     {
-        if !in_var_table && reparent::builtin_base(n).as_deref() == Some(n.get().path.as_str()) {
-            changes.refused.push(
-                Refusal::new(
-                    Id::BuiltinDefaultNotRestorable,
-                    shown,
-                    "cannot restore this built-in type's original default",
-                )
-                .named(name)
-                .at(new, new.var_location(n, name)),
-            );
+        if !in_var_table
+            && reparent::builtin_base(new.byond, n).as_deref() == Some(n.get().path.as_str())
+            && n.get().vars.contains_key(name)
+        {
+            let Some(value) = builtin_defaults_checked(n)
+                .then(|| {
+                    dreammaker::runtime_builtin_default_in(
+                        crate::compiler::builtin_object_tree(new.byond),
+                        n,
+                        name,
+                    )
+                })
+                .flatten()
+                .as_ref()
+                .and_then(const_value)
+            else {
+                changes.refused.push(
+                    Refusal::new(
+                        Id::BuiltinDefaultNotRestorable,
+                        shown,
+                        "cannot restore this built-in type's original default",
+                    )
+                    .named(name)
+                    .at(new, new.var_location(n, name)),
+                );
+                return;
+            };
+            changes.warnings.push(note(
+                Id::BuiltinDefaultNewInstancesOnly,
+                shown,
+                format!("`{name}`: built-in default applies only to new instances"),
+            ));
+            changes.plan.builtin_defaults.push(VarDefault {
+                var: name.to_owned(),
+                value,
+                types: default_types(new, n, name),
+            });
             return;
         }
         if !in_var_table {
@@ -4495,6 +5029,7 @@ fn var_default(
 }
 
 fn default_types(new: &Snapshot, n: TypeRef, name: &str) -> Vec<String> {
+    let builtin = is_builtin(n, name);
     let mut types = vec![];
     for ty in new.tree.iter_types() {
         let mut at = ty;
@@ -4503,7 +5038,7 @@ fn default_types(new: &Snapshot, n: TypeRef, name: &str) -> Vec<String> {
                 types.push(ty.get().path.clone());
                 break;
             }
-            if at.get().vars.contains_key(name) {
+            if at.get().vars.contains_key(name) || (builtin && at.hides_builtin_var(name)) {
                 break;
             }
             match at.parent_type() {
@@ -4544,6 +5079,13 @@ fn builtin_in_var_table(t: TypeRef, name: &str) -> bool {
     })
 }
 
+const BUILTIN_DEFAULTS_CHECKED: &[&str] = &["/atom", "/image", "/mutable_appearance"];
+
+fn builtin_defaults_checked(t: TypeRef) -> bool {
+    std::iter::successors(Some(t), |t| t.parent_type())
+        .any(|t| BUILTIN_DEFAULTS_CHECKED.contains(&t.get().path.as_str()))
+}
+
 fn sets_own_builtin(t: TypeRef, name: &str) -> bool {
     t.get()
         .vars
@@ -4552,6 +5094,7 @@ fn sets_own_builtin(t: TypeRef, name: &str) -> bool {
 }
 
 fn inheriting(new: &Snapshot, n: TypeRef, name: &str) -> Vec<String> {
+    let builtin = is_builtin(n, name);
     let mut types = vec![];
     for ty in new.tree.iter_types() {
         let mut at = ty;
@@ -4561,7 +5104,7 @@ fn inheriting(new: &Snapshot, n: TypeRef, name: &str) -> Vec<String> {
                 types.push((depth, ty.get().path.clone()));
                 break;
             }
-            if at.get().vars.contains_key(name) {
+            if at.get().vars.contains_key(name) || (builtin && at.hides_builtin_var(name)) {
                 break;
             }
             depth += 1;
@@ -4639,16 +5182,6 @@ fn const_value(constant: &dreammaker::constants::Constant) -> Option<ConstValue>
         }
         _ => return None,
     })
-}
-
-fn proc_lines(value: &ProcValue) -> std::ops::RangeInclusive<u32> {
-    let start = value.location.line;
-    let end = match &value.body_range {
-        Some(r) if r.end.file == value.location.file && r.end.line >= start => r.end.line,
-        Some(_) => u32::MAX,
-        None => start,
-    };
-    start..=end
 }
 
 #[cfg(test)]
@@ -4772,8 +5305,27 @@ mod tests {
         assert!(reload.changes.plan.line_moves.is_empty());
     }
 
+    fn lines_of(changes: &Changes, proc: &str) -> Vec<u32> {
+        let reload = changes
+            .plan
+            .reloads
+            .iter()
+            .find(|reload| reload.proc.to_string() == proc)
+            .unwrap_or_else(|| panic!("{proc} is not reloaded: {:#?}", changes.plan));
+        dbg_lines(&reload.nodes)
+    }
+
+    fn moves_of(changes: &Changes) -> Vec<String> {
+        changes
+            .plan
+            .line_moves
+            .iter()
+            .map(|moved| format!("{} {:?}", moved.proc, moved.lines))
+            .collect()
+    }
+
     #[test]
-    fn a_body_that_starts_reading_a_moved_default_needs_the_full_parse() {
+    fn a_body_that_starts_reading_a_moved_default_compiles_its_new_line() {
         let one = "/proc/g()\n\treturn 1\n\n/datum/u\n\tvar/x = 3\n";
         let project = Project::new("moved-in-one", &[("a.dm", one)]);
         let mut old = project.parse();
@@ -4781,14 +5333,10 @@ mod tests {
             "a.dm",
             &one.replace("\treturn 1\n", "\tworld.log << 0\n\treturn /datum/u::x\n"),
         );
-        match old.reload_file(&project.dir, Path::new("a.dm")) {
-            Ok(_) => panic!("reloaded on its own"),
-            Err(e) => assert!(
-                e.contains("/g reads a moved variable default via `::`"),
-                "{}",
-                e
-            ),
-        }
+        let (own, full) = project.both(&mut old, &["a.dm"]);
+        assert_eq!(own.unwrap(), full);
+        let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
+        assert_eq!(lines_of(&reload.changes, "/g"), [2, 3, 6]);
 
         let (a, b) = (
             "/proc/g()\n\treturn 1\n/datum/u\n\tvar/x = 3\n",
@@ -4797,25 +5345,32 @@ mod tests {
         let reads = b.replace("return 1", "return /datum/u::x");
         let project = Project::new("moved-kept", &[("a.dm", a), ("b.dm", b)]);
         let mut old = project.parse();
-        project.write(
-            "a.dm",
-            &a.replace("\treturn 1\n", "\tworld.log << 0\n\treturn 1\n"),
-        );
+        let moved = a.replace("\treturn 1\n", "\tworld.log << 0\n\treturn 1\n");
+        project.write("a.dm", &moved);
         let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
         old.keep(reload);
         project.write("b.dm", &reads);
-        match old.reload_file(&project.dir, Path::new("b.dm")) {
-            Ok(_) => panic!("reloaded on its own"),
-            Err(e) => assert!(
-                e.contains("/f reads a moved variable default via `::`"),
-                "{}",
-                e
-            ),
-        }
+        let (own, full) = project.both(&mut old, &["b.dm"]);
+        assert_eq!(own.unwrap(), full);
+        let reload = old.reload_file(&project.dir, Path::new("b.dm")).unwrap();
+        assert_eq!(lines_of(&reload.changes, "/f"), [2, 5]);
+        old.keep(reload);
+
+        project.write(
+            "a.dm",
+            &moved.replace("\treturn 1\n", "\tworld.log << 1\n\treturn 1\n"),
+        );
+        let (own, full) = project.both(&mut old, &["a.dm"]);
+        assert_eq!(own.unwrap(), full);
+        let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
+        assert_eq!(moves_of(&reload.changes), ["/f [(2, 2), (5, 6)]"]);
+
         old.clear_patches();
         project.write("a.dm", a);
         let (own, full) = project.both(&mut old, &["b.dm"]);
         assert_eq!(own.unwrap(), full);
+        let reload = old.reload_file(&project.dir, Path::new("b.dm")).unwrap();
+        assert_eq!(lines_of(&reload.changes, "/f"), [2, 4]);
     }
 
     const FILE_A: &str = "#define TWO 2
@@ -4971,7 +5526,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_that_reads_a_default_another_file_moves_needs_the_full_parse() {
+    fn a_body_that_reads_a_default_another_file_moves_reloads_with_it() {
         let (a, b) = (
             "/proc/g()\n\treturn 1\n/datum/u\n\tvar/x = 3\n",
             "/proc/f()\n\treturn 1\n/proc/h()\n\treturn 2\n",
@@ -4983,15 +5538,11 @@ mod tests {
         project.write("a.dm", &moved);
         project.write("b.dm", &reads);
         for files in [["a.dm", "b.dm"], ["b.dm", "a.dm"]] {
+            let (own, full) = project.both(&mut old, &files);
+            assert_eq!(own.unwrap(), full);
             let paths: Vec<&Path> = files.iter().map(Path::new).collect();
-            match old.reload_files(&project.dir, &paths) {
-                Ok(_) => panic!("reloaded on their own"),
-                Err(e) => assert!(
-                    e.contains("/f reads a moved variable default via `::`"),
-                    "{}",
-                    e
-                ),
-            }
+            let reload = old.reload_files(&project.dir, &paths).unwrap();
+            assert_eq!(lines_of(&reload.changes, "/f"), [2, 5]);
         }
         assert!(!old.has_patches());
         project.write("b.dm", b);
@@ -5005,6 +5556,137 @@ mod tests {
         project.write("b.dm", &b.replace("return 2", "return 22"));
         let (own, full) = project.both(&mut old, &["a.dm", "b.dm"]);
         assert_eq!(own.unwrap(), full);
+    }
+
+    #[test]
+    fn a_body_in_a_file_left_alone_follows_a_default_moved_under_it() {
+        let (a, b) = (
+            "/proc/g()\n\treturn 1\n/datum/u\n\tvar/x = 3\n",
+            "/proc/f()\n\treturn /datum/u::x\n/proc/h()\n\treturn list(/datum/u::x)\n",
+        );
+        let project = Project::new("moved-under", &[("a.dm", a), ("b.dm", b)]);
+        let mut old = project.parse();
+        let moved = a.replace("\treturn 1\n", "\tworld.log << 0\n\treturn 1\n");
+        project.write("a.dm", &moved);
+        let (own, full) = project.both(&mut old, &["a.dm"]);
+        assert_eq!(own.unwrap(), full);
+        let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
+        assert_eq!(reloaded(&reload.changes), ["/g", "/h"]);
+        assert_eq!(lines_of(&reload.changes, "/h"), [4, 5]);
+        assert_eq!(moves_of(&reload.changes), ["/f [(2, 2), (4, 5)]"]);
+        let line_of_x = |s: &Snapshot| {
+            s.find_type("/datum/u").unwrap().get().vars["x"]
+                .value
+                .location
+                .line
+        };
+        assert_eq!(line_of_x(&old), 4);
+        old.keep(reload);
+        assert_eq!(line_of_x(&old), 5);
+        assert_eq!(old.without_patches(line_of_x), 4);
+        assert_eq!(line_of_x(&old), 5);
+
+        let twice = moved.replace("\treturn 1\n", "\tworld.log << 1\n\treturn 1\n");
+        project.write("a.dm", &twice);
+        let (own, full) = project.both(&mut old, &["a.dm"]);
+        assert_eq!(own.unwrap(), full);
+        let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
+        assert_eq!(reloaded(&reload.changes), ["/g"]);
+        assert_eq!(
+            moves_of(&reload.changes),
+            ["/f [(2, 2), (5, 6)]", "/h [(4, 4), (5, 6)]"]
+        );
+
+        old.clear_patches();
+        assert_eq!(line_of_x(&old), 4);
+        let (own, full) = project.both(&mut old, &["a.dm"]);
+        assert_eq!(own.unwrap(), full);
+        let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
+        assert_eq!(reloaded(&reload.changes), ["/g", "/h"]);
+        assert_eq!(lines_of(&reload.changes, "/h"), [4, 6]);
+        assert_eq!(moves_of(&reload.changes), ["/f [(2, 2), (4, 6)]"]);
+    }
+
+    #[test]
+    fn a_default_whose_lines_inside_it_change_moves_its_readers_as_a_full_parse_does() {
+        let a = "/proc/g()\n\treturn 1\n/datum/u\n\tvar/x = list(1, \"a\" = 2,\n\t\t\"b\" = list(3,\n\t\t4))\n";
+        let b = "/proc/f()\n\treturn /datum/u::x\n";
+        let added = a.replace("\treturn 1\n", "\tworld.log << 0\n\treturn 1\n");
+        for (name, edited, reloads, moves) in [
+            (
+                "joined",
+                added.replace("2,\n\t\t\"b\"", "2, \"b\""),
+                vec!["/g", "/f"],
+                vec![],
+            ),
+            (
+                "inner",
+                a.replace("\"a\" = 2,\n", "\"a\" = 2,\n\n"),
+                vec![],
+                vec!["/f [(2, 2), (4, 4), (5, 6)]"],
+            ),
+        ] {
+            let project = Project::new(&format!("inner-lines-{name}"), &[("a.dm", a), ("b.dm", b)]);
+            let mut old = project.parse();
+            project.write("a.dm", &edited);
+            let (own, full) = project.both(&mut old, &["a.dm"]);
+            assert_eq!(own.unwrap(), full, "{name}");
+            let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
+            assert_eq!(reloaded(&reload.changes), reloads, "{name}");
+            assert_eq!(moves_of(&reload.changes), moves, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_default_read_through_another_defaults_scope_moves_its_readers_lines() {
+        let a = "/datum/w\n\tvar/list/y = /datum/u::x\n/proc/g()\n\treturn 1\n/datum/u\n\tvar/list/x = list(1)\n";
+        let b = "/proc/f()\n\treturn /datum/w::y\n/datum/v\n\n\n\n\tvar/list/z = /datum/w::y\n/proc/h()\n\treturn /datum/v::z\n";
+        let project = Project::new("indirect-default", &[("b.dm", b), ("a.dm", a)]);
+        let mut old = project.parse();
+        project.write(
+            "a.dm",
+            &a.replace("\treturn 1\n", "\tworld.log << 0\n\treturn 1\n"),
+        );
+        let (own, full) = project.both(&mut old, &["a.dm"]);
+        assert_eq!(own.unwrap(), full);
+        let moves = ["/f [(2, 2), (6, 7)]", "/h [(2, 2), (6, 7), (7, 7), (9, 9)]"];
+        assert_eq!(moves_of(&diff(&old, &project.parse(), None)), moves);
+        let reload = old.reload_file(&project.dir, Path::new("a.dm")).unwrap();
+        assert_eq!(reloaded(&reload.changes), ["/g"]);
+        assert_eq!(moves_of(&reload.changes), moves);
+    }
+
+    #[test]
+    fn a_reparented_types_defaults_compare_by_value_and_place() {
+        let types = "/datum/base\n\tvar/x = 5\n\tvar/y = 1\n\tvar/const/k = 2\n\
+                     /datum/base/a\n\ty = 1\n\
+                     /datum/base/b\n\ty = 1\n\
+                     /datum/c\n\tparent_type = /datum/base/a\n";
+        let project = Project::new("reparented-defaults", &[("types.dm", types)]);
+        let old = project.parse();
+        project.write("first.dm", "/datum/first\n");
+        project.write(
+            "world.dme",
+            "#include \"first.dm\"\n#include \"types.dm\"\n",
+        );
+        project.write(
+            "types.dm",
+            &types.replace("/datum/base/a\n", "/datum/base/b\n"),
+        );
+        let new = project.parse();
+        let paths = HashSet::from(["/datum/c"]);
+        let (declared, defaults) = reparent::inherited_changes(&old, &new, &paths);
+        assert_eq!(declared, HashSet::from(["parent_type".to_owned()]));
+        assert_eq!(defaults, HashSet::from(["y".to_owned()]));
+
+        let moved = types.replace("\tvar/x = 5\n", "\tvar/x =  5\n");
+        project.write(
+            "types.dm",
+            &moved.replace("/datum/base/a\n", "/datum/base/b\n"),
+        );
+        let new = project.parse();
+        let (_, defaults) = reparent::inherited_changes(&old, &new, &paths);
+        assert_eq!(defaults, HashSet::from(["x".to_owned(), "y".to_owned()]));
     }
 
     #[test]
@@ -5048,5 +5730,73 @@ mod tests {
             users,
             ["as_a_field", "in_a_strings_code", "named", "scoped"]
         );
+    }
+
+    #[test]
+    fn a_catch_variable_is_read_as_a_local_after_its_try() {
+        let project = Project::new(
+            "catch-scope",
+            &[(
+                "code.dm",
+                "/datum/c\n/proc/f()\n\ttry\n\t\tthrow 1\n\tcatch(var/datum/c/e)\n\treturn e\n",
+            )],
+        );
+        let s = project.parse();
+        let key = s.procs().find(|key| key.path == "/f").unwrap().clone();
+        let (_, value) = s.find(&key).unwrap();
+        let read: Vec<String> = retargeted::local_read_types(value)
+            .into_iter()
+            .map(|((_, name), ty)| format!("{name} {ty}"))
+            .collect();
+        assert_eq!(read, ["e /datum/c"]);
+    }
+
+    #[test]
+    fn param_input_words_encode_low_and_high_flags_without_list() {
+        let param = |input: InputType| Param {
+            name: "x".to_owned(),
+            input,
+            in_list: InList::Kept,
+        };
+        assert_eq!(param(InputType::empty()).input_words(), (0, 0));
+        assert_eq!(
+            param(InputType::TEXT | InputType::NUM).input_words(),
+            (12, 0)
+        );
+        assert_eq!(param(InputType::COMMAND_TEXT).input_words(), (0, 1));
+        assert_eq!(param(InputType::COLOR).input_words(), (0, 2));
+        assert_eq!(
+            param(InputType::TEXT | InputType::COMMAND_TEXT | InputType::COLOR).input_words(),
+            (4, 3)
+        );
+        assert_eq!(
+            param(InputType::NUM | InputType::COLOR | InputType::LIST).input_words(),
+            (8, 2)
+        );
+    }
+
+    #[test]
+    fn params_preserve_combined_input_flags_and_drop_parser_list() {
+        let project = Project::new(
+            "param-input-flags",
+            &[(
+                "code.dm",
+                "/proc/f(a as text|command_text|color, b as num|color, c as list)\n\treturn a\n",
+            )],
+        );
+        let s = project.parse();
+        let key = s.procs().find(|key| key.path == "/f").unwrap().clone();
+        let (_, value) = s.find(&key).unwrap();
+        let found = params(value);
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found[0].input,
+            InputType::TEXT | InputType::COMMAND_TEXT | InputType::COLOR
+        );
+        assert_eq!(found[0].input_words(), (4, 3));
+        assert_eq!(found[1].input, InputType::NUM | InputType::COLOR);
+        assert_eq!(found[1].input_words(), (8, 2));
+        assert_eq!(found[2].input, InputType::empty());
+        assert_eq!(found[2].input_words(), (0, 0));
     }
 }

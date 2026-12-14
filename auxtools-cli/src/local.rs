@@ -16,7 +16,7 @@ use interprocess::{
 	ConnectWaitMode
 };
 
-use auxtools_protocol::{old_socket_name, read, world_socket_name, Hello, Request, Response, LAST_NAMED_PROTOCOL, PROTOCOL_VERSION};
+use auxtools_protocol::{old_socket_name, world_socket_name, Hello, Request, Response, LAST_NAMED_PROTOCOL, PROTOCOL_VERSION};
 
 use crate::client::{Client, Heard, Lost};
 
@@ -44,13 +44,7 @@ pub fn open(pid: u32) -> io::Result<Stream> {
 }
 
 fn not_listening(e: io::Error) -> io::Error {
-	io::Error::new(
-		e.kind(),
-		format!(
-			"no debug server is listening: {}. The process may not have the auxtools debug library loaded, or the world may still be loading.",
-			e
-		)
-	)
+	io::Error::new(e.kind(), format!("no debug server is listening: {}", e))
 }
 
 pub fn incompatible(theirs: u32) -> io::Error {
@@ -68,7 +62,7 @@ fn read_hello(stream: Stream) -> io::Result<(Stream, Hello)> {
 	let (sender, receiver) = std::sync::mpsc::channel();
 	let mut reader = connection.clone();
 	std::thread::Builder::new().name("world hello".to_owned()).spawn(move || {
-		let hello = read::<Hello>(&mut reader);
+		let hello = auxtools_protocol::read_hello(&mut reader);
 		drop(reader);
 		let _ = sender.send(hello);
 	})?;
@@ -96,37 +90,50 @@ fn auxtools3_protocol(pid: u32) -> Option<u32> {
 pub struct Shared(Arc<Connection>);
 
 struct Connection {
+	#[cfg(unix)]
 	stream: Stream,
-	hung_up: AtomicBool,
 	#[cfg(windows)]
-	reading: std::sync::atomic::AtomicUsize
+	stream: std::sync::RwLock<Option<Stream>>,
+	hung_up: AtomicBool
 }
 
 impl Shared {
 	pub fn new(stream: Stream) -> Self {
 		Self(Arc::new(Connection {
+			#[cfg(unix)]
 			stream,
-			hung_up: AtomicBool::new(false),
 			#[cfg(windows)]
-			reading: Default::default()
+			stream: std::sync::RwLock::new(Some(stream)),
+			hung_up: AtomicBool::new(false)
 		}))
 	}
 
 	fn into_stream(self) -> Option<Stream> {
-		Arc::into_inner(self.0).map(|connection| connection.stream)
+		let connection = Arc::into_inner(self.0)?;
+		#[cfg(unix)]
+		{
+			Some(connection.stream)
+		}
+		#[cfg(windows)]
+		{
+			connection.stream.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+		}
 	}
 
 	pub fn hang_up(&self) {
 		self.0.hung_up.store(true, Ordering::SeqCst);
-		self.0.cancel_reads();
-		self.0.skip_linger();
+		self.0.close();
 	}
 }
 
 impl Connection {
+	fn closed() -> io::Error {
+		io::Error::new(io::ErrorKind::NotConnected, "the connection was closed")
+	}
+
 	fn check(&self) -> io::Result<()> {
 		if self.hung_up.load(Ordering::SeqCst) {
-			return Err(io::Error::new(io::ErrorKind::NotConnected, "the connection was closed"));
+			return Err(Self::closed());
 		}
 		Ok(())
 	}
@@ -138,16 +145,19 @@ impl Connection {
 	}
 
 	#[cfg(unix)]
-	const fn skip_linger(&self) {}
-
-	#[cfg(windows)]
-	fn skip_linger(&self) {
-		let Stream::NamedPipe(pipe) = &self.stream;
-		pipe.inner().assume_flushed();
+	fn write(&self, buf: &[u8]) -> io::Result<usize> {
+		self.check()?;
+		(&self.stream).write(buf)
 	}
 
 	#[cfg(unix)]
-	fn cancel_reads(&self) {
+	fn flush(&self) -> io::Result<()> {
+		self.check()?;
+		(&self.stream).flush()
+	}
+
+	#[cfg(unix)]
+	fn close(&self) {
 		use std::os::fd::{AsFd, AsRawFd};
 
 		let Stream::UdSocket(socket) = &self.stream;
@@ -157,24 +167,92 @@ impl Connection {
 	}
 
 	#[cfg(windows)]
-	fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-		self.reading.fetch_add(1, Ordering::SeqCst);
-		let read = self.check().and_then(|()| (&self.stream).read(buf));
-		self.reading.fetch_sub(1, Ordering::SeqCst);
+	fn with_stream<T>(&self, op: impl FnOnce(&Stream) -> io::Result<T>) -> io::Result<T> {
 		self.check()?;
-		read
+		let guard = self.stream.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+		self.check()?;
+		let Some(stream) = guard.as_ref() else {
+			return Err(Self::closed());
+		};
+		let result = op(stream);
+		drop(guard);
+		result.or_else(|error| {
+			self.check()?;
+			Err(error)
+		})
 	}
 
 	#[cfg(windows)]
-	fn cancel_reads(&self) {
+	fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+		self.with_stream(|mut stream| stream.read(buf))
+	}
+
+	#[cfg(windows)]
+	fn write(&self, buf: &[u8]) -> io::Result<usize> {
+		self.with_stream(|mut stream| stream.write(buf))
+	}
+
+	#[cfg(windows)]
+	fn flush(&self) -> io::Result<()> {
+		self.with_stream(|mut stream| stream.flush())
+	}
+
+	#[cfg(windows)]
+	fn skip_linger(stream: &Stream) {
+		let Stream::NamedPipe(pipe) = stream;
+		pipe.inner().assume_flushed();
+	}
+
+	#[cfg(windows)]
+	fn cancel_io(stream: &Stream) {
 		use std::os::windows::io::{AsHandle, AsRawHandle};
 
-		let Stream::NamedPipe(pipe) = &self.stream;
-		while self.reading.load(Ordering::SeqCst) > 0 {
-			unsafe {
-				winapi::um::ioapiset::CancelIoEx(pipe.as_handle().as_raw_handle().cast(), std::ptr::null_mut());
+		let Stream::NamedPipe(pipe) = stream;
+		unsafe {
+			winapi::um::ioapiset::CancelIoEx(pipe.as_handle().as_raw_handle().cast(), std::ptr::null_mut());
+		}
+	}
+
+	#[cfg(windows)]
+	fn close(&self) {
+		use std::sync::TryLockError;
+
+		loop {
+			match self.stream.try_write() {
+				Ok(mut guard) => {
+					let stream = guard.take();
+					drop(guard);
+					if let Some(stream) = stream {
+						Self::skip_linger(&stream);
+						drop(stream);
+					}
+					return;
+				}
+				Err(TryLockError::WouldBlock) => {
+					match self.stream.try_read() {
+						Ok(guard) => {
+							if let Some(stream) = guard.as_ref() {
+								Self::cancel_io(stream);
+							}
+						}
+						Err(TryLockError::Poisoned(poisoned)) => {
+							if let Some(stream) = poisoned.into_inner().as_ref() {
+								Self::cancel_io(stream);
+							}
+						}
+						Err(TryLockError::WouldBlock) => {}
+					}
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				Err(TryLockError::Poisoned(poisoned)) => {
+					let stream = poisoned.into_inner().take();
+					if let Some(stream) = stream {
+						Self::skip_linger(&stream);
+						drop(stream);
+					}
+					return;
+				}
 			}
-			std::thread::sleep(Duration::from_millis(1));
 		}
 	}
 }
@@ -187,12 +265,11 @@ impl Read for Shared {
 
 impl Write for Shared {
 	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-		self.0.check()?;
-		(&self.0.stream).write(buf)
+		self.0.write(buf)
 	}
 
 	fn flush(&mut self) -> io::Result<()> {
-		(&self.0.stream).flush()
+		self.0.flush()
 	}
 }
 
@@ -495,7 +572,7 @@ mod tests {
 	}
 
 	fn chatty(stream: &mut Stream, connections: &Connections) {
-		if auxtools_protocol::write(stream, &Hello::new("4.0.0")).is_err() {
+		if auxtools_protocol::write_hello(stream, &Hello::new("4.0.0")).is_err() {
 			return;
 		}
 		loop {
@@ -521,7 +598,7 @@ mod tests {
 	}
 
 	fn answering(stream: &mut Stream, connections: &Connections) {
-		if auxtools_protocol::write(stream, &Hello::new(env!("CARGO_PKG_VERSION"))).is_err() {
+		if auxtools_protocol::write_hello(stream, &Hello::new(env!("CARGO_PKG_VERSION"))).is_err() {
 			return;
 		}
 		while let Ok(asked) = auxtools_protocol::read::<ClientMessage>(stream) {
@@ -655,5 +732,79 @@ mod tests {
 			assert_eq!(left, (0, 0), "probe and reader threads still running after listing {} times", round);
 		}
 		released(&connections, 200, &[]);
+	}
+
+	#[test]
+	fn hang_up_closes_the_peer_side_and_rejects_later_io() {
+		use std::{io::Write, sync::mpsc};
+
+		let name = format!("auxtools-local-hangup-{}", std::process::id());
+		let listener = ListenerOptions::new()
+			.name(name.clone().to_ns_name::<GenericNamespaced>().unwrap())
+			.create_sync()
+			.unwrap();
+		let stream = Stream::connect(name.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+		let mut peer = listener.accept().unwrap();
+
+		let mut shared = super::Shared::new(stream);
+		let mut reader = shared.clone();
+		let (read_done_tx, read_done_rx) = mpsc::channel();
+		let reading = std::thread::spawn(move || {
+			let mut byte = [0; 1];
+			let result = reader.read(&mut byte);
+			let _ = read_done_tx.send(result);
+		});
+		let (peer_done_tx, peer_done_rx) = mpsc::channel();
+		let peer_reading = std::thread::spawn(move || {
+			let mut byte = [0; 1];
+			let result = peer.read(&mut byte);
+			let _ = peer_done_tx.send(result);
+		});
+
+		std::thread::sleep(Duration::from_millis(20));
+		let hangup_shared = shared.clone();
+		let (hung_up_tx, hung_up_rx) = mpsc::channel();
+		let hanging_up = std::thread::spawn(move || {
+			hangup_shared.hang_up();
+			hangup_shared.hang_up();
+			let _ = hung_up_tx.send(());
+		});
+		hung_up_rx
+			.recv_timeout(Duration::from_secs(2))
+			.expect("hang_up did not complete promptly");
+
+		let read_result = read_done_rx
+			.recv_timeout(Duration::from_secs(2))
+			.expect("reader did not stop after hang_up");
+		assert!(
+			matches!(read_result, Ok(0)) || matches!(&read_result, Err(e) if e.kind() == io::ErrorKind::NotConnected),
+			"unexpected reader result after hang_up: {:?}",
+			read_result
+		);
+
+		let peer_result = peer_done_rx
+			.recv_timeout(Duration::from_secs(2))
+			.expect("peer did not see EOF while Shared remained alive");
+		assert!(
+			matches!(peer_result, Ok(0))
+				|| matches!(
+					&peer_result,
+					Err(e) if matches!(
+						e.kind(),
+						io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+					)
+				),
+			"unexpected peer result after hang_up: {:?}",
+			peer_result
+		);
+
+		let mut byte = [0; 1];
+		assert_eq!(shared.read(&mut byte).unwrap_err().kind(), io::ErrorKind::NotConnected);
+		assert_eq!(shared.write(&[1]).unwrap_err().kind(), io::ErrorKind::NotConnected);
+
+		drop(shared);
+		hanging_up.join().unwrap();
+		reading.join().unwrap();
+		peer_reading.join().unwrap();
 	}
 }

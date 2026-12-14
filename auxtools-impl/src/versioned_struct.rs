@@ -18,7 +18,7 @@ struct VersionedArgs {
 
 enum FieldVersionInfo {
 	AllVersions,
-	OnlyIn(Ident)
+	OnlyIn(Vec<Ident>)
 }
 
 struct VersionedField {
@@ -46,18 +46,30 @@ impl Parse for VersionedArgs {
 	}
 }
 
-fn extract_field_version_info(field: &mut Field) -> FieldVersionInfo {
+fn extract_field_version_info(field: &mut Field) -> Result<FieldVersionInfo, syn::Error> {
 	let mut result = FieldVersionInfo::AllVersions;
+	let mut error = None;
 	field.attrs.retain(|attr| {
 		if attr.path().is_ident("only_in") {
-			if let Ok(variant) = attr.parse_args::<Ident>() {
-				result = FieldVersionInfo::OnlyIn(variant);
-				return false;
+			match attr.parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated) {
+				Ok(variants) if !variants.is_empty() => {
+					result = FieldVersionInfo::OnlyIn(variants.into_iter().collect());
+				}
+				Ok(_) => {
+					error = Some(syn::Error::new(attr.span(), "#[only_in(...)] requires at least one variant"));
+				}
+				Err(e) => {
+					error = Some(e);
+				}
 			}
+			return false;
 		}
 		true
 	});
-	result
+	if let Some(e) = error {
+		return Err(e);
+	}
+	Ok(result)
 }
 
 fn extract_versioned_fields(input: &mut ItemStruct) -> Result<Vec<VersionedField>, syn::Error> {
@@ -67,17 +79,17 @@ fn extract_versioned_fields(input: &mut ItemStruct) -> Result<Vec<VersionedField
 			"#[versioned] only supports structs with named fields"
 		));
 	};
-	Ok(fields
+	fields
 		.named
 		.iter_mut()
 		.map(|field| {
-			let version_info = extract_field_version_info(field);
-			VersionedField {
+			let version_info = extract_field_version_info(field)?;
+			Ok(VersionedField {
 				field: field.clone(),
 				version_info
-			}
+			})
 		})
-		.collect())
+		.collect()
 }
 
 fn validate_variants(variants: &[VersionVariant]) -> Option<syn::Error> {
@@ -123,7 +135,7 @@ fn generate_variant_struct(struct_ident: &Ident, struct_attrs: &[Attribute], var
 
 	let variant_fields = fields.iter().filter_map(|vf| match &vf.version_info {
 		FieldVersionInfo::AllVersions => Some(field_to_tokens(&vf.field)),
-		FieldVersionInfo::OnlyIn(v) if v == variant_name => Some(field_to_tokens(&vf.field)),
+		FieldVersionInfo::OnlyIn(vs) if vs.iter().any(|v| v == variant_name) => Some(field_to_tokens(&vf.field)),
 		FieldVersionInfo::OnlyIn(_) => None
 	});
 
@@ -213,13 +225,12 @@ fn generate_init_fn(struct_ident: &Ident, pub_fields: &[&VersionedField], varian
 		.collect();
 
 	quote! {
-		fn #init_fn_name() -> Result<(), String> {
+		fn #init_fn_name() {
 			unsafe {
 				#(#assignments)*
 			}
-			Ok(())
 		}
-		crate::inventory::submit!(crate::init::PartialInitFunc(#init_fn_name));
+		::inventory::submit!(crate::version::VersionedInit(#init_fn_name));
 	}
 }
 
@@ -283,10 +294,29 @@ pub fn versioned(attr: TokenStream, item: TokenStream) -> TokenStream {
 		Err(e) => return e.to_compile_error()
 	};
 
-	let pub_all_fields: Vec<&VersionedField> = fields
-		.iter()
-		.filter(|vf| matches!(vf.version_info, FieldVersionInfo::AllVersions) && matches!(vf.field.vis, Visibility::Public(_)))
-		.collect();
+	let mut pub_all_fields: Vec<&VersionedField> = Vec::new();
+	for vf in &fields {
+		if !matches!(vf.field.vis, Visibility::Public(_)) {
+			continue;
+		}
+		let name = vf.field.ident.as_ref().unwrap();
+		if pub_all_fields.iter().any(|existing| existing.field.ident.as_ref() == Some(name)) {
+			continue;
+		}
+		let in_all_variants = args.variants.iter().all(|v| {
+			fields.iter().any(|candidate| {
+				matches!(candidate.field.vis, Visibility::Public(_))
+					&& candidate.field.ident.as_ref() == Some(name)
+					&& match &candidate.version_info {
+						FieldVersionInfo::AllVersions => true,
+						FieldVersionInfo::OnlyIn(vs) => vs.iter().any(|only| only == &v.name)
+					}
+			})
+		});
+		if in_all_variants {
+			pub_all_fields.push(vf);
+		}
+	}
 
 	let variant_structs = args
 		.variants

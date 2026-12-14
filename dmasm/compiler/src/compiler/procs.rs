@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dreammaker::ast::Block;
 use dreammaker::objtree::{ObjectTree, ProcValue, TypeIndex, TypeRef};
@@ -9,6 +9,7 @@ use crate::{Instruction, Node};
 
 pub struct ProcSource<'a> {
     pub tree: &'a ObjectTree,
+    pub order: &'a VisitingOrder,
     pub ty: TypeRef<'a>,
     pub name: &'a str,
     pub value: &'a ProcValue,
@@ -52,6 +53,7 @@ const STATIC_LOCAL: u32 = 1 << 31;
 #[allow(dead_code)]
 pub(super) struct ProcCtx<'a> {
     pub tree: &'a ObjectTree,
+    pub order: &'a VisitingOrder,
     pub ty: TypeRef<'a>,
     pub next_lines: &'a [(dreammaker::Location, u32)],
     pub next_line: Option<u32>,
@@ -78,6 +80,47 @@ pub(super) struct ProcCtx<'a> {
     pub file_id: dreammaker::FileId,
     pub file_names: Option<&'a dyn Fn(dreammaker::FileId) -> String>,
     pub header_line: u32,
+    pub initializer_later_statics: Vec<String>,
+    pub later_statics: Vec<LaterStatics>,
+}
+
+#[derive(Clone)]
+pub(super) struct LaterStatics {
+    pub declared: Vec<((usize, usize), String)>,
+    pub at: Option<(usize, usize)>,
+}
+
+impl LaterStatics {
+    pub fn of_block(block: &[dreammaker::ast::Spanned<dreammaker::ast::Statement>]) -> Self {
+        use dreammaker::ast::Statement;
+        let mut declared = vec![];
+        for (at, statement) in block.iter().enumerate() {
+            if let Statement::TryCatch { catch_params, .. } = &statement.elem {
+                for var in crate::syntax::catch_declarations(catch_params) {
+                    if var.var_type.flags.is_static() || var.var_type.flags.is_const() {
+                        declared.push(((at, 0), var.name.to_string()));
+                    }
+                }
+            }
+            let vars = match &statement.elem {
+                Statement::Var(var) => std::slice::from_ref(&**var),
+                Statement::Vars(vars) => &vars[..],
+                _ => &[],
+            };
+            for (nth, var) in vars.iter().enumerate() {
+                if var.var_type.flags.is_static() || var.var_type.flags.is_const() {
+                    declared.push(((at, nth), var.name.to_string()));
+                }
+            }
+        }
+        LaterStatics { declared, at: None }
+    }
+
+    fn declares(&self, name: &str) -> bool {
+        self.declared
+            .iter()
+            .any(|(at, declared)| self.at.is_none_or(|here| *at > here) && declared == name)
+    }
 }
 
 #[derive(Clone)]
@@ -166,6 +209,19 @@ pub fn compile_proc_as(
     statics: &[(String, u32, String)],
     value_type: Option<&str>,
 ) -> Result<CompiledProc, CompileError> {
+    compile_static_value(source, proc_path, statics, &[], value_type)
+}
+
+pub fn compile_static_value(
+    source: &ProcSource,
+    proc_path: Option<&str>,
+    statics: &[(String, u32, String)],
+    later_statics: &[(String, String)],
+    value_type: Option<&str>,
+) -> Result<CompiledProc, CompileError> {
+    if source.order.reparents_engine_type {
+        return Err(CompileError::UnsupportedStatement(REPARENTED_ENGINE_TYPE));
+    }
     let declared: Vec<&dreammaker::ast::Parameter> = source
         .value
         .parameters
@@ -182,6 +238,8 @@ pub fn compile_proc_as(
         .collect();
 
     let mut ctx = proc_ctx(source, param_types);
+    ctx.initializer_later_statics
+        .extend(later_statics.iter().map(|(name, _)| name.clone()));
     if let Some(path) = proc_path {
         ctx.proc_path = path.to_owned();
     }
@@ -235,6 +293,7 @@ pub fn proc_path(ty: TypeRef, name: &str, first: bool) -> String {
 pub(super) fn proc_ctx<'a>(source: &ProcSource<'a>, param_types: Vec<String>) -> ProcCtx<'a> {
     ProcCtx {
         tree: source.tree,
+        order: source.order,
         ty: source.ty,
         next_lines: &source.value.next_lines,
         next_line: None,
@@ -272,7 +331,27 @@ pub(super) fn proc_ctx<'a>(source: &ProcSource<'a>, param_types: Vec<String>) ->
         file_id: source.value.location.file,
         file_names: source.file_names,
         header_line: source.value.location.line,
+        initializer_later_statics: vec![],
+        later_statics: vec![],
     }
+}
+
+fn later_static(compiler: &Compiler, name: &str) -> bool {
+    let ctx = &compiler.proc;
+    ctx.later_statics.iter().any(|block| block.declares(name))
+        || ctx
+            .initializer_later_statics
+            .iter()
+            .any(|declared| declared == name)
+}
+
+pub(super) fn is_later_local(compiler: &Compiler, name: &str) -> bool {
+    let ctx = &compiler.proc;
+    !compiler.debugger
+        && ctx.find_local(name).is_none()
+        && !compiler.params.iter().any(|p| p == name)
+        && ctx.find_static(name).is_none()
+        && later_static(compiler, name)
 }
 
 pub(super) fn find_var(compiler: &Compiler, name: &str) -> Option<EvalKind> {
@@ -306,11 +385,14 @@ pub(super) fn find_var(compiler: &Compiler, name: &str) -> Option<EvalKind> {
             if !is_global_member(&decl) {
                 return Some(EvalKind::Field(
                     super::chain_builder::ChainBuilder::begin(Variable::Src),
-                    name.to_owned(),
+                    field_of(compiler, (Some(ctx.ty), After::Typed), name.to_owned()),
                 ));
             }
             scope = decl.ty().get().path.clone();
         }
+    }
+    if scope.is_empty() && !is_root_global(compiler, name) {
+        return None;
     }
     Some(EvalKind::Var(Variable::Global(GlobalVar::named(
         name.as_bytes(),
@@ -367,6 +449,7 @@ pub(super) fn emit_bare_call(
     compiler: &mut Compiler,
     ident: &str,
     args: Vec<dreammaker::ast::Expression>,
+    value_discarded: bool,
 ) -> Result<Option<EvalKind>, CompileError> {
     let ctx = &compiler.proc;
     if compiler.debugger {
@@ -376,11 +459,11 @@ pub(super) fn emit_bare_call(
     let tree = ctx.tree;
     if !ty.is_root() && ty.get_proc(ident).is_some_and(|p| !p.ty().is_root()) {
         let count = compiler.emit_call_args(args)?;
-        let var = call_var(Some(ty), ident);
-        compiler.emit_ins(Instruction::Call(
-            Variable::SetCache(Box::new(Variable::Src), Box::new(var)),
-            count,
-        ));
+        let var = Variable::SetCache(Box::new(Variable::Src), Box::new(call_var(Some(ty), ident)));
+        compiler.emit_ins(match value_discarded {
+            true => Instruction::CallStatement(var, count),
+            false => Instruction::Call(var, count),
+        });
         return Ok(Some(EvalKind::Stack));
     }
     if tree.root().get_proc(ident).is_some() {
@@ -415,6 +498,7 @@ pub(super) enum After {
     Typed,
     Index,
     Call,
+    Loose,
 }
 
 impl After {
@@ -422,6 +506,14 @@ impl After {
         match follow {
             dreammaker::ast::Follow::Index(..) => After::Index,
             _ => After::Typed,
+        }
+    }
+
+    pub(super) fn after_field(self, ty: Option<TypeRef>) -> After {
+        match self {
+            After::Index | After::Loose => After::Loose,
+            After::Call if ty.is_none() => After::Loose,
+            After::Typed | After::Call => After::Typed,
         }
     }
 }
@@ -438,15 +530,115 @@ pub(super) fn field_var<'a>(
         (PropertyAccessKind::Scope, _) => ty.and_then(|t| member_var(t, name)),
         (_, After::Index) | (PropertyAccessKind::SafeColon, _) => colon_var(compiler, None, name),
         (PropertyAccessKind::Colon, After::Call) => colon_var(compiler, None, name),
-        (PropertyAccessKind::Colon, After::Typed) => colon_var(compiler, ty, name),
-        (PropertyAccessKind::Dot | PropertyAccessKind::SafeDot, After::Call) => match ty {
-            Some(t) => member_var(t, name),
-            None => colon_var(compiler, None, name),
-        },
+        (PropertyAccessKind::Colon, After::Typed | After::Loose) => colon_var(compiler, ty, name),
+        (PropertyAccessKind::Dot | PropertyAccessKind::SafeDot, After::Call | After::Loose) => {
+            match ty {
+                Some(t) => member_var(t, name),
+                None => colon_var(compiler, None, name),
+            }
+        }
         (PropertyAccessKind::Dot | PropertyAccessKind::SafeDot, After::Typed) => {
             ty.and_then(|t| member_var(t, name))
         }
     }
+}
+
+pub(super) fn names_variable(compiler: &Compiler, kind: &EvalKind) -> bool {
+    use super::chain_builder::Field;
+    if let EvalKind::Field(_, Field::Named(name) | Field::Constant(name)) = kind {
+        return member_var(compiler.proc.ty, name).is_none_or(|decl| fixes_type(&decl));
+    }
+    matches!(
+        kind,
+        EvalKind::Global
+            | EvalKind::Field(..)
+            | EvalKind::Var(
+                Variable::Local(_)
+                    | Variable::Arg(_)
+                    | Variable::Global(_)
+                    | Variable::Src
+                    | Variable::Usr
+                    | Variable::World
+                    | Variable::Args
+                    | Variable::Caller
+                    | Variable::Callee
+            )
+    )
+}
+
+pub(super) fn check_field(
+    compiler: &Compiler,
+    after: After,
+    named: bool,
+    kind: dreammaker::ast::PropertyAccessKind,
+    name: &str,
+    found: bool,
+) -> Result<(), CompileError> {
+    use dreammaker::ast::PropertyAccessKind;
+    if found || compiler.debugger {
+        return Ok(());
+    }
+    let undefined = match kind {
+        PropertyAccessKind::Scope => false,
+        PropertyAccessKind::Dot | PropertyAccessKind::SafeDot
+            if matches!(after, After::Typed | After::Loose) && !named =>
+        {
+            colon_var(compiler, None, name).is_none()
+        }
+        _ => true,
+    };
+    let access = match kind {
+        PropertyAccessKind::Colon | PropertyAccessKind::SafeColon => ":",
+        _ => ".",
+    };
+    match undefined {
+        true => Err(CompileError::UndefinedVar(format!("{access}{name}"))),
+        false => Ok(()),
+    }
+}
+
+pub(super) fn declared_on<'a>(
+    (ty, after): (Option<TypeRef<'a>>, After),
+    name: &str,
+) -> Option<dreammaker::objtree::VarDeclarationRef<'a>> {
+    ty.filter(|_| after != After::Index)
+        .and_then(|t| member_var(t, name))
+}
+
+pub(super) fn names_declared(receiver: (Option<TypeRef>, After), name: &str) -> bool {
+    declared_on(receiver, name).is_some_and(|decl| fixes_type(&decl))
+}
+
+fn fixes_type(decl: &dreammaker::objtree::VarDeclarationRef) -> bool {
+    decl.get().location.file != dreammaker::FileId::BUILTINS
+        || !decl.get().var_type.type_path.is_empty()
+}
+
+pub(super) fn field_of(
+    compiler: &Compiler,
+    receiver: (Option<TypeRef>, After),
+    name: String,
+) -> super::chain_builder::Field {
+    let constant = declared_on(receiver, &name).is_some_and(|decl| {
+        is_builtin_const_decl(decl.get())
+            && (!compiler.debugger || receiver.0.is_some_and(|ty| constant_below(ty, &name)))
+    });
+    match constant {
+        true => super::chain_builder::Field::Constant(name),
+        false => super::chain_builder::Field::Named(name),
+    }
+}
+
+fn constant_below(ty: TypeRef, name: &str) -> bool {
+    ty.tree()
+        .iter_types()
+        .filter(|t| std::iter::successors(Some(*t), |t| t.parent_type()).any(|p| p == ty))
+        .filter_map(|t| t.get().vars.get(name)?.declaration.as_ref())
+        .all(is_builtin_const_decl)
+}
+
+pub(super) fn is_builtin_const_decl(decl: &dreammaker::objtree::VarDeclaration) -> bool {
+    decl.var_type.flags.is_const() && decl.location.file == dreammaker::FileId::BUILTINS
 }
 
 pub(super) fn call_result<'a>(
@@ -491,7 +683,11 @@ pub(super) fn start_type<'a>(
             PropertyAccessKind::Dot,
             name,
         ),
-        _ => (term_type(compiler, term), After::Typed),
+        Term::Ident(name) if name.as_str() == "." => (None, After::Loose),
+        Term::Ident(_) | Term::GlobalIdent(_) => (term_type(compiler, term), After::Typed),
+        Term::List(_) | Term::SizedList(_) => (compiler.proc.tree.find("/list"), After::Typed),
+        Term::Alist(_) => (compiler.proc.tree.find("/alist"), After::Typed),
+        _ => (None, After::Loose),
     }
 }
 
@@ -503,10 +699,24 @@ pub(super) fn colon_var<'a>(
     if let Some(decl) = ty.and_then(|t| member_var(t, name)) {
         return Some(decl);
     }
-    let tree = compiler.proc.tree;
-    ty.and_then(|t| last_declaring(tree, Some(t), Declared::Var, name))
-        .or_else(|| last_declaring(tree, None, Declared::Var, name))
+    ty.and_then(|t| last_declaring(compiler, Some(t), Declared::Var, name))
+        .or_else(|| last_declaring(compiler, None, Declared::Var, name))
         .and_then(|t| member_var(t, name))
+}
+
+pub(super) fn falls_back_to_another_types_global(
+    compiler: &Compiler,
+    ty: Option<TypeRef>,
+    name: &str,
+) -> bool {
+    let Some(t) = ty.filter(|t| t.get().path != "/list") else {
+        return false;
+    };
+    member_var(t, name).is_none()
+        && last_declaring(compiler, Some(t), Declared::Var, name).is_none()
+        && last_declaring(compiler, None, Declared::Var, name)
+            .and_then(|t| member_var(t, name))
+            .is_some_and(|decl| is_global_member(&decl))
 }
 
 pub(super) fn callee_type<'a>(
@@ -530,115 +740,455 @@ pub(super) fn colon_proc_type<'a>(
     ty: Option<TypeRef<'a>>,
     name: &str,
 ) -> Option<TypeRef<'a>> {
-    let tree = compiler.proc.tree;
     match ty.filter(|t| t.get().path != "/list") {
         Some(t) if t.get_proc(name).is_some_and(|p| !p.ty().is_root()) => Some(t),
-        below => last_declaring(tree, below, Declared::Proc, name),
+        below => last_declaring(compiler, below, Declared::Proc, name),
     }
 }
 
-#[derive(Clone, Copy)]
-enum Declared {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Declared {
     Var,
     Proc,
 }
 
 fn last_declaring<'a>(
-    tree: &'a ObjectTree,
+    compiler: &Compiler<'a>,
     below: Option<TypeRef<'a>>,
     kind: Declared,
     name: &str,
 ) -> Option<TypeRef<'a>> {
-    let declares = |ty: &dreammaker::objtree::Type| match kind {
-        Declared::Var => ty.vars.get(name).is_some_and(|v| v.declaration.is_some()),
-        Declared::Proc => ty.procs.get(name).is_some_and(|p| p.declaration.is_some()),
+    let (tree, order) = (compiler.proc.tree, compiler.proc.order);
+    let declared_at = |ty: TypeIndex| match kind {
+        Declared::Var => tree[ty]
+            .vars
+            .get(name)
+            .and_then(|v| v.declaration.as_ref())
+            .map(|d| d.location),
+        Declared::Proc => tree[ty]
+            .procs
+            .get(name)
+            .and_then(|p| p.declaration.as_ref())
+            .map(|d| d.location),
     };
-    let path = with_visiting_order(tree, |order| {
-        let found = match (below, kind) {
-            (None, Declared::Var) => order.last_var.get(name).copied(),
-            (None, Declared::Proc) => order.last_proc.get(name).copied(),
-            (Some(t), _) => {
-                let (start, end) = order.span[t.index().index()];
+    let found = match (below, kind) {
+        (None, Declared::Var) => order.last_var.get(name).copied(),
+        (None, Declared::Proc) => order.last_proc.get(name).copied(),
+        (Some(t), _) => {
+            let (start, end) = order.span[t.index().index()];
+            let declaring = || {
                 order.types[start + 1..end]
                     .iter()
                     .rev()
-                    .copied()
-                    .find(|&i| declares(&tree[i]))
-            }
-        };
-        found.map(|i| tree[i].path.clone())
-    })?;
-    tree.find(&path)
+                    .filter_map(|&i| Some((i, declared_at(i)?)))
+            };
+            declaring()
+                .find(|&(i, at)| order.declared_in_code(tree, i, name, at))
+                .or_else(|| declaring().next())
+                .map(|(i, _)| i)
+        }
+    }?;
+    tree.find(&tree[found].path)
 }
 
-struct VisitingOrder {
+pub struct VisitingOrder {
     types: Vec<TypeIndex>,
     span: Vec<(usize, usize)>,
+    stddef: Vec<bool>,
     last_var: HashMap<String, TypeIndex>,
     last_proc: HashMap<String, TypeIndex>,
+    constant_everywhere: HashSet<String>,
+    constant_unless_in_code: HashSet<String>,
+    reparents_engine_type: bool,
 }
 
 impl VisitingOrder {
-    fn new(tree: &ObjectTree) -> VisitingOrder {
-        fn visit(ty: TypeRef, order: &mut VisitingOrder) {
+    pub fn new(tree: &ObjectTree) -> VisitingOrder {
+        Self::for_build(tree, crate::ByondVersion::LATEST)
+    }
+
+    pub fn for_build(tree: &ObjectTree, byond: crate::ByondVersion) -> VisitingOrder {
+        let kinds = BuiltinKinds::for_build(byond);
+        let count = tree.node_indices().count();
+        let mut children = vec![vec![]; count];
+        for ty in tree.iter_types().filter(|ty| !ty.is_root()) {
+            children[lookup_parent(&kinds, ty).index().index()].push(ty);
+        }
+        let created = Created::new(tree, &kinds);
+        for (parent, kids) in children.iter_mut().enumerate() {
+            kids.sort_by_key(|&child| child_place(&kinds, &created, TypeIndex::new(parent), child));
+        }
+        fn visit(ty: TypeRef, children: &[Vec<TypeRef>], order: &mut VisitingOrder) {
             let start = order.types.len();
             order.types.push(ty.index());
-            let mut children: Vec<TypeRef> = ty.children().collect();
-            children.sort_by_key(|child| child.index());
-            for child in children {
-                visit(child, order);
+            for &child in &children[ty.index().index()] {
+                visit(child, children, order);
             }
             order.span[ty.index().index()] = (start, order.types.len());
         }
         let mut order = VisitingOrder {
             types: vec![],
-            span: vec![(0, 0); tree.node_indices().count()],
+            span: vec![(0, 0); count],
+            stddef: vec![false; count],
             last_var: HashMap::new(),
             last_proc: HashMap::new(),
+            constant_everywhere: HashSet::new(),
+            constant_unless_in_code: HashSet::new(),
+            reparents_engine_type: tree
+                .iter_types()
+                .any(|ty| kinds.engine_parent(ty).is_some() && sets_parent_type(ty)),
         };
-        visit(tree.root(), &mut order);
+        for ty in tree.iter_types() {
+            order.stddef[ty.index().index()] = kinds.defined_in_stddef(ty);
+        }
+        visit(tree.root(), &children, &mut order);
+        let mut builtin_var = HashMap::new();
+        let mut builtin_proc = HashMap::new();
+        let mut writable_somewhere = HashSet::new();
+        let mut writable_builtin = HashSet::new();
         for &i in &order.types[1..] {
             for (name, var) in tree[i].vars.iter() {
-                if var.declaration.is_some() {
-                    order.last_var.insert(name.to_string(), i);
+                let Some(declaration) = &var.declaration else {
+                    continue;
+                };
+                match order.declared_in_code(tree, i, name, declaration.location) {
+                    true => order.last_var.insert(name.to_string(), i),
+                    false => builtin_var.insert(name.to_string(), i),
+                };
+                if dreammaker::objtree::ispath(&tree[i].path, "/callee") {
+                    continue;
+                }
+                if is_builtin_const_decl(declaration) {
+                    order.constant_everywhere.insert(name.to_string());
+                } else if !declaration.var_type.flags.is_const() {
+                    writable_somewhere.insert(name.to_string());
+                    if declaration.location.file == dreammaker::FileId::BUILTINS {
+                        writable_builtin.insert(name.to_string());
+                    }
                 }
             }
             for (name, proc) in tree[i].procs.iter() {
-                if proc.declaration.is_some() {
-                    order.last_proc.insert(name.to_string(), i);
+                if let Some(declaration) = &proc.declaration {
+                    match order.declared_in_code(tree, i, name, declaration.location) {
+                        true => order.last_proc.insert(name.to_string(), i),
+                        false => builtin_proc.insert(name.to_string(), i),
+                    };
                 }
             }
         }
+        for (name, i) in builtin_var {
+            order.last_var.entry(name).or_insert(i);
+        }
+        for (name, i) in builtin_proc {
+            order.last_proc.entry(name).or_insert(i);
+        }
+        order.constant_unless_in_code = order
+            .constant_everywhere
+            .iter()
+            .filter(|name| writable_somewhere.contains(*name) && !writable_builtin.contains(*name))
+            .cloned()
+            .collect();
+        order
+            .constant_everywhere
+            .retain(|name| !writable_somewhere.contains(name));
         order
     }
-}
 
-static TREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-pub fn new_tree() {
-    TREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn with_visiting_order<R>(tree: &ObjectTree, f: impl FnOnce(&VisitingOrder) -> R) -> R {
-    type Kept = Vec<((usize, usize), std::rc::Rc<VisitingOrder>)>;
-    thread_local! {
-        static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let key = (
-        tree as *const ObjectTree as usize,
-        TREES.load(std::sync::atomic::Ordering::Relaxed),
-    );
-    let order = KEPT.with(|kept| {
-        let mut kept = kept.borrow_mut();
-        let order = match kept.iter().position(|(k, _)| *k == key) {
-            Some(at) => kept.remove(at).1,
-            None => std::rc::Rc::new(VisitingOrder::new(tree)),
+    pub fn declarations(
+        &self,
+        tree: &ObjectTree,
+    ) -> HashMap<(Declared, String), Vec<(String, bool)>> {
+        let mut parents = vec![None; self.span.len()];
+        for &i in &self.types {
+            let (start, end) = self.span[i.index()];
+            for &child in &self.types[start + 1..end] {
+                parents[child.index()] = Some(i);
+            }
+        }
+        let lineage = |mut at: TypeIndex| {
+            let mut line = tree[at].path.clone();
+            while let Some(parent) = parents[at.index()] {
+                line.push('<');
+                line.push_str(&tree[parent].path);
+                at = parent;
+            }
+            line
         };
-        kept.insert(0, (key, order.clone()));
-        kept.truncate(2);
-        order
-    });
-    f(&order)
+        let mut found: HashMap<(Declared, String), Vec<(String, bool)>> = HashMap::new();
+        for &i in &self.types[1..] {
+            let vars = tree[i].vars.iter().filter_map(|(name, var)| {
+                Some((Declared::Var, name, var.declaration.as_ref()?.location))
+            });
+            let procs = tree[i].procs.iter().filter_map(|(name, proc)| {
+                Some((Declared::Proc, name, proc.declaration.as_ref()?.location))
+            });
+            for (kind, name, at) in vars.chain(procs) {
+                let declared_in_code = self.declared_in_code(tree, i, name.as_str(), at);
+                found
+                    .entry((kind, name.to_string()))
+                    .or_default()
+                    .push((lineage(i), declared_in_code));
+            }
+        }
+        found
+    }
+
+    fn declared_in_code(
+        &self,
+        tree: &ObjectTree,
+        ty: TypeIndex,
+        name: &str,
+        declared_at: dreammaker::Location,
+    ) -> bool {
+        let in_stddef = match tree[ty].path.as_str() {
+            "/dm_filter" => STDDEF_FILTER_VARS.contains(&name),
+            _ => true,
+        };
+        !declared_at.is_builtins() || (self.stddef[ty.index()] && in_stddef)
+    }
+}
+
+const REPARENTED_ENGINE_TYPE: &str = "setting `parent_type` on `/atom`, `/mob`, `/obj`, `/turf`, `/area`, or `/image`: DreamMaker builds a different type tree from the one dmasm compiles against";
+
+const ENGINE_PARENTS: &[(&str, &str)] = &[
+    ("/atom", "/datum"),
+    ("/mob", "/atom/movable"),
+    ("/obj", "/atom/movable"),
+    ("/image", "/datum"),
+    ("/turf", "/atom"),
+    ("/area", "/atom"),
+];
+
+const ENGINE_TYPES: &[&str] = &[
+    "/datum",
+    "/atom/movable",
+    "/atom",
+    "/mob",
+    "/obj",
+    "/image",
+    "/mutable_appearance",
+    "/turf",
+    "/area",
+    "/client",
+    "/alist",
+    "/pixloc",
+    "/vector",
+    "/callee",
+];
+
+const STDDEF_TYPES: &[&str] = &[
+    "/sound",
+    "/icon",
+    "/matrix",
+    "/database",
+    "/database/query",
+    "/exception",
+    "/regex",
+    "/dm_filter",
+    "/generator",
+    "/particles",
+];
+
+const STDDEF_FILTER_VARS: &[&str] = &[
+    "x",
+    "y",
+    "size",
+    "offset",
+    "color",
+    "alpha",
+    "flags",
+    "repeat",
+    "falloff",
+    "radius",
+    "space",
+    "icon",
+    "render_source",
+];
+
+const MUTABLE_APPEARANCE: (&str, &str) = ("/mutable_appearance", "/image");
+
+struct BuiltinKinds {
+    engine_parents: Vec<(&'static str, &'static str)>,
+    stddef_types: Vec<&'static str>,
+    stddef_relinked: Option<(&'static str, &'static str)>,
+}
+
+impl BuiltinKinds {
+    fn for_build(byond: crate::ByondVersion) -> BuiltinKinds {
+        let mut engine_parents = ENGINE_PARENTS.to_vec();
+        let mut stddef_types = STDDEF_TYPES.to_vec();
+        let mut stddef_relinked = None;
+        match byond.visits_mutable_appearance_at_root() {
+            true => engine_parents.push(MUTABLE_APPEARANCE),
+            false => {
+                let after_regex = stddef_types.iter().position(|t| *t == "/regex").unwrap() + 1;
+                stddef_types.insert(after_regex, MUTABLE_APPEARANCE.0);
+                stddef_relinked = Some(MUTABLE_APPEARANCE);
+            }
+        }
+        BuiltinKinds {
+            engine_parents,
+            stddef_types,
+            stddef_relinked,
+        }
+    }
+
+    fn engine_parent(&self, ty: TypeRef) -> Option<&'static str> {
+        let path = ty.get().path.as_str();
+        self.engine_parents
+            .iter()
+            .find(|(child, _)| *child == path)
+            .map(|(_, parent)| *parent)
+    }
+
+    fn stddef_parent(&self, ty: TypeRef) -> Option<&'static str> {
+        self.stddef_relinked
+            .filter(|(child, _)| *child == ty.get().path)
+            .map(|(_, parent)| parent)
+    }
+
+    fn stddef_position(&self, ty: TypeRef) -> Option<usize> {
+        let path = ty.get().path.as_str();
+        self.stddef_types.iter().position(|t| *t == path)
+    }
+
+    fn defined_in_stddef(&self, ty: TypeRef) -> bool {
+        let mut at = Some(ty);
+        while let Some(t) = at.filter(|t| !t.is_root()) {
+            if self.stddef_position(t).is_some() {
+                return true;
+            }
+            at = t.parent_path();
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Creation {
+    InStddef(usize),
+    Named(u32),
+    EngineUnnamed(usize),
+    Unnamed(TypeIndex),
+}
+
+struct Created {
+    preorder: Vec<usize>,
+}
+
+impl Created {
+    fn new(tree: &ObjectTree, kinds: &BuiltinKinds) -> Created {
+        fn visit(ty: TypeRef, kinds: &BuiltinKinds, next: &mut usize, preorder: &mut [usize]) {
+            preorder[ty.index().index()] = *next;
+            *next += 1;
+            let mut children: Vec<TypeRef> = ty.children().collect();
+            children.sort_by_key(|&child| creation(kinds, child));
+            for child in children {
+                visit(child, kinds, next, preorder);
+            }
+        }
+        let mut preorder = vec![0; tree.node_indices().count()];
+        visit(tree.root(), kinds, &mut 0, &mut preorder);
+        Created { preorder }
+    }
+
+    fn reverse_preorder(&self, ty: TypeRef) -> std::cmp::Reverse<usize> {
+        std::cmp::Reverse(self.preorder[ty.index().index()])
+    }
+}
+
+fn creation(kinds: &BuiltinKinds, ty: TypeRef) -> Creation {
+    let path = ty.get().path.as_str();
+    if let Some(position) = kinds.stddef_position(ty) {
+        Creation::InStddef(position)
+    } else if let Some(named) = ty.get().first_named {
+        Creation::Named(named)
+    } else if let Some(position) = ENGINE_TYPES.iter().position(|t| *t == path) {
+        Creation::EngineUnnamed(position)
+    } else {
+        Creation::Unnamed(ty.index())
+    }
+}
+
+fn lookup_parent<'a>(kinds: &BuiltinKinds, ty: TypeRef<'a>) -> TypeRef<'a> {
+    kinds
+        .engine_parent(ty)
+        .or_else(|| kinds.stddef_parent(ty))
+        .and_then(|parent| ty.tree().find(parent))
+        .or_else(|| ty.parent_type())
+        .unwrap_or_else(|| ty.tree().root())
+}
+
+fn sets_parent_type(ty: TypeRef) -> bool {
+    ty.get()
+        .vars
+        .get("parent_type")
+        .is_some_and(|var| !var.value.location.is_builtins() && var.value.expression.is_some())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ChildPlace {
+    UnderPathParent(Creation),
+    Relinked(std::cmp::Reverse<usize>),
+    DefaultParent(std::cmp::Reverse<usize>),
+}
+
+fn child_place(
+    kinds: &BuiltinKinds,
+    created: &Created,
+    parent: TypeIndex,
+    child: TypeRef,
+) -> ChildPlace {
+    let relinked = kinds.stddef_parent(child).is_some()
+        || kinds.engine_parent(child).is_some()
+        || sets_parent_type(child);
+    if relinked {
+        ChildPlace::Relinked(created.reverse_preorder(child))
+    } else if child.parent_path().is_some_and(|p| p.index() == parent) {
+        ChildPlace::UnderPathParent(creation(kinds, child))
+    } else {
+        ChildPlace::DefaultParent(created.reverse_preorder(child))
+    }
+}
+
+pub(super) fn is_const_global(compiler: &Compiler, global: &GlobalVar) -> bool {
+    let Ok(name) = std::str::from_utf8(&global.name.0) else {
+        return false;
+    };
+    let declared_const = |ty: Option<TypeRef>| {
+        ty.and_then(|t| t.get_var_declaration(name))
+            .is_some_and(|d| d.var_type.flags.is_const())
+    };
+    match &global.scope {
+        Some(StaticScope::Global) => declared_const(Some(compiler.proc.tree.root())),
+        Some(StaticScope::Type(path)) => declared_const(compiler.proc.tree.find(path)),
+        Some(scope @ StaticScope::Proc { .. }) => compiler
+            .proc
+            .statics
+            .iter()
+            .any(|s| s.constant && s.name == name && s.scope == *scope),
+        None => false,
+    }
+}
+
+pub(super) fn is_root_global(compiler: &Compiler, name: &str) -> bool {
+    (compiler.proc.tree.root().get().vars.get(name)).is_some_and(|var| var.declaration.is_some())
+}
+
+pub(super) fn is_builtin_const_var(compiler: &Compiler, name: &str) -> bool {
+    match compiler.debugger {
+        true => compiler
+            .proc
+            .tree
+            .find("/datum")
+            .and_then(|datum| member_var(datum, name))
+            .is_some_and(|decl| is_builtin_const_decl(decl.get())),
+        false => compiler.proc.order.constant_everywhere.contains(name),
+    }
+}
+
+pub(super) fn is_builtin_const_unless_in_code(compiler: &Compiler, name: &str) -> bool {
+    compiler.proc.order.constant_unless_in_code.contains(name)
 }
 
 pub(super) fn list_elem_type<'a>(compiler: &Compiler<'a>, path: &str) -> Option<TypeRef<'a>> {
@@ -742,6 +1292,16 @@ fn find_type<'a>(compiler: &Compiler<'a>, path: &str) -> Option<TypeRef<'a>> {
     if path.is_empty() || path == "/" {
         return None;
     }
+    let named = match path.strip_prefix("/list/") {
+        Some(element) => format!("/{element}"),
+        None => path.to_owned(),
+    };
+    if !compiler.debugger && compiler.proc.tree.find(&named).is_none() {
+        compiler.warn(
+            crate::diagnostic::Id::UndefinedDeclaredType,
+            UNDEFINED_DECLARED_TYPE,
+        );
+    }
     let path = if path.starts_with("/list/") {
         "/list"
     } else {
@@ -749,6 +1309,8 @@ fn find_type<'a>(compiler: &Compiler<'a>, path: &str) -> Option<TypeRef<'a>> {
     };
     compiler.proc.tree.find(path)
 }
+
+const UNDEFINED_DECLARED_TYPE: &str = "use of a variable whose declared type does not exist (such as `var/nothere/x`): DreamMaker refuses it with \"undefined type\"";
 
 pub(super) fn term_type<'a>(
     compiler: &Compiler<'a>,
@@ -780,6 +1342,8 @@ pub(super) fn term_type<'a>(
         "src" => return if ctx.ty.is_root() { None } else { Some(ctx.ty) },
         "usr" => return ctx.tree.find("/mob"),
         "world" => return ctx.tree.find("/world"),
+        "args" => return ctx.tree.find("/list"),
+        "callee" | "caller" => return ctx.tree.find("/callee"),
         "global" => return None,
         _ => {}
     }
@@ -831,8 +1395,8 @@ pub(super) fn expr_type<'a>(
         match &f.elem {
             Follow::Field(kind, name) => {
                 let decl = field_var(compiler, ty, *kind, name.as_str(), after)?;
+                after = after.after_field(ty);
                 ty = declared_type(compiler, &decl.get().var_type);
-                after = After::Typed;
             }
             Follow::Call(access, name, _) => {
                 (ty, after) = call_result(compiler, ty, *access, name.as_str());
@@ -975,6 +1539,9 @@ fn follow_parts<'f>(
             _ if global && i == 0 => compiler.proc.tree.root().get_var_declaration(name),
             _ => field_var(compiler, ty, *kind, name.as_str(), before),
         };
+        if !(global && i == 0) {
+            after = before.after_field(ty);
+        }
         found.push(
             decl.filter(|d| !d.ty().is_root() && is_global_member(d))
                 .map(|d| d.ty().get().path.clone()),
@@ -1015,20 +1582,26 @@ pub(super) fn resolve_proc_path(compiler: &Compiler, path: &str) -> Option<Strin
         ctx.tree.find(type_part)?
     };
     let mut current = Some(ty);
+    let mut hide_builtin = false;
     while let Some(t) = current {
         if let Some(proc) = t.get().procs.get(name) {
-            if proc.declaration.is_some() {
-                let prefix = if t.is_root() {
-                    ""
-                } else {
-                    t.get().path.as_str()
-                };
-                let found = format!("{}/{}/{}", prefix, kind, name);
-                if t != ty {
-                    warn_elsewhere(&found);
+            if let Some(decl) = &proc.declaration {
+                if !(hide_builtin && decl.location.is_builtins()) {
+                    let prefix = if t.is_root() {
+                        ""
+                    } else {
+                        t.get().path.as_str()
+                    };
+                    let found = format!("{}/{}/{}", prefix, kind, name);
+                    if t != ty {
+                        warn_elsewhere(&found);
+                    }
+                    return Some(found);
                 }
-                return Some(found);
             }
+        }
+        if t.hides_builtin_procs() {
+            hide_builtin = true;
         }
         current = t.parent_type();
     }
@@ -1051,40 +1624,70 @@ pub(super) fn declared_type_path(
         return None;
     };
     let ctx = &compiler.proc;
+    let global_var = |name: &str| {
+        let decl = ctx.tree.root().get_var_declaration(name)?;
+        Some(decl.get().var_type.type_path.to_string())
+    };
+    match (&term.elem, &follow[..]) {
+        (Term::GlobalIdent(name), []) => return global_var(name.as_str()),
+        (Term::Ident(global), [field]) if global.as_str() == "global" => {
+            return match &field.elem {
+                Follow::Field(_, name) => global_var(name.as_str()),
+                _ => None,
+            };
+        }
+        _ => {}
+    }
+    if let (Term::Ident(name), []) = (&term.elem, &follow[..]) {
+        let name = name.as_str();
+        if let Some(slot) = ctx.find_local(name) {
+            return Some(ctx.local_types[slot as usize].clone());
+        }
+        if let Some(i) = compiler.params.iter().rposition(|x| x == name) {
+            return Some(ctx.param_types[i].clone());
+        }
+        if let Some(ty) = ctx
+            .find_static(name)
+            .and_then(|n| ctx.static_local_types.get(&(name.to_owned(), n)))
+        {
+            return Some(ty.clone());
+        }
+    }
+    let decl = declared_member(compiler, expr)?;
+    Some(decl.get().var_type.type_path.to_string())
+}
+
+pub(super) fn declared_member<'a>(
+    compiler: &Compiler<'a>,
+    expr: &dreammaker::ast::Expression,
+) -> Option<dreammaker::objtree::VarDeclarationRef<'a>> {
+    use dreammaker::ast::{Expression, Follow, Term};
+    let Expression::Base { term, follow } = expr else {
+        return None;
+    };
+    let ctx = &compiler.proc;
     match follow.last().map(|f| &f.elem) {
         None => {
             let Term::Ident(name) = &term.elem else {
                 return None;
             };
             let name = name.as_str();
-            if let Some(slot) = ctx.find_local(name) {
-                return Some(ctx.local_types[slot as usize].clone());
+            if ctx.find_local(name).is_some() || compiler.params.iter().any(|x| x == name) {
+                return None;
             }
-            if let Some(i) = compiler.params.iter().rposition(|x| x == name) {
-                return Some(ctx.param_types[i].clone());
-            }
-            if let Some(ty) = ctx
-                .find_static(name)
-                .and_then(|n| ctx.static_local_types.get(&(name.to_owned(), n)))
-            {
-                return Some(ty.clone());
-            }
-            let decl = if ctx.ty.is_root() {
+            if ctx.ty.is_root() {
                 None
             } else {
                 member_var(ctx.ty, name)
             }
-            .or_else(|| ctx.tree.root().get_var_declaration(name))?;
-            Some(decl.get().var_type.type_path.to_string())
+            .or_else(|| ctx.tree.root().get_var_declaration(name))
         }
         Some(Follow::Field(_, name)) => {
             let base = Expression::Base {
                 term: term.clone(),
                 follow: follow[..follow.len() - 1].to_vec().into_boxed_slice(),
             };
-            let ty = expr_type(compiler, &base)?;
-            let decl = member_var(ty, name.as_str())?;
-            Some(decl.get().var_type.type_path.to_string())
+            member_var(expr_type(compiler, &base)?, name.as_str())
         }
         _ => None,
     }
@@ -1227,10 +1830,13 @@ fn const_lookup(
     name: &str,
 ) -> Option<(dreammaker::constants::Constant, bool)> {
     let ctx = &compiler.proc;
-    if ctx.find_local(name).is_some() || compiler.params.iter().any(|p| p == name) {
+    if ctx.find_local(name).is_some()
+        || compiler.params.iter().any(|p| p == name)
+        || is_later_local(compiler, name)
+    {
         return None;
     }
-    if compiler.debugger && name == "vars" {
+    if name == "vars" {
         return None;
     }
     if let Some(number) = ctx.find_static(name) {
@@ -1279,6 +1885,21 @@ pub(super) fn scope_head_type<'a>(
         dreammaker::objtree::NavigatePathResult::Type(ty) => Some(ty),
         _ => None,
     }
+}
+
+pub(super) fn updates_type_scope_variable(
+    compiler: &Compiler,
+    ty: Option<TypeRef>,
+    follows: &[dreammaker::ast::Follow],
+    place: bool,
+) -> bool {
+    use dreammaker::ast::Follow;
+    let (Some(ty), Some((Follow::StaticField(name), rest))) = (ty, follows.split_first()) else {
+        return false;
+    };
+    !["type", "parent_type"].contains(&name.as_str())
+        && member_var(ty, name.as_str()).is_some_and(|decl| !is_global_member(&decl))
+        && super::follow::updates_scoped_variable(compiler, place, rest)
 }
 
 pub(super) fn emit_type_scope(
@@ -1359,31 +1980,29 @@ pub(super) fn emit_type_scope(
 }
 
 pub fn type_proc_path(ty: TypeRef, name: &str) -> Result<String, CompileError> {
-    let mut current = Some(ty);
-    while let Some(t) = current {
-        if t.get().procs.contains_key(name) {
-            if !t.is_root() {
-                if let Some(found) = last_definition(t, name)? {
-                    return Ok(found);
-                }
+    if let Some(proc_ref) = ty.get_proc(name) {
+        let t = proc_ref.ty();
+        if !t.is_root() {
+            if let Some(found) = last_definition(t, name)? {
+                return Ok(found);
             }
-            break;
         }
-        current = t.parent_type();
     }
     let mut current = Some(ty);
+    let mut hide_builtin = false;
     while let Some(t) = current {
-        if t.get()
-            .procs
-            .get(name)
-            .is_some_and(|p| p.declaration.is_some())
-        {
-            let prefix = if t.is_root() {
-                ""
-            } else {
-                t.get().path.as_str()
-            };
-            return Ok(format!("{}/proc/{}", prefix, name));
+        if let Some(decl) = t.get().procs.get(name).and_then(|p| p.declaration.as_ref()) {
+            if !(hide_builtin && decl.location.is_builtins()) {
+                let prefix = if t.is_root() {
+                    ""
+                } else {
+                    t.get().path.as_str()
+                };
+                return Ok(format!("{}/proc/{}", prefix, name));
+            }
+        }
+        if t.hides_builtin_procs() {
+            hide_builtin = true;
         }
         current = t.parent_type();
     }
@@ -1392,110 +2011,6 @@ pub fn type_proc_path(ty: TypeRef, name: &str) -> Result<String, CompileError> {
         false => Err(CompileError::UnsupportedStatement(
             "`::` with an unknown type or member",
         )),
-    }
-}
-
-pub fn resolve_proc_references(tree: &mut ObjectTree) {
-    use dreammaker::ast::Follow;
-    let mut found = vec![];
-    let mut reads = vec![];
-    for ty in tree.iter_types() {
-        for (var_name, var) in ty.get().vars.iter() {
-            let Some((prefab, follow)) = var.value.expression.as_ref().and_then(type_scope_read)
-            else {
-                continue;
-            };
-            let Some(on) = tree.find(&prefab.path.to_string()) else {
-                continue;
-            };
-            match follow {
-                Follow::ProcReference(name) => {
-                    let constant = type_proc_path(on, name.as_str()).ok().map(|path| {
-                        dreammaker::constants::Constant::Prefab(Box::new(
-                            dreammaker::ast::AbsolutePath::from(path.as_str()).into(),
-                        ))
-                    });
-                    found.push((ty.index(), var_name.clone(), constant));
-                }
-                Follow::StaticField(name)
-                    if !on.get_var_declaration(name.as_str()).is_some_and(|d| {
-                        let flags = d.get().var_type.flags;
-                        flags.is_static() && !flags.is_const()
-                    }) =>
-                {
-                    reads.push((
-                        ty.index(),
-                        var_name.clone(),
-                        on.get().path.clone(),
-                        name.clone(),
-                    ))
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut changed: std::collections::HashSet<dreammaker::ast::Ident> =
-        found.iter().map(|(_, name, _)| name.clone()).collect();
-    for (ty, name, constant) in found {
-        if let Some(var) = tree[ty].vars.get_mut(&name) {
-            var.value.constant = constant;
-        }
-    }
-    for _ in 0..reads.len() {
-        let mut again = false;
-        for (ty, name, on, read) in &reads {
-            if !changed.contains(read) {
-                continue;
-            }
-            let constant = tree
-                .find(on)
-                .and_then(|on| on.get_value(read.as_str()))
-                .and_then(|value| value.constant.clone());
-            let Some(var) = tree[*ty].vars.get_mut(name) else {
-                continue;
-            };
-            if var.value.constant != constant {
-                var.value.constant = constant;
-                changed.insert(name.clone());
-                again = true;
-            }
-        }
-        if !again {
-            break;
-        }
-    }
-}
-
-fn type_scope_read(
-    expression: &dreammaker::ast::Expression,
-) -> Option<(&dreammaker::ast::Prefab, &dreammaker::ast::Follow)> {
-    use dreammaker::ast::{Expression, Term};
-    let mut expression = expression;
-    while let Expression::Base { term, follow } = expression {
-        match (&term.elem, &follow[..]) {
-            (Term::Expr(inner), []) => expression = inner,
-            _ => break,
-        }
-    }
-    let Expression::Base { term, follow } = expression else {
-        return None;
-    };
-    let [follow] = &follow[..] else {
-        return None;
-    };
-    let mut term = &term.elem;
-    while let Term::Expr(inner) = term {
-        match &**inner {
-            Expression::Base {
-                term: inner,
-                follow,
-            } if follow.is_empty() => term = &inner.elem,
-            _ => break,
-        }
-    }
-    match term {
-        Term::Prefab(prefab) if prefab.vars.is_empty() => Some((prefab, &follow.elem)),
-        _ => None,
     }
 }
 
@@ -1661,8 +2176,14 @@ pub(super) fn var_operand(ins: &mut Instruction) -> Option<&mut Variable> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum CacheBase {
+    Var(Variable),
+    ExplicitSrc,
+}
+
 pub(super) fn track_cache(
-    cache: &mut Option<Vec<Variable>>,
+    cache: &mut Option<Vec<CacheBase>>,
     ins: &mut Instruction,
     explicit_src: &mut bool,
 ) {
@@ -1708,7 +2229,7 @@ pub(super) fn uses_cache(var: &Variable) -> bool {
 }
 
 fn track_cache_inner(
-    cache: &mut Option<Vec<Variable>>,
+    cache: &mut Option<Vec<CacheBase>>,
     ins: &mut Instruction,
     explicit_src: &mut bool,
 ) {
@@ -1734,24 +2255,26 @@ fn track_cache_inner(
     if writes
         && cache
             .as_ref()
-            .is_some_and(|held| held.first() == Some(&*var))
+            .is_some_and(|held| matches!(held.first(), Some(CacheBase::Var(base)) if base == var))
     {
         *cache = None;
     }
 
-    let mut bases: Vec<Variable> = vec![];
+    let mut bases: Vec<CacheBase> = vec![];
     let mut cursor = &*var;
     while let Variable::SetCache(base, rest) = cursor {
-        bases.push((**base).clone());
+        bases.push(CacheBase::Var((**base).clone()));
         cursor = rest;
     }
+    let forgets_cache = matches!(cursor, Variable::PtrDeref(_))
+        && (bases.len() > 1 || matches!(bases.first(), Some(CacheBase::Var(Variable::Field(_)))));
 
     if bases.is_empty() {
         return;
     }
 
-    if bases[0] == Variable::Src && *explicit_src {
-        bases[0] = Variable::PtrRef(Box::new(Variable::Src));
+    if bases[0] == CacheBase::Var(Variable::Src) && *explicit_src {
+        bases[0] = CacheBase::ExplicitSrc;
         *explicit_src = false;
     }
     if let Some(held) = cache.as_ref() {
@@ -1765,5 +2288,8 @@ fn track_cache_inner(
         }
     }
 
-    *cache = Some(bases);
+    *cache = match forgets_cache {
+        true => None,
+        false => Some(bases),
+    };
 }

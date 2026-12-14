@@ -1,4 +1,4 @@
-use auxtools::*;
+use auxtools::{internals::raw_types, *};
 use winapi::{
 	shared::{minwindef::HMODULE, ntdef::LONG},
 	um::{
@@ -13,8 +13,13 @@ use winapi::{
 
 use auxtools_protocol::BreakpointReason;
 
+const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const EXCEPTION_READ_FAULT: usize = 0;
+const EXCEPTION_WRITE_FAULT: usize = 1;
+const EXCEPTION_EXECUTE_FAULT: usize = 8;
+
 extern "system" fn exception_filter(info: *mut EXCEPTION_POINTERS) -> LONG {
-	let _ = auxtools::guard(|| unsafe { report(info) });
+	let _ = auxtools::catch_panic(|| unsafe { report(info) });
 	crate::on_server(|dbg| {
 		let ctx = unsafe { *raw_types::funcs::CURRENT_EXECUTION_CONTEXT };
 
@@ -44,11 +49,11 @@ unsafe fn report(info: *mut EXCEPTION_POINTERS) {
 		format!("{:#x}", address)
 	};
 	let access = match (record.ExceptionCode, record.NumberParameters >= 2) {
-		(0xC000_0005, true) => {
+		(EXCEPTION_ACCESS_VIOLATION, true) => {
 			let what = match record.ExceptionInformation[0] {
-				0 => "reading",
-				1 => "writing",
-				8 => "executing",
+				EXCEPTION_READ_FAULT => "reading",
+				EXCEPTION_WRITE_FAULT => "writing",
+				EXCEPTION_EXECUTE_FAULT => "executing",
 				_ => "accessing"
 			};
 			format!(" {} {:#x}", what, record.ExceptionInformation[1])
@@ -56,17 +61,23 @@ unsafe fn report(info: *mut EXCEPTION_POINTERS) {
 		_ => String::new()
 	};
 	eprintln!("auxtools: native exception {:#010x} at {}{}", record.ExceptionCode, place, access);
+	let Ok(byond) = Byond::try_new() else {
+		return;
+	};
 	let ctx = *raw_types::funcs::CURRENT_EXECUTION_CONTEXT;
 	if let Some(ctx) = ctx.as_ref() {
 		let instance = *ctx.proc_instance();
-		if let Some(proc) = instance.as_ref().and_then(|instance| Proc::from_id(instance.proc)) {
-			eprintln!("auxtools: running {} at line {}", proc.path, ctx.line());
+		if let Some(proc) = instance
+			.as_ref()
+			.and_then(|instance| auxtools::internals::procs::from_id(byond, instance.proc))
+		{
+			eprintln!("auxtools: running {} at line {}", proc.path(), ctx.line());
 		}
 	}
 }
 
-#[init(full)]
-fn crash_handler_init() -> Result<(), String> {
+#[init(library)]
+fn crash_handler_init(_: auxtools::Byond) -> Result<(), String> {
 	unsafe {
 		SetUnhandledExceptionFilter(Some(exception_filter));
 	}

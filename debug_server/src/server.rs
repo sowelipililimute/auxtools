@@ -4,7 +4,7 @@ use std::{
 	collections::{BTreeMap, HashMap, VecDeque},
 	io::Write,
 	sync::{
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicPtr, AtomicU64, Ordering},
 		mpsc, Arc, Mutex
 	},
 	thread,
@@ -12,14 +12,19 @@ use std::{
 };
 
 use auxtools::{
-	raw_types::values::{ValueData, ValueTag},
+	internals::{
+		debug, raw_types,
+		raw_types::values::{ValueData, ValueTag},
+		runtime_tables
+	},
 	*
 };
 use auxtools_protocol::*;
 use instruction_hooking::disassemble_env;
 
-use super::instruction_hooking::{hook_instruction, original_code, unhook_all, unhook_instruction};
+use super::instruction_hooking::{hook_instruction, original_code, unhook_all, unhook_instruction, Stepper};
 use crate::{
+	assemble_env::{Assembled, CodeStrings},
 	code_index::{self, Code},
 	connection::{self, Connection},
 	console, hot_reload, journal, resource_reload, unnamed, waker
@@ -42,11 +47,11 @@ mod watches;
 
 use breakpoints::Breakpoints;
 use code::Codes;
-pub(crate) use eval::{is_expression_frame, Evaluation};
+pub(crate) use eval::{is_expression_frame, Evaluation, ExprReturn, StubRun};
 use eval::{EvalMode, EvalNotes, EvalRequest};
-use pause::{Pausing, State};
+use pause::{DeferredEnding, EvalInspection, Pausing, State};
 use reload::Reloads;
-use sessions::{ClientId, Sessions, Wait};
+use sessions::{Asking, ClientId, Sessions, Wait};
 use spawn::{Spawn, Spawns};
 use values::Variables;
 use watches::Watches;
@@ -60,7 +65,10 @@ pub struct Server {
 	watches: Watches,
 	reloads: Reloads,
 	waiting_to_start: bool,
-	codes: Codes
+	codes: Codes,
+	eval_inspection: EvalInspection,
+	next_eval_token: u64,
+	pub(crate) stepping: Stepper
 }
 
 impl Server {
@@ -74,7 +82,10 @@ impl Server {
 			watches: Watches::new(),
 			reloads: Reloads::new(),
 			waiting_to_start: false,
-			codes: Codes::new()
+			codes: Codes::new(),
+			eval_inspection: EvalInspection::Idle,
+			next_eval_token: 0,
+			stepping: Stepper::new()
 		})
 	}
 
@@ -82,20 +93,8 @@ impl Server {
 		Sessions::refuse(reason);
 	}
 
-	pub const fn is_in_eval(&self) -> bool {
-		self.eval.in_eval
-	}
-
-	pub const fn eval_runs(&mut self, ctx: *mut raw_types::procs::ExecutionContext) {
-		self.eval.eval_runs(ctx);
-	}
-
-	pub fn set_eval_error(&mut self, message: &str, ctx: *mut raw_types::procs::ExecutionContext) {
-		self.eval.set_eval_error(message, ctx);
-	}
-
-	pub fn spawn_runtime(&mut self, message: &str, ctx: *mut raw_types::procs::ExecutionContext) {
-		self.spawns.spawn_runtime(message, ctx);
+	pub fn spawn_runtime(&mut self, byond: Byond, message: &str, ctx: *mut raw_types::procs::ExecutionContext) {
+		self.spawns.spawn_runtime(byond, message, ctx);
 	}
 
 	pub fn spawn_inbox(&mut self) -> Value {
@@ -107,7 +106,7 @@ impl Server {
 	}
 
 	fn handle_request(&mut self, request: Request) -> bool {
-		auxtools::instruction_hook::hear_all();
+		auxtools::internals::instruction_hook::hear_all();
 		match request {
 			Request::Disconnect => unreachable!(),
 			Request::CatchRuntimes { uncaught, caught } => {
@@ -141,6 +140,12 @@ impl Server {
 				self.answer(Response::SetVariable(result));
 			}
 			Request::Eval { frame_id, command, ending } => self.handle_eval_request(frame_id, &command, ending),
+			Request::EvalInteractive { frame_id, command, filter } => self.handle_eval_interactive(frame_id, &command, filter),
+			Request::FinishEval { .. } => {
+				self.answer(Response::EvalBusy {
+					message: "no evaluation runtime stop is active".to_owned()
+				});
+			}
 			Request::Read { frame_id, expression } => self.handle_read(frame_id, &expression),
 
 			Request::StackFrames {
@@ -151,7 +156,7 @@ impl Server {
 
 			Request::Offset { proc, line } => {
 				self.answer(Response::Offset {
-					offset: self.codes.get_offset(proc, line)
+					offset_words: self.codes.get_offset(proc, line)
 				});
 			}
 
@@ -161,7 +166,7 @@ impl Server {
 			}
 
 			Request::ByondVersion => {
-				let (version, build) = auxtools::version::get();
+				let (version, build) = auxtools::internals::version::get();
 				self.answer(Response::ByondVersion { version, build });
 			}
 
@@ -241,12 +246,12 @@ impl Server {
 
 			Request::WorldInfo => {
 				let (args, cwd) = crate::launched::command_line();
-				let port = Value::WORLD.get_number(byond_string!("port")).map_or(0, |port| port as u16);
+				let port = crate::byond().world().get_number(byond_string!("port")).map_or(0, |port| port as u16);
 				self.answer(Response::WorldInfo { args, cwd, port });
 			}
 
 			Request::StdDef => {
-				let stddef = crate::stddef::get_stddef().map(|x| x.to_string());
+				let stddef = crate::stddef::get_stddef(crate::byond()).map(|x| x.to_string());
 				self.answer(Response::StdDef(stddef));
 			}
 
@@ -278,7 +283,7 @@ impl Server {
 				self.answer(Response::Uptime {
 					loaded,
 					up,
-					world_time: journal::world_time(),
+					world_time_ds: journal::world_time(),
 					loads,
 					last_reload,
 					started: !self.waiting_to_start
@@ -293,8 +298,22 @@ impl Server {
 			Request::RenderVariables { vars, depth } => self.handle_render_variables(vars, depth),
 			Request::EvalOn { object, expression, depth } => self.handle_eval_on(&object, &expression, depth),
 			Request::Defines(macros) => {
-				crate::macros::set(macros);
-				hot_reload::code_changed();
+				if self.sessions.reloads_refused().is_none() {
+					crate::macros::set(macros);
+					hot_reload::code_changed();
+				}
+			}
+			Request::SourceGlobals(source) => {
+				if self.sessions.reloads_refused().is_none() {
+					hot_reload::source_globals_given(source);
+					hot_reload::code_changed();
+				}
+			}
+			Request::BuiltStatics(statics) => {
+				if self.sessions.reloads_refused().is_none() {
+					hot_reload::built_statics_given(statics);
+					hot_reload::code_changed();
+				}
 			}
 			Request::Spawn { expression, object } => self.handle_spawn(&expression, object.as_deref()),
 
@@ -308,15 +327,20 @@ impl Server {
 
 	pub fn recover_from_panic(&mut self) {
 		eprintln!("Debug server panicked, disconnecting all clients");
-		self.eval.in_eval = false;
 		self.waiting_to_start = false;
+		Evaluation::clear_interactive_policy();
+		self.eval_inspection = if crate::server_held() && !matches!(self.eval_inspection, EvalInspection::Idle) {
+			EvalInspection::Abandoned
+		} else {
+			EvalInspection::Idle
+		};
 		self.pause.state = None;
 		self.pause.paused = None;
 		self.disconnect_all();
 		self.sessions.profiling = None;
-		crate::profiler::discard();
+		crate::profiler::discard(crate::byond());
 		self.sessions.covering = None;
-		crate::coverage::discard();
+		crate::coverage::discard(crate::byond());
 	}
 
 	pub fn process(&mut self) -> bool {
@@ -356,16 +380,20 @@ impl Server {
 }
 
 #[cfg(test)]
+pub(super) static TEST_SERVER_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
 	use std::{sync::mpsc, thread, time::Duration};
 
 	use auxtools_protocol::{Hello, Response, ServerMessage};
 
-	use super::{Connection, Server};
+	use super::{Connection, Server, TEST_SERVER_LOCK};
 	use crate::connection;
 
 	#[test]
 	fn drop_hangs_up_on_clients_and_the_next_server_takes_new_ones() {
+		let _lock = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 		let (done, dropped) = mpsc::channel();
 
 		thread::spawn(move || {
@@ -384,7 +412,7 @@ mod tests {
 			.recv_timeout(Duration::from_secs(5))
 			.expect("server drop blocked on client connections");
 		for client in [&mut first, &mut second] {
-			let hello: Hello = auxtools_protocol::read(client).expect("no hello");
+			let hello = auxtools_protocol::read_hello(client).expect("no hello");
 			assert_eq!(hello, Hello::new(env!("CARGO_PKG_VERSION")));
 			let told: ServerMessage = auxtools_protocol::read(client).expect("no Disconnect");
 			assert!(

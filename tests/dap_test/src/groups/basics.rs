@@ -189,6 +189,7 @@ fn capabilities() {
 		"exceptionBreakpointFilters",
 		"supportTerminateDebuggee",
 		"supportsBreakpointLocationsRequest",
+		"supportsCancelRequest",
 		"supportsCompletionsRequest",
 		"supportsConditionalBreakpoints",
 		"supportsConfigurationDoneRequest",
@@ -215,17 +216,17 @@ fn capabilities() {
 		.iter()
 		.filter_map(|f| f["filter"].as_str())
 		.collect();
-	assert_eq!(filters, ["runtimes", "caught"]);
-	let defaults: Vec<bool> = capabilities["exceptionBreakpointFilters"]
+	assert_eq!(filters, ["runtimes", "caught", "evalRuntimes"]);
+	let defaults: Vec<(bool, bool)> = capabilities["exceptionBreakpointFilters"]
 		.as_array()
 		.unwrap()
 		.iter()
-		.map(|f| f["default"] == true && f["supportsCondition"] == true)
+		.map(|f| (f["default"] == true, f["supportsCondition"] == true))
 		.collect();
 	assert_eq!(
 		defaults,
-		[true, false],
-		"runtime errors nothing catches pause by default, caught ones don't"
+		[(true, true), (false, true), (false, true)],
+		"only uncaught runtimes pause by default, and all three filters support conditions"
 	);
 	ok("advertised DAP capabilities");
 
@@ -382,9 +383,16 @@ fn without_debugging() {
 	let why = world.refused("pause", json!({ "threadId": 0 }));
 	assert_eq!(why, "debugging is disabled");
 	let watched = world.request("dataBreakpointInfo", json!({ "name": "global_number" }));
+	assert!(watched["dataId"].is_string() && watched["description"] == "global_number", "{}", watched);
+	let set = world.request(
+		"setDataBreakpoints",
+		json!({ "breakpoints": [{ "dataId": watched["dataId"], "accessType": "write" }] })
+	);
 	assert_eq!(
-		(&watched["dataId"], &watched["description"]),
-		(&json!(null), &json!("debugging is disabled"))
+		(&set["breakpoints"][0]["verified"], &set["breakpoints"][0]["message"]),
+		(&json!(false), &json!("debugging is disabled")),
+		"{}",
+		set
 	);
 	world.run_through("middle");
 	ok("noDebug rejects pause and watch requests");

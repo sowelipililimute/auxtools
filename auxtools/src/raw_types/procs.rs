@@ -1,12 +1,32 @@
+//! Raw proc table identifier (`ProcId`) for DM procs.
+
 #![allow(clippy::missing_const_for_fn)]
 use auxtools_impl::versioned;
 
 use super::{misc, strings, values};
 
+/// The index of a proc in BYOND's proc table.
+///
+/// Each override of a proc has its own `ProcId`, returned by
+/// [`Proc::id`](crate::Proc::id). A `ProcId` holds no BYOND reference and is
+/// valid only within the world that issued it.
 #[repr(C)]
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub struct ProcId(pub u32);
+#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProcId(pub(crate) u32);
 
+impl ProcId {
+	/// Creates a `ProcId` for `index` in BYOND's proc table.
+	pub const fn new(index: u32) -> Self {
+		Self(index)
+	}
+
+	/// Returns this ID's index in BYOND's proc table.
+	pub const fn index(self) -> u32 {
+		self.0
+	}
+}
+
+#[doc(hidden)]
 #[repr(C)]
 pub struct ProcEntry {
 	pub path: strings::StringId,
@@ -14,10 +34,11 @@ pub struct ProcEntry {
 	pub desc: strings::StringId,
 	pub category: strings::StringId,
 	path_basename: strings::StringId,
-	flags: u32,
+	pub flags: u32,
 	pub metadata: ProcMetadata
 }
 
+#[doc(hidden)]
 #[repr(C)]
 pub struct ProcMetadata {
 	byte_24: i8,
@@ -26,9 +47,10 @@ pub struct ProcMetadata {
 	pub bytecode: misc::BytecodeId,
 	pub locals: misc::LocalsId,
 	pub parameters: misc::ParametersId,
-	next_override: ProcId
+	pub(crate) next_override: ProcId
 }
 
+#[doc(hidden)]
 #[repr(C)]
 pub struct ProcInstance {
 	pub proc: ProcId,
@@ -61,7 +83,7 @@ impl ProcInstance {
 }
 
 #[versioned(
-	Pre516 if crate::version::BYOND_VERSION_MAJOR < 516,
+	Pre516 if crate::version::get().0 < 516,
 	Post516,
 )]
 #[repr(C)]
@@ -87,25 +109,24 @@ struct ProcInstanceInner {
 /// `field()` and `field_mut()` accessor methods rather than direct field
 /// access.
 ///
-/// Those accessors default to the newest layout until the library's first
-/// initialization has completed its init functions, so calling them during
-/// `WorldLoad::prepare` or inside `#[init(full)]` callbacks on the first
-/// initialization may read incorrect offsets. Pointers to an `ExecutionContext`
+/// Pointers to an `ExecutionContext`
 /// are valid only on BYOND's thread while the frame is alive.
 #[versioned(
-	Pre1668 if cfg!(unix) || crate::version::BYOND_VERSION_MAJOR <= 515 || (crate::version::BYOND_VERSION_MAJOR == 516 && crate::version::BYOND_VERSION_MINOR <= 1667),
+	Pre516 if crate::version::get().0 < 516,
+	Pre1668 if cfg!(unix) || crate::version::get() <= (516, 1667),
 	Post1668,
 )]
+#[doc(hidden)]
 #[repr(C)]
 pub struct ExecutionContext {
 	pub proc_instance: *mut ProcInstance,
-	pub parent_context: *mut ExecutionContext,
+	pub next_context: *mut ExecutionContext,
 	pub filename: strings::StringId,
 	pub line: u32,
 	pub bytecode: *mut u32,
 	pub bytecode_offset: u16,
 	pub test_flag: u8,
-	#[only_in(Pre1668)]
+	#[only_in(Pre516, Pre1668)]
 	exec_call_flags: u8,
 	#[only_in(Post1668)]
 	exec_call_flags: u32,
@@ -125,8 +146,11 @@ pub struct ExecutionContext {
 	pub iterator_index: u32,
 	pub iterator_filter_type: values::Value,
 	pub iterator_filter_bitflags: u32,
+	#[only_in(Pre1668, Post1668)]
 	pub iterator_kind: u8,
 	pub infinite_loop_count: u32,
+	#[only_in(Pre516)]
+	pub iterator_kind: u8,
 	not_suspended: u8,
 	caller_chain_preserve_depth: u8,
 	pub background: u8,
@@ -138,12 +162,14 @@ pub struct ExecutionContext {
 	loop_timeout: [u32; 2]
 }
 
+#[doc(hidden)]
 #[repr(C)]
 pub struct SuspendedProcsBuffer {
 	pub buffer: *mut *mut ProcInstance
 }
 
 #[cfg(windows)]
+#[doc(hidden)]
 #[repr(C)]
 pub struct SuspendedProcs {
 	pub front: usize,
@@ -152,6 +178,7 @@ pub struct SuspendedProcs {
 }
 
 #[cfg(unix)]
+#[doc(hidden)]
 #[repr(C)]
 pub struct SuspendedProcs {
 	pub back: usize,
@@ -161,6 +188,21 @@ pub struct SuspendedProcs {
 #[cfg(test)]
 mod layout_tests {
 	use std::mem::{offset_of, size_of};
+
+	#[test]
+	fn execution_context_byond_515() {
+		type Gen = super::ExecutionContextPre516;
+		assert_eq!(size_of::<Gen>(), 0x94);
+		assert_eq!(offset_of!(Gen, bytecode_offset), 0x14);
+		assert_eq!(offset_of!(Gen, dot), 0x30);
+		assert_eq!(offset_of!(Gen, locals), 0x38);
+		assert_eq!(offset_of!(Gen, stack_size), 0x42);
+		assert_eq!(offset_of!(Gen, current_iterator), 0x48);
+		assert_eq!(offset_of!(Gen, infinite_loop_count), 0x64);
+		assert_eq!(offset_of!(Gen, iterator_kind), 0x68);
+		assert_eq!(offset_of!(Gen, background), 0x6B);
+		assert_eq!(offset_of!(Gen, throw_handler), 0x70);
+	}
 
 	#[test]
 	fn execution_context_linux_and_old_windows() {
@@ -173,6 +215,8 @@ mod layout_tests {
 		assert_eq!(offset_of!(Gen, current_iterator), 0x48);
 		assert_eq!(offset_of!(Gen, iterator_kind), 0x64);
 		assert_eq!(offset_of!(Gen, infinite_loop_count), 0x68);
+		assert_eq!(offset_of!(Gen, background), 0x6E);
+		assert_eq!(offset_of!(Gen, throw_handler), 0x70);
 	}
 
 	#[test]
@@ -186,6 +230,8 @@ mod layout_tests {
 		assert_eq!(offset_of!(Gen, current_iterator), 0x4C);
 		assert_eq!(offset_of!(Gen, iterator_kind), 0x68);
 		assert_eq!(offset_of!(Gen, infinite_loop_count), 0x6C);
+		assert_eq!(offset_of!(Gen, background), 0x72);
+		assert_eq!(offset_of!(Gen, throw_handler), 0x74);
 	}
 
 	#[test]

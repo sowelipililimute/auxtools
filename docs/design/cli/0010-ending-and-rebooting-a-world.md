@@ -1,72 +1,58 @@
 # Stopping and rebooting a world through DM evaluation
 
 The launcher stops or reboots a world by evaluating `world.Del()` or `world.Reboot()` rather than
-terminating the OS process, so the world's own shutdown and reboot code runs. That DM code can
-sleep, raise a runtime error, or (in the case of `Reboot()`) decline or delay the reboot. A world
-can also be paused when asked to stop, and while paused it would never get to run its shutdown code.
-A successful `world.Del()` or `world.Reboot()` closes the debugger connection without sending an
-answer, so code that waits for a response will always time out on success.
+ending the process, so the world's own shutdown and reboot code runs. That DM code can sleep, raise
+a runtime error, or (for `Reboot()`) decline or delay, and a paused world would never get to run it.
 
-## Sending the request
+Both calls go as `Request::Eval` with `ending: true`, which resumes a paused world and suppresses
+pauses so sleeping shutdown code can finish. Only the debug adapter's stop and reboot requests and
+CLI `stop` and `reboot` set `ending`, never user-typed evaluations. A world that obeys closes the
+connection without answering, so waiting for an answer always times out on success. An answer means
+the call slept or raised a runtime error, and after a failed `world.Del()`, the world and its
+debugger keep running.
 
-- `world.Del()` and `world.Reboot()` are sent as `Request::Eval` with `ending: true`. That flag
-  resumes a paused world and suppresses pauses so code that sleeps during shutdown, or code that
-  stops or reboots the world, can run to completion.
-- Only the debug adapter's own `world.Del()` and `world.Reboot()` requests, and the CLI's `stop`
-  and `reboot` commands, set `ending`. Evaluations typed by the user never set it.
-- A world that obeys closes the connection without answering. Receiving an answer means the call
-  slept or failed with a runtime error. After a failed `world.Del()`, the world continues running
-  and keeps its debugger.
+On a shutdown, the debug server sends `Response::ShuttingDown` to every client, then `Disconnect`,
+and waits briefly for its writers to drain. It sends no `ShuttingDown` on a reboot, so clients can
+tell the two apart.
 
-## Distinguishing a shutdown from a reboot
+## Debug adapter
 
-When a world stops, the debug server sends `Response::ShuttingDown` to every connected client,
-followed by `Disconnect`, and waits up to 1 second for its writers to drain. It sends no
-`ShuttingDown` for a reboot, which allows clients to tell a shutdown apart from a reboot.
+- **Stop:** Sends the request without waiting for an answer and terminates the process if it has not
+  exited after `TERMINATE_GRACE`.
+- **Shutting down:** After `ShuttingDown`, a launched world gets the same grace period and the
+  adapter does not reconnect when its connection closes. A DreamDaemon that has given up on the hub,
+  or has no network, waits 20 seconds after its world ends before exiting while its debugger
+  listener still accepts connections and sends a hello. A reconnecting adapter would then wait for
+  an answer that never comes and stop answering its own client. An attached world's process is not
+  the adapter's to end, so nothing changes for it.
+- **Reboot:** Sets `rebooting` and waits for reconnection. Because `Reboot()` may decline or delay,
+  `REBOOT_PATIENCE` clears `rebooting` and reports that `world/Reboot()` may still be running or
+  returned without rebooting.
+- **Lifecycle flags:** Ending, rebooting, shutting down, unavailable, and waiting for code are
+  separate flags rather than one enum because they overlap (a world asked to stop can also be
+  unavailable). `ending` stays set after the world stops until a relaunch clears it, refusing
+  `restart` and `reboot` and keeping a closed connection from triggering reconnects.
+- **Running profiles:** The debug server discards a running profile when the client that started it
+  disconnects or when the world ends or reboots. Because a reboot gives the launcher a new
+  connection, the debug server sees a new client and cannot notify the reconnected launcher that the
+  earlier profile was discarded. The adapter therefore tracks the profile it started. When the user
+  stops the world from the debug session, the adapter drops the profile quietly, with no event or
+  notification, because the user ended it. Otherwise, when the world restarts (relaunches), shuts
+  down on its own, or closes the connection (for an adapter-requested reboot or any other reason),
+  it marks the profile ended, emits `auxtoolsProfileEnded` with the reason (so the VS Code extension
+  clears its Profiling state and reports why), and fails any later stop request with that reason.
+  The closed-connection reason is intentionally ambiguous because DM-initiated `world.Reboot()`
+  sends no `ShuttingDown`, leaving the adapter unable to distinguish it from a lost connection. Only
+  a reboot initiated by the adapter itself is reported specifically as a reboot.
 
-## Debug adapter behavior
+## CLI `stop`
 
-- **Stop:** The adapter sets `ending`, sends the request without waiting for an answer, and watches
-  the world process. If the process has not exited after `TERMINATE_GRACE` (5 seconds), the adapter
-  prints `"Shutdown timed out after 5 seconds. Terminating process PID."` and terminates the
-  process.
-- **Launched world stopping on its own:** Receiving `ShuttingDown` starts the same 5-second timer.
-  If the process the adapter launched is still running when the timer expires, the adapter prints
-  `"The world shut down, but its process is still running after 5 seconds. Terminating process
-  PID."` and terminates it. The adapter does not reconnect to such a world when its connection
-  closes. A DreamDaemon that has given up on BYOND's hub, or has no network, waits 20 seconds after
-  its world ends before exiting, and the debugger's listener in that process still accepts a
-  connection and sends its hello. Reconnecting would leave the adapter asking for the BYOND version
-  and waiting for an answer that never arrives, unresponsive to its client until the process exits.
-  An attached world's process is not the adapter's to terminate, so nothing changes for it. A
-  launched world's session therefore ends at most 5 seconds after the world does, regardless of what
-  DreamDaemon waits for.
-- **Reboot:** The adapter sends the request, sets `rebooting`, and waits for the world to
-  reconnect. Because `Reboot()` may decline or delay, it starts a timer of `REBOOT_PATIENCE`
-  (60 seconds). If the world has not reconnected by then, the adapter clears `rebooting` and reports
-  that `world/Reboot()` may still be running or may have returned without rebooting.
-- **Overlapping state flags:** Ending, rebooting, shutting down, unavailable, and waiting for code
-  are tracked as separate flags rather than a single enum because these states overlap (for example,
-  a world asked to stop can also be unavailable). `ending` remains set after the world stops until a
-  relaunch starts the new process and clears it. While `ending` is set, `restart` and `reboot` are
-  refused with `"the world is already stopping"`, and a closed connection is not treated as a
-  disconnect to reconnect from.
-
-## CLI `stop` behavior
-
-The CLI `stop` command sends the request and waits for the process to exit, checking every 50 ms
-until its timeout expires:
-
-- An evaluation error that does not start with `runtime error: ` indicates that the call slept, so
-  the wait continues.
-- Any other answer is reported as `world.Del()` failing with a runtime error. The message notes that
-  the process is still running and suggests fixing `world/Del()` or running `stop` again with
-  `--kill`.
-- Because the debugger can disconnect before the process exits, a lost connection is followed by a
-  wait for the process to exit.
-
-A world whose `Del()` sleeps forever is terminated by the debug adapter after 5 seconds, whereas the
-CLI `stop` command leaves it running unless `--kill` is passed.
+CLI `stop` sends the request and waits for the process to exit. An evaluation error not starting
+with `runtime error: ` means the call slept, so the wait continues. Any other answer is reported as
+`world.Del()` failing with a runtime error while the process keeps running. Because the debugger can
+disconnect before the process exits, a lost connection is followed by a wait for exit. Unlike the
+adapter, which terminates a world whose `Del()` sleeps forever after `TERMINATE_GRACE`, CLI `stop`
+leaves it running unless `--kill` is passed.
 
 ## Applies to
 
@@ -75,7 +61,8 @@ CLI `stop` command leaves it running unless `--kill` is passed.
 - `auxtools-cli/src/debuggee.rs`: `Debuggee::end`
 - `auxtools-cli/src/adapter/lifecycle.rs`: `Lifecycle`, `terminate`, `terminate_overdue`,
   `world_shutting_down`, `exit_overdue`, `outliving_its_world`, `reboot`, `reboot_overdue`,
-  `restart`, `relaunched`, `connection_closed`
+  `restart`, `relaunched`, `connection_closed`, `TERMINATE_GRACE`, `rebooting`
+- `auxtools-cli/src/adapter/profile.rs`: `ProfileEnd`, `profile_ended`
 - `auxtools-cli/src/cli/stop.rs`: `ended_by`, `stop`
 - `debug_server/src/server/sessions.rs`: `world_shutting_down`
 - `debug_server/src/launched.rs`: `world_del`

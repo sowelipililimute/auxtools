@@ -19,7 +19,7 @@ fn text(script: &Source) -> Result<Option<&str>, String> {
 	match script {
 		Ok(None) => Ok(None),
 		Ok(Some(ClientScript::Text(text))) => Ok(Some(text)),
-		Ok(Some(ClientScript::File(name))) => Err(format!("client/script references resource file '{}', which requires a rebuild", name)),
+		Ok(Some(ClientScript::File(name))) => Err(format!("client/script references resource file '{}'", name)),
 		Err(why) => Err(why.clone())
 	}
 }
@@ -67,6 +67,10 @@ impl Script {
 
 	pub fn applied(&mut self, change: Change) {
 		self.world = Some(change.text);
+	}
+
+	pub fn refusal(&self) -> Option<String> {
+		self.difference().err()
 	}
 
 	pub fn problem(&mut self) -> Option<String> {

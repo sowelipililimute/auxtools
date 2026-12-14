@@ -125,8 +125,10 @@ impl Adapter {
 		if files.len() > 5 {
 			named += &format!(" and {} more", files.len() - 5);
 		}
-		self.out
-			.console(format!("Hot reload: files newer than the .dmb may have unapplied changes: {}", named));
+		self.out.console(match self.hot_reload {
+			true => format!("Hot reload: files newer than the .dmb may have unapplied changes: {}", named),
+			false => format!("Files newer than the .dmb may have unapplied changes (hot reload is off): {}", named)
+		});
 		self.out.event(OutdatedEvent { files });
 	}
 }

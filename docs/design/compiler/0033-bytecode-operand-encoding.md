@@ -1,51 +1,43 @@
 # Bytecode operand encoding and decoding
 
-BYOND bytecode encodes several operands with rules that go beyond plain numeric IDs: field names
-share an operand slot with access modifiers, some operands have fixed shapes that DreamMaker pads,
-and certain values carry type information that a path would lose. Inspecting what a proc reads
-likewise requires full operand decoding rather than scanning raw bytecode words.
-
-## Field IDs and access modifiers
-
-A field name in bytecode is stored as a string ID, using the same operand slot as access modifiers
-such as `usr`, `src`, and `callee`, whose values run from `0xFFE5` (`usr`) to `0xFFF1` (`callee`).
-Because a string ID can fall in that range, BYOND sets bit `0x10000000` (`STRING_NOT_MODIFIER_BIT`)
-on any field string ID that collides with an access modifier.
-
-The assembler sets `0x10000000` on field string IDs in that range, and the disassembler clears it.
-Writing a colliding string ID without that bit would cause BYOND to read `usr`, `src`, or another
-access modifier in place of the field.
+A field name in BYOND bytecode is a string ID in the same operand slot as access modifiers such as
+`usr`, `src`, and `callee`. The access-modifier range depends on the target BYOND build:
+`0xFFCD..=0xFFEF` before BYOND 516.1648 (which lacks `caller` and `callee`) and `0xFFCD..=0xFFF1`
+from 516.1648 onward, checked by `is_access_modifier_for` using `has_caller_and_callee` on
+`AssembleEnv` and `DisassembleEnv`. DreamMaker sets `STRING_NOT_MODIFIER_BIT` on field string IDs
+in that build's range so BYOND does not read an access modifier instead, and never sets it anywhere
+else, not even on `dynamic_proc` names whose string ID falls in the range. The assembler therefore
+sets the bit only on colliding field string IDs for the target build, and the disassembler clears it
+only on a field string ID in that range and rejects it on any other operand or out-of-range ID.
 
 ## `in` operands
 
-The `in` operator has five forms identified by an operand byte: `0x0B` for a range, `0x0C` for a
-range with a step, `0x05` for a value, `0x06` for block corners, and `0x13` for block coordinates.
+- The coordinate form of `x in block(...)` always takes six coordinates, and DreamMaker pads
+  missing coordinates with `PushVal null`.
+- DreamMaker emits the step form for `x in a to b step c`, even though DreamDaemon always returns
+  false for it and leaves an extra value on the stack. The bytecode crate models this form only to
+  read and write DreamMaker's output.
 
-- The coordinate form of `x in block(...)` always takes six coordinates, and DreamMaker pads missing
-  coordinates with `PushVal null`.
-- DreamMaker emits the step form (`0x0C`) for `x in a to b step c`, even though DreamDaemon always
-  returns false for it and leaves an extra value on the stack. The bytecode crate still models the
-  step form so it can read and write DreamMaker's output.
+## Prefab values, datum types, and `reads_caller`
 
-## Prefab and datum type values
-
-A prefab value's variables hold initializer code such as `src.a = 1`. The assembler orders those
-variables by the string ID of each variable's name so that source order does not determine the
-output.
-
-The disassembler keeps a datum type value (tag `0x20`) as its raw tag and data rather than
-converting it to a path. This allows consumers to rebuild the exact type reference, whereas going
-through `value_to_string_data` would lose it and fails for types the environment cannot name.
-
-## Detecting reads of `caller`
-
-`reads_caller` determines whether a proc reads `caller` (`0xFFF0`) by decoding its operands.
-Searching raw bytecode words produces false positives because `0xFFF0` can also appear as a valid
-proc ID, a type ID, or half of a float.
+- Prefab initializer variables are assembled in order of their name's string ID. That order must be
+  fixed and match the stored initializer because assembled prefab code is matched by exact code
+  against existing instances (`get_instance`).
+- The disassembler keeps a datum type value (tag `0x20`) as raw tag and data rather than a path so
+  consumers can rebuild the exact type reference. Using `value_to_string_data` would lose it and
+  fails for types the environment cannot name.
+- `reads_caller` checks whether a proc reads `caller` or `callee` by decoding operands via
+  `scan_for` using the target build's `has_caller_and_callee` flag rather than scanning raw words,
+  because `0xFFF0` (`caller`) can also be a proc ID, a type ID, half of a float, or a BYOND 515
+  field string ID.
 
 ## Applies to
 
-- `dmasm/bytecode/src/access_modifiers.rs`: `STRING_NOT_MODIFIER_BIT`, `is_access_modifier`
-- `dmasm/bytecode/src/operands.rs`: the `Field` case of `Variable`'s assembly, `IsInParams`,
-  `Value::Prefab`, and the `0x20` case of `Value`'s disassembly
-- `dmasm/bytecode/src/bytecode.rs`: `reads_caller`
+- `dmasm/bytecode/src/access_modifiers.rs`: `STRING_NOT_MODIFIER_BIT`, `CALLER_AND_CALLEE_BUILD`,
+  `has_caller_and_callee`, `is_access_modifier_for`
+- `dmasm/bytecode/src/assembler.rs`: `AssembleEnv::has_caller_and_callee`, `get_instance`
+- `dmasm/bytecode/src/disassembler.rs`: `DisassembleEnv::has_caller_and_callee`
+- `dmasm/bytecode/src/operands.rs`: `DMString::disassemble_field`, the `Field` case of `Variable`'s
+  assembly and disassembly, `IsInParams`, `Value::Prefab`, and the `0x20` case of `Value`'s
+  disassembly
+- `dmasm/bytecode/src/bytecode.rs`: `scan_for`, `reads_caller`

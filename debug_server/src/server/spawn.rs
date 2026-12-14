@@ -7,9 +7,20 @@ pub(super) fn number_next(number: u64) {
 	NEXT_SPAWN.store(number, Ordering::Relaxed);
 }
 
+fn proc_of(at: *mut raw_types::procs::ExecutionContext) -> raw_types::procs::ProcId {
+	unsafe { (**(*at).proc_instance()).proc }
+}
+
+fn spawn_number(spawned: *mut raw_types::procs::ExecutionContext) -> Option<u64> {
+	let number = unsafe { Value::from_raw_borrowed(*(**(*spawned).proc_instance()).args()) }
+		.to_string_lossy()
+		.ok()?;
+	number.parse().ok()
+}
+
 pub(super) struct Spawn {
 	pub(super) number: u64,
-	pub(super) bytecode: Vec<u32>,
+	pub(super) code: Assembled,
 	pub(super) locals: Vec<String>,
 	pub(super) args: Vec<Value>
 }
@@ -18,7 +29,8 @@ pub(super) struct Spawns {
 	pub(super) queued: VecDeque<Spawn>,
 	pub(super) spawn_inbox: Option<Value>,
 	pub(super) spawn_stub_locals: Option<u32>,
-	pub(super) spawned: HashMap<u64, (String, Option<String>)>
+	pub(super) spawned: HashMap<u64, (String, Option<String>)>,
+	pub(super) running: HashMap<u64, CodeStrings>
 }
 
 impl Spawns {
@@ -27,23 +39,23 @@ impl Spawns {
 			queued: VecDeque::new(),
 			spawn_inbox: None,
 			spawn_stub_locals: None,
-			spawned: HashMap::new()
+			spawned: HashMap::new(),
+			running: HashMap::new()
 		}
 	}
 
-	pub(super) fn spawn_runtime(&mut self, message: &str, ctx: *mut raw_types::procs::ExecutionContext) {
+	pub(super) fn spawn_runtime(&mut self, byond: Byond, message: &str, ctx: *mut raw_types::procs::ExecutionContext) {
 		if self.spawned.is_empty() {
 			return;
 		}
-		let (Some(stub), Some(spawned)) = (Proc::find("/proc/auxtools_spawn_stub"), Proc::find("/proc/auxtools_spawned")) else {
+		let (Some(stub), Some(spawned)) = (byond.proc("/proc/auxtools_spawn_stub"), byond.proc("/proc/auxtools_spawned")) else {
 			return;
 		};
-		let proc_of = |at: *mut raw_types::procs::ExecutionContext| unsafe { (**(*at).proc_instance()).proc };
 		let mut at = ctx;
 		let mut in_stub = false;
 		while !at.is_null() {
 			let id = proc_of(at);
-			if id == stub.id {
+			if id == stub.id() {
 				if unsafe { *(*at).throw_handler() } != 0 {
 					return;
 				}
@@ -51,35 +63,53 @@ impl Spawns {
 					return;
 				}
 				in_stub = true;
-			} else if in_stub && id == spawned.id {
-				let number = unsafe { Value::from_raw(*(**(*at).proc_instance()).args()) }.as_string().ok();
-				let number = number.and_then(|number| number.parse::<u64>().ok());
-				if let Some((_, error @ None)) = number.and_then(|number| self.spawned.get_mut(&number)) {
-					*error = Some(format!("runtime error: {}", Evaluation::error_with_stack(message, ctx)));
+			} else if in_stub && id == spawned.id() {
+				if let Some((_, error @ None)) = spawn_number(at).and_then(|number| self.spawned.get_mut(&number)) {
+					*error = Some(format!("runtime error: {}", Evaluation::error_with_stack(byond, message, ctx)));
 				}
 				return;
 			} else if !in_stub && unsafe { *(*at).throw_handler() } != 0 {
 				return;
 			}
-			at = unsafe { *(*at).parent_context() };
+			at = unsafe { *(*at).next_context() };
 		}
 	}
 
+	pub(super) fn spawn_running(&self, ctx: *mut raw_types::procs::ExecutionContext) -> Option<u64> {
+		if self.spawned.is_empty() {
+			return None;
+		}
+		let (stub, spawned) = (
+			crate::byond().proc("/proc/auxtools_spawn_stub")?,
+			crate::byond().proc("/proc/auxtools_spawned")?
+		);
+		let mut at = ctx;
+		while !at.is_null() {
+			let parent = unsafe { *(*at).next_context() };
+			if proc_of(at) == stub.id() {
+				let run_by_spawned = !parent.is_null() && proc_of(parent) == spawned.id();
+				return if run_by_spawned { spawn_number(parent) } else { None };
+			}
+			at = parent;
+		}
+		None
+	}
+
 	pub(super) fn spawn_inbox(&mut self) -> Value {
-		let inbox = Value::from(List::new());
+		let inbox = crate::byond().new_list().map_or_else(|_| crate::byond().null(), Value::from);
 		self.spawn_inbox = Some(inbox.clone());
 		inbox
 	}
 
 	pub(super) fn set_stub_locals(&mut self, stub: &Proc, locals: &[String]) -> Result<(), String> {
-		use auxtools::runtime_tables::{self, ProcEntryWords};
-		let now = runtime_tables::proc_entry(stub.id)
+		use auxtools::internals::runtime_tables::{self, ProcEntryWords};
+		let now = unsafe { runtime_tables::proc_entry(stub.id()) }
 			.ok_or("could not read proc entry for /proc/auxtools_spawn_stub")?
 			.0[ProcEntryWords::LOCALS];
 		let none = *self.spawn_stub_locals.get_or_insert(now);
 		let table = hot_reload::locals_table(locals, none)?;
 		if table != now {
-			runtime_tables::set_proc_entry_word(stub.id, ProcEntryWords::LOCALS, table);
+			unsafe { runtime_tables::set_proc_entry_word(stub.id(), ProcEntryWords::LOCALS, table) };
 		}
 		Ok(())
 	}
@@ -107,47 +137,53 @@ impl Server {
 
 	pub fn next_spawn(&mut self) -> DMResult {
 		let Some(spawn) = self.spawns.queued.pop_front() else {
-			return Ok(Value::NULL);
+			return Ok(crate::byond().null());
 		};
-		let Some(stub) = Proc::find("/proc/auxtools_spawn_stub") else {
+		let Some(stub) = crate::byond().proc("/proc/auxtools_spawn_stub") else {
 			self.spawn_failed(
 				spawn.number,
 				"this world has no /proc/auxtools_spawn_stub for running spawned code".to_owned()
 			);
-			return Ok(Value::NULL);
+			return Ok(crate::byond().null());
 		};
 		if let Err(error) = self.spawns.set_stub_locals(&stub, &spawn.locals) {
 			self.spawn_failed(spawn.number, error);
 			return self.next_spawn();
 		}
-		if let Err(error) = stub.set_bytecode(spawn.bytecode) {
-			self.spawn_failed(spawn.number, error);
-			return self.next_spawn();
-		}
-		let args = List::new();
+		match spawn.code.install(&stub) {
+			Ok(strings) => self.spawns.running.insert(spawn.number, strings),
+			Err(error) => {
+				self.spawn_failed(spawn.number, error);
+				return self.next_spawn();
+			}
+		};
+		let args = crate::byond().new_list()?;
 		for arg in &spawn.args {
-			args.append(arg);
+			args.append(arg)?;
 		}
-		let next = List::new();
-		next.append(Value::from_string(spawn.number.to_string())?);
-		next.append(Value::from(args));
+		let next = crate::byond().new_list()?;
+		next.append(spawn.number.to_string())?;
+		next.append(args)?;
 		Ok(Value::from(next))
 	}
 
 	pub fn spawn_done(&mut self, number: u64, returned: &Value) {
+		if let Some(strings) = self.spawns.running.remove(&number) {
+			strings.after_run(true);
+		}
 		let Some((expression, error)) = self.spawns.spawned.remove(&number) else {
 			return;
 		};
-		let result = match (error, returned.as_list()) {
+		let result = match (error, ExprReturn::of(returned)) {
 			(Some(error), _) => Err(error),
-			(None, Ok(list)) => {
-				let value = list.get(1).unwrap_or(Value::NULL);
+			(None, Some(returned)) => {
+				let value = returned.result();
 				Ok(SpawnedValue {
 					text: values::stringify(&value),
 					rendered: render::render(&value, 1)
 				})
 			}
-			(None, Err(_)) => Err("spawned code ended without returning a value".to_owned())
+			(None, None) => Err("spawned code ended without returning a value".to_owned())
 		};
 		self.journal(
 			JournalEvent::Spawned {

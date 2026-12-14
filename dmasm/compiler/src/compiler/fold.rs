@@ -1,6 +1,7 @@
 use dreammaker::ast::{BinaryOp, Expression, Follow, Term, UnaryOp};
 
 use super::Compiler;
+use crate::diagnostic::{Detail, Diagnostic, Id};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Constant {
@@ -69,7 +70,11 @@ pub(super) fn constant(c: &Compiler, expr: &Expression) -> Option<Constant> {
         _ => {}
     }
     if let Expression::Base { term, follow } = expr {
-        if follow.is_empty() && matches!(term.elem, Term::String(_) | Term::Null | Term::Prefab(_))
+        if follow.is_empty()
+            && matches!(
+                term.elem,
+                Term::String(_) | Term::Null | Term::Omitted | Term::Prefab(_)
+            )
         {
             return None;
         }
@@ -259,12 +264,16 @@ fn warn_angle(c: &Compiler, what: &str, folded: f32, radians: f64) {
     }
     let rounded = super::versions::degrees_of_single_radians(radians) as f32;
     if rounded != folded && !folded.is_nan() {
-        c.warn(
-            crate::diagnostic::Id::FoldedAngle,
-            &format!(
-                "`{what}` is folded to {folded}, matching DreamMaker on Windows and on Linux with \
-             glibc before 2.41 (Linux DreamMaker with glibc 2.41 or later folds it to {rounded})"
-            ),
+        c.warn_with(
+            Diagnostic::warning(
+                Id::FoldedAngle,
+                format!(
+                    "`{what}` is folded to {folded}, matching DreamMaker on Windows and on Linux \
+                 with glibc before 2.41 (Linux DreamMaker with glibc 2.41 or later folds it to \
+                 {rounded})"
+                ),
+            )
+            .with(Detail::FoldedAngle { folded, rounded }),
         );
     }
 }
@@ -327,8 +336,9 @@ fn base_value(c: &Compiler, term: &Term) -> Option<Constant> {
     Some(match term {
         Term::Int(i) => Constant::Number(*i as f32),
         Term::Float(f) => Constant::Number(*f),
-        Term::Null => Constant::Null,
+        Term::Null | Term::Omitted => Constant::Null,
         Term::Prefab(prefab) if prefab.vars.is_empty() => Constant::Path(prefab.path.to_string()),
+        Term::SizedList(sizes) if constant_args(c, sizes) => Constant::New,
         Term::NewPrefab { prefab, args }
             if prefab.vars.is_empty() && args.as_ref().is_none_or(|a| constant_args(c, a)) =>
         {
@@ -425,7 +435,7 @@ fn base_value(c: &Compiler, term: &Term) -> Option<Constant> {
                 Constant::Number(n) => Some(n),
                 _ => None,
             };
-            Constant::Text(hsl_text(n(&args[0])?, n(&args[1])?, n(&args[2])?, 0.0).into_bytes())
+            Constant::Text(hsl2rgb_text(n(&args[0])?, n(&args[1])?, n(&args[2])?).into_bytes())
         }
         Term::Call(name, args)
             if matches!(name.as_str(), "text2ascii" | "text2ascii_char") && args.len() == 1 =>
@@ -698,59 +708,75 @@ fn share(percent: f64) -> f64 {
     (percent / 100.0) as f32 as f64
 }
 
-fn channel(share: f64, nudge: f64) -> String {
-    hex_byte(((share * 255.0) as f32 as f64 + 0.5 + nudge).floor())
+fn channel(value: f64, rounds_through_single: bool, nudge: f64) -> String {
+    let shifted = value + nudge;
+    let rounded = if rounds_through_single {
+        shifted as f32 as f64
+    } else {
+        shifted
+    };
+    let n = if (-2147483648.0..2147483648.0).contains(&rounded) {
+        rounded as i32
+    } else {
+        i32::MIN
+    };
+    format!("{:02x}", n.clamp(0, 255) as u8)
+}
+
+fn hue_rgb(h: f32, rounds_through_single: bool) -> (f64, f64, f64) {
+    if rounds_through_single {
+        let h6 = (h as f64).rem_euclid(360.0) / 60.0;
+        (
+            ((h6 - 3.0).abs() - 1.0).clamp(0.0, 1.0),
+            (2.0 - (h6 - 2.0).abs()).clamp(0.0, 1.0),
+            (2.0 - (h6 - 4.0).abs()).clamp(0.0, 1.0),
+        )
+    } else {
+        let h60 = (h as f64 / 60.0) as f32;
+        let turns = (h as f64 / 360.0) as f32;
+        let h6 = h60 as f64 - 6.0 * turns.floor() as f64;
+        let h6_f32 = h6 as f32;
+        let r = (((h6 - 3.0) as f32).abs() as f64 - 1.0).clamp(0.0, 1.0) as f32;
+        let g = (2.0 - (h6_f32 - 2.0).abs() as f64).clamp(0.0, 1.0) as f32;
+        let b = (2.0 - (h6_f32 - 4.0).abs() as f64).clamp(0.0, 1.0) as f32;
+        (r as f64, g as f64, b as f64)
+    }
 }
 
 pub(super) fn hsv_text(byond: crate::ByondVersion, h: f32, s: f32, v: f32, nudge: f64) -> String {
+    let rounds_through_single = byond.rounds_colours_through_single();
     let range = if byond.clamps_hsv_colours() {
         (0.0, 100.0)
     } else {
         (f64::MIN, f64::MAX)
     };
-    let (h, s, v) = (
-        h as f64,
-        share((s as f64).clamp(range.0, range.1)),
-        share((v as f64).clamp(range.0, range.1)),
-    );
-    let chroma = v * s;
-    let h6 = h.rem_euclid(360.0) / 60.0;
-    let x = chroma * (1.0 - (h6 % 2.0 - 1.0).abs());
-    let (r, g, b) = match h6 as u32 {
-        0 => (chroma, x, 0.0),
-        1 => (x, chroma, 0.0),
-        2 => (0.0, chroma, x),
-        3 => (0.0, x, chroma),
-        4 => (x, 0.0, chroma),
-        _ => (chroma, 0.0, x),
-    };
-    let m = v - chroma;
-    let byte = |c: f64| channel(c + m, nudge);
+    let (r, g, b) = hue_rgb(h, rounds_through_single);
+    let s = share((s as f64).clamp(range.0, range.1));
+    let v = share((v as f64).clamp(range.0, range.1));
+    let v255 = 255.0 * v;
+    let chroma = s * v255;
+    let base = (v255 - chroma) + 0.5;
+    let byte = |u: f64| channel(u * chroma + base, rounds_through_single, nudge);
     format!("#{}{}{}", byte(r), byte(g), byte(b))
 }
 
-pub(super) fn hcy_text(h: f32, c: f32, y: f32, nudge: f64) -> String {
-    let (h, c, y) = (h as f64, share(c as f64), share(y as f64));
-    let h6 = h.rem_euclid(360.0) / 60.0;
-    let k = 1.0 - (h6 % 2.0 - 1.0).abs();
-    let (r, g, b) = match h6 as u32 {
-        0 => (1.0, k, 0.0),
-        1 => (k, 1.0, 0.0),
-        2 => (0.0, 1.0, k),
-        3 => (0.0, k, 1.0),
-        4 => (k, 0.0, 1.0),
-        _ => (1.0, 0.0, k),
-    };
-    let weight = 0.299 * r + 0.557 * g + 0.114 * b;
+pub(super) fn hcy_text(byond: crate::ByondVersion, h: f32, c: f32, y: f32, nudge: f64) -> String {
+    let rounds_through_single = byond.rounds_colours_through_single();
+    let (r, g, b) = hue_rgb(h, rounds_through_single);
+    let (c, y) = (share(c as f64), share(y as f64));
+    let weight = 0.299f32 as f64 * r + 0.557f32 as f64 * g + 0.114f32 as f64 * b;
+    let eps = 1e-20f32 as f64;
     let chroma = if y < weight {
-        c * y / weight
+        c * (y / (weight + eps))
     } else if weight < 1.0 {
-        c * (1.0 - y) / (1.0 - weight)
+        c * ((1.0 - y) / ((1.0 - weight) + eps))
     } else {
-        0.0
+        c
     };
-    let m = y - weight * chroma;
-    let byte = |v: f64| channel(v * chroma + m, nudge);
+    let c255 = chroma * 255.0;
+    let y255 = y * 255.0;
+    let base = (y255 - weight * c255) + 0.5;
+    let byte = |u: f64| channel(u * c255 + base, rounds_through_single, nudge);
     format!("#{}{}{}", byte(r), byte(g), byte(b))
 }
 
@@ -763,8 +789,8 @@ pub(super) fn rgb_text(
     let [a, b, c] = channels;
     let rounded = |nudge: f64| match space {
         1 => hsv_text(byond, a, b, c, nudge),
-        2 => hsl_text(a, b, c, nudge),
-        _ => hcy_text(a, b, c, nudge),
+        2 => hsl_text(byond, a, b, c, nudge),
+        _ => hcy_text(byond, a, b, c, nudge),
     };
     let mut boundary = false;
     let mut text = match space {
@@ -775,10 +801,9 @@ pub(super) fn rgb_text(
             hex_byte(c as f64)
         ),
         1..=3 => {
-            boundary = rounded(1e-3) != rounded(-1e-3);
-            if boundary && !byond.rounds_colours_as_folded() {
-                return None;
-            }
+            let extreme_hue =
+                byond.rounds_colours_through_single() && (a.is_nan() || a.abs() >= 1e6);
+            boundary = extreme_hue || rounded(1e-3) != rounded(-1e-3);
             rounded(0.0)
         }
         _ => return None,
@@ -789,7 +814,24 @@ pub(super) fn rgb_text(
     Some((text, boundary))
 }
 
-pub(super) fn hsl_text(h: f32, s: f32, l: f32, nudge: f64) -> String {
+pub(super) fn hsl_text(byond: crate::ByondVersion, h: f32, s: f32, l: f32, nudge: f64) -> String {
+    let rounds_through_single = byond.rounds_colours_through_single();
+    let (r, g, b) = hue_rgb(h, rounds_through_single);
+    let s = share((s as f64).clamp(0.0, 100.0));
+    let l = share((l as f64).clamp(0.0, 100.0));
+    let l255 = l * 255.0;
+    let (chroma, base) = if rounds_through_single {
+        ((127.5 - (l255 - 127.5).abs()) * s * 2.0, l255 + 0.5)
+    } else {
+        let l255_spilled = l255 as f32 as f64;
+        let diff = ((l255 - 127.5) as f32).abs() as f64;
+        ((127.5 - diff) * s * 2.0, l255_spilled + 0.5)
+    };
+    let byte = |u: f64| channel((u - 0.5) * chroma + base, rounds_through_single, nudge);
+    format!("#{}{}{}", byte(r), byte(g), byte(b))
+}
+
+fn hsl2rgb_text(h: f32, s: f32, l: f32) -> String {
     let (h, s, l) = (
         h as f64,
         share((s as f64).clamp(0.0, 100.0)),
@@ -807,7 +849,7 @@ pub(super) fn hsl_text(h: f32, s: f32, l: f32, nudge: f64) -> String {
         _ => (chroma, 0.0, x),
     };
     let m = l - chroma / 2.0;
-    let byte = |v: f64| channel(v + m, nudge);
+    let byte = |v: f64| hex_byte((((v + m) * 255.0) as f32 as f64 + 0.5).floor());
     format!("#{}{}{}", byte(r), byte(g), byte(b))
 }
 

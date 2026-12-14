@@ -1,9 +1,16 @@
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
-use auxtools_protocol::{HotReloadRequest, LocalReads, ParsedReads, ShadowingProc};
+use auxtools_protocol::{
+	BuiltLocalReads, BuiltProcStatics, BuiltStaticInit, BuiltStaticKind, BuiltStaticLocal, BuiltStaticName, BuiltStaticSlot, BuiltStaticValue,
+	BuiltStatics, HotReloadRequest, LocalBlock, LocalDeclaration, LocalReads, LocalStatement, ParsedRead, ProcLocalScopes, ReadOf, ShadowingProc,
+	SourceGlobals
+};
 use dmasm::{
 	diagnostic::Id,
-	reload::{locals, Changes, GlobalInit, Plan, ProcKey, ProcReload, Refusal, Snapshot, StaticVar},
+	reload::{
+		locals, BuiltStaticKind as ReloadStaticKind, BuiltStaticValue as ReloadStaticValue, Changes, GlobalInit, Plan, ProcKey, ProcReload, Refusal,
+		Snapshot, StaticVar
+	},
 	Node, StaticScope
 };
 
@@ -11,7 +18,13 @@ mod reads;
 
 pub const RESTART: &str = "Rebuild the .dmb, then restart the world to load all of the new code.";
 
-pub fn request(changes: &Changes, before: &Snapshot, restarted: bool) -> HotReloadRequest {
+pub fn request(
+	changes: &Changes,
+	before: &Snapshot,
+	shadowing_procs: Vec<ShadowingProc>,
+	source_globals: SourceGlobals,
+	restarted: bool
+) -> HotReloadRequest {
 	let mut plan = changes.plan.clone();
 	let mut local_reads = without_existing_statics(&mut plan, changes, before);
 	local_reads.extend(removed_locals(&plan, before));
@@ -20,12 +33,13 @@ pub fn request(changes: &Changes, before: &Snapshot, restarted: bool) -> HotRelo
 		local_reads.extend(owners_locals(init, &plan, before));
 	}
 	HotReloadRequest {
-		shadowing_procs: shadowing_procs(&plan, before),
+		shadowing_procs,
 		local_reads,
 		plan,
 		resources: vec![],
 		resource_dirs: vec![],
-		global_init
+		global_init,
+		source_globals
 	}
 }
 
@@ -41,8 +55,7 @@ pub fn unmatched_locals(changes: &Changes, before: &Snapshot) -> Vec<Refusal> {
 					Id::DuplicateDefinition,
 					code.proc.to_string(),
 					format!(
-						"cannot match static or const local variables with this name in blocks of the same kind ({} now, {} before), so auxtools \
-						 cannot determine which ones keep their values",
+						"cannot match static or const local variables with this name in blocks of the same kind ({} now, {} before)",
 						unmatched.new, unmatched.old
 					)
 				)
@@ -64,43 +77,170 @@ fn old_and_new_locals<'a>(code: &ProcReload, changes: &'a Changes, before: &'a S
 	(declared(old), declared(new))
 }
 
-fn shadowing_procs(plan: &Plan, before: &Snapshot) -> Vec<ShadowingProc> {
-	let globals: Vec<&str> = plan
-		.redeclared
-		.iter()
-		.filter(|var| var.type_path.is_empty())
-		.map(|var| var.var.as_str())
-		.collect();
-	if globals.is_empty() {
-		return vec![];
+pub fn source_globals(source: &Snapshot) -> SourceGlobals {
+	SourceGlobals {
+		names: (source.tree().root().get().vars.iter())
+			.filter(|(_, var)| var.declaration.is_some())
+			.map(|(name, _)| name.to_string())
+			.collect(),
+		shadowing_procs: shadowing_procs(source),
+		local_scopes: local_scopes(source)
 	}
+}
+
+pub fn built_statics(source: &Snapshot) -> BuiltStatics {
+	let mut procs = vec![];
+	for key in source.procs() {
+		let old = OldLocals::of(source, key);
+		if old.declared.is_empty() {
+			continue;
+		}
+		let locals = old
+			.declared
+			.iter()
+			.map(|local| BuiltStaticLocal {
+				name: local.name.to_owned(),
+				nth: local.nth_of_name,
+				constant: local.constant
+			})
+			.collect();
+		let reads = old
+			.reads
+			.into_iter()
+			.map(|entry| BuiltLocalReads {
+				name: entry.name,
+				reads: entry.reads,
+				parsed: entry.parsed
+			})
+			.collect();
+		procs.push(BuiltProcStatics {
+			proc: key.clone(),
+			locals,
+			reads
+		});
+	}
+	let mut by_name: BTreeMap<String, BuiltStaticName> = BTreeMap::new();
+	for entry in source.built_statics() {
+		let kind = match entry.kind {
+			ReloadStaticKind::Global => BuiltStaticKind::Global,
+			ReloadStaticKind::Type(path) => BuiltStaticKind::Type(path),
+			ReloadStaticKind::Proc { proc, nth } => BuiltStaticKind::Proc { proc, nth }
+		};
+		let group = by_name.entry(entry.name.clone()).or_insert_with(|| BuiltStaticName {
+			name: entry.name,
+			slots: vec![],
+			inits: vec![]
+		});
+		let literal = entry.literal.map(|value| match value {
+			ReloadStaticValue::Null => BuiltStaticValue::Null,
+			ReloadStaticValue::Number(bits) => BuiltStaticValue::Number(bits),
+			ReloadStaticValue::String(text) => BuiltStaticValue::String(text),
+			ReloadStaticValue::Path(path) => BuiltStaticValue::Path(path),
+			ReloadStaticValue::Resource(res) => BuiltStaticValue::Resource(res)
+		});
+		group.slots.push(BuiltStaticSlot {
+			kind: kind.clone(),
+			constant: entry.constant,
+			computed: entry.computed,
+			literal
+		});
+		if entry.computed {
+			group.inits.push(BuiltStaticInit {
+				kind,
+				code_hash: entry.init_hash,
+				reads: entry.init_reads
+			});
+		}
+	}
+	BuiltStatics {
+		procs,
+		names: by_name.into_values().collect()
+	}
+}
+
+pub fn local_scopes(source: &Snapshot) -> Vec<ProcLocalScopes> {
 	let mut found = vec![];
-	for key in before.procs() {
-		let Some(code) = before.proc_code(key) else {
+	for key in source.procs() {
+		let Some(extracted) = source.proc_duplicate_local_scopes(key) else {
 			continue;
 		};
-		let declared = locals::declared(code);
-		let shadowed: Vec<&str> = globals
-			.iter()
-			.copied()
-			.filter(|global| declared.iter().any(|local| local.name == *global))
+		let mut files: Vec<String> = vec![];
+		let mut file_index = |file_id: Option<dreammaker::FileId>| -> Option<u32> {
+			let name = source.debug_file_name(file_id?);
+			let at = files.iter().position(|had| *had == name).unwrap_or_else(|| {
+				files.push(name);
+				files.len() - 1
+			});
+			Some(at as u32)
+		};
+		let statements = extracted
+			.statements
+			.into_iter()
+			.map(|stmt| LocalStatement {
+				block: stmt.block,
+				file: file_index(stmt.file),
+				first_line: stmt.first_line,
+				last_line: stmt.last_line
+			})
+			.collect();
+		let blocks = extracted
+			.blocks
+			.into_iter()
+			.map(|block| LocalBlock {
+				parent: block.parent,
+				first_statement: block.first_statement,
+				end_statement: block.end_statement
+			})
+			.collect();
+		let declarations = extracted
+			.declarations
+			.into_iter()
+			.map(|decl| LocalDeclaration {
+				name: decl.name,
+				block: decl.block,
+				statement: decl.statement,
+				line: decl.line
+			})
+			.collect();
+		found.push(ProcLocalScopes {
+			proc: key.clone(),
+			files,
+			declarations,
+			blocks,
+			statements
+		});
+	}
+	found.sort_by(|a, b| a.proc.cmp(&b.proc));
+	found
+}
+
+pub fn shadowing_procs(source: &Snapshot) -> Vec<ShadowingProc> {
+	let globals = &source.tree().root().get().vars;
+	let mut found = vec![];
+	for key in source.procs() {
+		let Some(code) = source.proc_code(key) else {
+			continue;
+		};
+		let mut shadowed: Vec<&str> = (locals::declared(code).iter())
+			.map(|local| local.name)
+			.filter(|name| globals.contains_key(*name))
 			.collect();
 		if shadowed.is_empty() {
 			continue;
 		}
-		let Ok(compiled) = before.compile(key) else {
-			continue;
-		};
-		let reads = local_reads(&compiled.nodes);
+		shadowed.sort_unstable();
+		shadowed.dedup();
+		let old = OldLocals::of(source, key);
 		for global in shadowed {
+			let (reads, parsed) = (old.reads.iter())
+				.find(|entry| entry.name == global)
+				.map(|entry| (entry.reads.clone(), entry.parsed.clone()))
+				.unwrap_or_default();
 			found.push(ShadowingProc {
 				global: global.to_owned(),
 				proc: key.clone(),
-				reads: reads
-					.iter()
-					.find(|(name, _)| name == global)
-					.map(|(_, reads)| reads.clone())
-					.unwrap_or_default()
+				reads,
+				parsed
 			});
 		}
 	}
@@ -120,10 +260,13 @@ fn without_existing_statics(plan: &mut Plan, changes: &Changes, before: &Snapsho
 		let sent = |local: &StaticVar, read_now: bool| -> Option<bool> {
 			let old_nth = was(&local.name, local_number(&local.scope));
 			let initialized = local.init.is_some() && local.value.is_none() && !local.constant;
+			if local.constant {
+				return (old_nth.is_none() || read_now).then_some(old_nth.is_some());
+			}
 			if !old_nth.is_some_and(|old_nth| old.read_as(&local.name, old_nth)) {
 				return (old_nth.is_none() || read_now && !initialized).then_some(false);
 			}
-			(local.constant && read_now).then_some(true)
+			(read_now && !initialized && old.parsed(&local.name)).then_some(false)
 		};
 		let run_once: Vec<&[Node]> = (code.statics.iter())
 			.filter(|local| !local.constant && local.value.is_none())
@@ -146,19 +289,36 @@ fn without_existing_statics(plan: &mut Plan, changes: &Changes, before: &Snapsho
 			local.constant = constant;
 			true
 		});
-		found.extend(old.reads.iter().map(|(name, reads, parsed)| {
-			LocalReads {
+		let mut names: Vec<&str> = old.declared.iter().map(|local| local.name).collect();
+		for entry in &old.reads {
+			if !names.contains(&entry.name.as_str()) {
+				names.push(entry.name.as_str());
+			}
+		}
+		let mut seen_names: Vec<&str> = vec![];
+		for name in names {
+			if seen_names.contains(&name) {
+				continue;
+			}
+			seen_names.push(name);
+			let (reads, parsed) = old
+				.reads
+				.iter()
+				.find(|entry| entry.name == name)
+				.map(|entry| (entry.reads.clone(), entry.parsed.clone()))
+				.unwrap_or_default();
+			found.push(LocalReads {
 				proc: code.proc.clone(),
-				name: name.clone(),
-				reads: reads.clone(),
-				parsed: *parsed,
+				name: name.to_owned(),
+				reads,
+				parsed,
 				kept: matched
 					.iter()
-					.filter(|(had, _, old_nth)| had == name && old.read_as(had, *old_nth))
+					.filter(|(had, ..)| *had == name)
 					.map(|(_, new, old)| (*new, *old))
 					.collect()
-			}
-		}));
+			});
+		}
 	}
 	found
 }
@@ -167,13 +327,31 @@ fn removed_locals(plan: &Plan, before: &Snapshot) -> Vec<LocalReads> {
 	let mut found = vec![];
 	for removed in &plan.removed_procs {
 		let old = OldLocals::of(before, &removed.proc);
-		found.extend(old.reads.into_iter().map(|(name, reads, parsed)| LocalReads {
-			proc: removed.proc.clone(),
-			name,
-			reads,
-			parsed,
-			kept: vec![]
-		}));
+		let mut seen_names: Vec<&str> = vec![];
+		for name in old
+			.declared
+			.iter()
+			.map(|local| local.name)
+			.chain(old.reads.iter().map(|e| e.name.as_str()))
+		{
+			if seen_names.contains(&name) {
+				continue;
+			}
+			seen_names.push(name);
+			let (reads, parsed) = old
+				.reads
+				.iter()
+				.find(|entry| entry.name == name)
+				.map(|entry| (entry.reads.clone(), entry.parsed.clone()))
+				.unwrap_or_default();
+			found.push(LocalReads {
+				proc: removed.proc.clone(),
+				name: name.to_owned(),
+				reads,
+				parsed,
+				kept: vec![]
+			});
+		}
 	}
 	found
 }
@@ -182,31 +360,58 @@ fn owners_locals(init: &GlobalInit, plan: &Plan, before: &Snapshot) -> Vec<Local
 	let mut found = vec![];
 	let mut seen: Vec<&ProcKey> = vec![];
 	for owner in init.owners.iter().flatten() {
+		if owner.new {
+			continue;
+		}
 		let proc = &owner.proc;
 		if seen.contains(&proc) || plan.reloads.iter().any(|code| code.proc == *proc) {
 			continue;
 		}
 		seen.push(proc);
 		let old = OldLocals::of(before, proc);
-		found.extend(old.reads.iter().map(|(name, reads, parsed)| {
-			LocalReads {
-				proc: proc.clone(),
-				name: name.clone(),
-				reads: reads.clone(),
-				parsed: *parsed,
-				kept: (old.declared.iter())
-					.filter(|local| local.name == name && old.read_as(name, local.nth))
-					.map(|local| (local.nth, local.nth))
-					.collect()
+		let mut seen_names: Vec<&str> = vec![];
+		for name in old
+			.declared
+			.iter()
+			.map(|local| local.name)
+			.chain(old.reads.iter().map(|e| e.name.as_str()))
+		{
+			if seen_names.contains(&name) {
+				continue;
 			}
-		}));
+			seen_names.push(name);
+			let (reads, parsed) = old
+				.reads
+				.iter()
+				.find(|entry| entry.name == name)
+				.map(|entry| (entry.reads.clone(), entry.parsed.clone()))
+				.unwrap_or_default();
+			found.push(LocalReads {
+				proc: proc.clone(),
+				name: name.to_owned(),
+				reads,
+				parsed,
+				kept: old
+					.declared
+					.iter()
+					.filter(|local| local.name == name)
+					.map(|local| (local.nth_of_name, local.nth_of_name))
+					.collect()
+			});
+		}
 	}
 	found
 }
 
+struct OldLocalReads {
+	name: String,
+	reads: Vec<Option<u32>>,
+	parsed: Vec<ParsedRead>
+}
+
 struct OldLocals<'a> {
 	declared: Vec<locals::Declared<'a>>,
-	reads: Vec<(String, Vec<Option<u32>>, Option<ParsedReads>)>
+	reads: Vec<OldLocalReads>
 }
 
 impl<'a> OldLocals<'a> {
@@ -223,27 +428,32 @@ impl<'a> OldLocals<'a> {
 			Ok(old) => local_reads(&old.nodes)
 				.into_iter()
 				.filter(|(name, _)| names.contains(&name.as_str()))
-				.map(|(name, reads)| (name, reads, None))
+				.map(|(name, reads)| OldLocalReads { name, reads, parsed: vec![] })
 				.collect(),
 			Err(_) => {
 				let params = snapshot.proc_parameters(proc).unwrap_or_default();
 				names
 					.into_iter()
-					.filter_map(|name| Some((name.to_owned(), vec![], Some(reads::parsed_reads(params, body, name)?))))
+					.map(|name| OldLocalReads {
+						name: name.to_owned(),
+						reads: vec![],
+						parsed: reads::parsed_reads(params, body, name)
+					})
+					.filter(|entry| !entry.parsed.is_empty())
 					.collect()
 			}
 		};
 		Self { declared, reads }
 	}
 
+	fn parsed(&self, name: &str) -> bool {
+		self.reads.iter().any(|entry| entry.name == name && !entry.parsed.is_empty())
+	}
+
 	fn read_as(&self, name: &str, nth: u32) -> bool {
-		self.reads.iter().any(|(had, reads, parsed)| {
-			had == name
-				&& match parsed {
-					Some(parsed) => *parsed == ParsedReads::Only(nth),
-					None => reads.contains(&Some(nth))
-				}
-		})
+		self.reads
+			.iter()
+			.any(|entry| entry.name == name && (entry.reads.contains(&Some(nth)) || entry.parsed.iter().any(|read| read.of == ReadOf::Local(nth))))
 	}
 }
 
@@ -433,13 +643,28 @@ pub fn refuse_hidden(old: &Snapshot, new: &Snapshot, changes: &mut Changes) {
 }
 
 pub fn refuse_other_maps(built: &Snapshot, new: &Snapshot, changes: &mut Changes) {
-	let listed = |maps: &[PathBuf], others: &[PathBuf]| {
-		maps.iter()
-			.filter(|map| !others.contains(map))
-			.map(|map| map.display().to_string())
+	refuse_other_files(built.maps(), new.maps(), changes, Id::MapsChanged, "compiled maps changed");
+}
+
+pub fn refuse_other_scripts(built: &Snapshot, new: &Snapshot, changes: &mut Changes) {
+	refuse_other_files(
+		built.scripts(),
+		new.scripts(),
+		changes,
+		Id::ScriptsChanged,
+		"included .dms scripts changed"
+	);
+}
+
+fn refuse_other_files(built: &[PathBuf], new: &[PathBuf], changes: &mut Changes, id: Id, what: &str) {
+	let listed = |files: &[PathBuf], others: &[PathBuf]| {
+		files
+			.iter()
+			.filter(|file| !others.contains(file))
+			.map(|file| file.display().to_string())
 			.collect::<Vec<_>>()
 	};
-	let (added, removed) = (listed(new.maps(), built.maps()), listed(built.maps(), new.maps()));
+	let (added, removed) = (listed(new, built), listed(built, new));
 	let mut changed = vec![];
 	if !added.is_empty() {
 		changed.push(format!("added {}", added.join(", ")));
@@ -448,11 +673,7 @@ pub fn refuse_other_maps(built: &Snapshot, new: &Snapshot, changes: &mut Changes
 		changed.push(format!("removed {}", removed.join(", ")));
 	}
 	if !changed.is_empty() {
-		changes.refused.push(Refusal::new(
-			Id::MapsChanged,
-			"",
-			format!("compiled maps changed: {}", changed.join("; "))
-		));
+		changes.refused.push(Refusal::new(id, "", format!("{}: {}", what, changed.join("; "))));
 	}
 }
 
@@ -465,9 +686,9 @@ mod tests {
 
 	use dmasm::reload::{diff, Changes, ParseOptions, Snapshot};
 
-	use auxtools_protocol::HotReloadRequest;
+	use auxtools_protocol::{HotReloadRequest, ReadOf, SourceGlobals};
 
-	use super::{merge, request, unmatched_locals};
+	use super::{built_statics, merge, request, shadowing_procs, source_globals, unmatched_locals};
 
 	fn edited(name: &str, before: &str, after: &str) -> (Snapshot, Changes) {
 		let dir = std::env::temp_dir().join(format!("auxtools-reload-{}-{}", name, std::process::id()));
@@ -493,7 +714,7 @@ mod tests {
 		let after = "var/LIMIT = 1\n/proc/f()\n\tvar/const/LIMIT = 10\n\tvar/const/UNREAD = 2\n\treturn LIMIT\n/proc/g()\n\tvar/const/LIMIT = \
 		             7\n\treturn LIMIT\n";
 		let (old, changes) = edited("consts", before, after);
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<String> = sent
 			.plan
 			.reloads
@@ -513,7 +734,7 @@ mod tests {
 		let before = "/proc/f()\n\tvar/const/SEED = 1\n\treturn SEED\n";
 		let after = "/proc/f()\n\tvar/const/SEED = 2\n\tvar/static/list/cache = list(SEED)\n\treturn cache\n";
 		let (old, changes) = edited("initializer-consts", before, after);
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<String> = sent.plan.reloads[0]
 			.statics
 			.iter()
@@ -528,7 +749,7 @@ mod tests {
 		              7\n\tLIMIT++\n\treturn list(LIMIT, global.LIMIT)\n";
 		let after = before.replace("return global.LIMIT", "return LIMIT").replace("LIMIT++", "LIMIT += 2");
 		let (old, changes) = edited("told-apart", before, &after);
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<String> = sent
 			.plan
 			.reloads
@@ -540,7 +761,7 @@ mod tests {
 					.map(move |local| format!("{} {} {}", reload.proc, local.name, local.constant))
 			})
 			.collect();
-		assert_eq!(statics, ["/f LIMIT false"]);
+		assert_eq!(statics, ["/f LIMIT true"]);
 		let reads: Vec<String> = sent
 			.local_reads
 			.iter()
@@ -550,28 +771,29 @@ mod tests {
 	}
 
 	#[test]
-	fn a_request_leaves_out_the_statics_of_old_code_dmasm_cant_compile() {
+	fn a_request_sends_the_statics_that_old_code_dmasm_cant_compile_reads_with_their_values() {
 		let twice = "/datum/t/proc/f()\n\treturn 0\n/datum/t/f()\n\treturn 1\n/datum/t/f()\n\treturn 2\n";
 		let before = format!("{twice}/proc/f()\n\tvar/static/count = 0\n\tcount++\n\tif (/datum/t::f())\n\t\treturn count\n");
 		let after = before.replace("\tif (/datum/t::f())\n\t\treturn count", "\tvar/static/added = 1\n\treturn count + added");
 		let (old, changes) = edited("uncompiled-statics", &before, &after);
 		assert!(old.compile(&changes.plan.reloads[0].proc).is_err(), "dmasm compiles the old code");
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<&str> = sent.plan.reloads[0].statics.iter().map(|local| local.name.as_str()).collect();
-		assert_eq!(statics, ["added"]);
+		assert_eq!(statics, ["count", "added"]);
+		assert_eq!(sent.local_reads[0].kept, [(0, 0)]);
 	}
 
 	#[test]
 	fn a_request_leaves_out_an_unread_static_whose_initializer_ran_at_the_start() {
 		let before = "/proc/register()\n\treturn 1\n/proc/f()\n\tvar/static/kept = register()\n\tvar/static/plain = 2\n\treturn 0\n";
 		let (old, changes) = edited("unread-initialized", before, &before.replace("return 0\n", "return kept + plain\n"));
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<&str> = sent.plan.reloads[0].statics.iter().map(|local| local.name.as_str()).collect();
 		assert_eq!(statics, ["plain"]);
 	}
 
 	#[test]
-	fn a_request_sends_a_const_as_new_when_old_code_that_doesnt_compile_reads_a_global() {
+	fn a_request_sends_a_const_as_new_and_a_static_with_its_value_when_old_code_that_doesnt_compile_reads_a_global() {
 		let twice = "/datum/t/proc/f()\n\treturn 0\n/datum/t/f()\n\treturn 1\n/datum/t/f()\n\treturn 2\n";
 		let before = format!(
 			"var/LIMIT = 1\n{twice}/proc/f()\n\tvar/const/LIMIT = 5\n\tvar/static/count = 0\n\tcount++\n\tif (/datum/t::f())\n\t\treturn \
@@ -580,42 +802,51 @@ mod tests {
 		let after = before.replace("\tif (/datum/t::f())\n\t\treturn global.LIMIT + count", "\treturn LIMIT + count");
 		let (old, changes) = edited("uncompiled-global", &before, &after);
 		assert!(old.compile(&changes.plan.reloads[0].proc).is_err(), "dmasm compiles the old code");
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<String> = sent.plan.reloads[0]
 			.statics
 			.iter()
 			.map(|local| format!("{} {}", local.name, local.constant))
 			.collect();
-		assert_eq!(statics, ["LIMIT false"]);
-		let reads: Vec<String> = sent
-			.local_reads
-			.iter()
-			.map(|reads| format!("{} {:?} {:?}", reads.name, reads.reads, reads.parsed))
-			.collect();
-		assert_eq!(reads, ["LIMIT [] Some(Unknown)", "count [] Some(Only(0))"]);
+		assert_eq!(statics, ["LIMIT true", "count false"]);
+		assert_eq!(parsed_reads(&sent), ["LIMIT [] 13-13:-", "count [] 11-11:0 13-13:0"]);
+		let kept: Vec<String> = sent.local_reads.iter().map(|reads| format!("{} {:?}", reads.name, reads.kept)).collect();
+		assert_eq!(kept, ["LIMIT [(0, 0)]", "count [(0, 0)]"]);
 	}
 
 	#[test]
-	fn a_request_sends_a_const_as_new_when_a_parameter_default_of_old_code_that_doesnt_compile_reads_a_global() {
+	fn a_request_keeps_a_const_that_old_code_that_doesnt_compile_reads_beside_a_parameter_default_that_reads_a_global() {
 		let twice = "/datum/t/proc/f()\n\treturn 0\n/datum/t/f()\n\treturn 1\n/datum/t/f()\n\treturn 2\n";
 		let before =
 			format!("var/LIMIT = 1\n{twice}/proc/f(x = global.LIMIT)\n\tvar/const/LIMIT = 5\n\tif (/datum/t::f())\n\t\treturn list(LIMIT + 1, x)\n");
 		let after = before.replace("\tif (/datum/t::f())\n\t\treturn list(LIMIT + 1, x)", "\treturn LIMIT");
 		let (old, changes) = edited("uncompiled-default", &before, &after);
 		assert!(old.compile(&changes.plan.reloads[0].proc).is_err(), "dmasm compiles the old code");
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<String> = sent.plan.reloads[0]
 			.statics
 			.iter()
 			.map(|local| format!("{} {}", local.name, local.constant))
 			.collect();
-		assert_eq!(statics, ["LIMIT false"]);
-		let reads: Vec<String> = sent
-			.local_reads
+		assert_eq!(statics, ["LIMIT true"]);
+		assert_eq!(parsed_reads(&sent), ["LIMIT [] 8-8:- 11-11:0"]);
+	}
+
+	fn parsed_reads(sent: &HotReloadRequest) -> Vec<String> {
+		sent.local_reads
 			.iter()
-			.map(|reads| format!("{} {:?}", reads.name, reads.parsed))
-			.collect();
-		assert_eq!(reads, ["LIMIT Some(Unknown)"]);
+			.map(|reads| {
+				let parsed = reads.parsed.iter().map(|read| {
+					let of = match read.of {
+						auxtools_protocol::ReadOf::Local(nth) => nth.to_string(),
+						auxtools_protocol::ReadOf::Global => "-".to_owned(),
+						auxtools_protocol::ReadOf::Either => "?".to_owned()
+					};
+					format!(" {}-{}:{}", read.first_line, read.last_line, of)
+				});
+				format!("{} {:?}{}", reads.name, reads.reads, parsed.collect::<String>())
+			})
+			.collect()
 	}
 
 	fn sent_statics(sent: &HotReloadRequest) -> Vec<String> {
@@ -632,15 +863,27 @@ mod tests {
 		let added = "\tif (x == 2)\n\t\tvar/static/n = 10\n\t\tn++\n\t\treturn n\n";
 		let after = before.replace("\tif (x == 1)", &format!("{added}\tif (x == 1)"));
 		let (old, changes) = edited("branch-added", before, &after);
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		assert_eq!(sent_statics(&sent), ["n Proc { path: \"/proc/f\", nth: 0 }"]);
 		let kept: Vec<String> = sent.local_reads.iter().map(|reads| format!("{} {:?}", reads.name, reads.kept)).collect();
 		assert_eq!(kept, ["n [(1, 0)]"]);
 
 		let (old, changes) = edited("branch-edited", before, &before.replace("x == 1", "x > 0"));
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		assert!(sent_statics(&sent).is_empty(), "expected no statics sent, got {:?}", sent_statics(&sent));
 		assert_eq!(sent.local_reads[0].kept, [(0, 0)]);
+	}
+
+	#[test]
+	fn a_request_sends_kept_pairs_for_unread_computed_statics_across_branch_insertion() {
+		let before = "/proc/mk(n)\n\treturn n\n/proc/f(x)\n\tif (x == 1)\n\t\tvar/static/n = mk(1)\n\treturn 0\n";
+		let after = "/proc/mk(n)\n\treturn n\n/proc/f(x)\n\tif (x == 2)\n\t\tvar/static/n = mk(2)\n\t\treturn n\n\tif (x == 1)\n\t\tvar/static/n = \
+		             mk(1)\n\t\treturn n\n\treturn 0\n";
+		let (old, changes) = edited("unread-branch-added", before, after);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
+		assert_eq!(sent_statics(&sent), ["n Proc { path: \"/proc/f\", nth: 0 }"]);
+		let kept: Vec<String> = sent.local_reads.iter().map(|reads| format!("{} {:?}", reads.name, reads.kept)).collect();
+		assert_eq!(kept, ["n [(1, 0)]"]);
 	}
 
 	#[test]
@@ -650,16 +893,16 @@ mod tests {
 		let after = before.replace("\tif (x == 1)", &format!("{added}\tif (x == 3)"));
 		let (old, changes) = edited("branch-unmatched", before, &after);
 		let refused: Vec<String> = unmatched_locals(&changes, &old).iter().map(ToString::to_string).collect();
-		assert_eq!(refused, ["code.dm:3: /f: n: cannot match static or const local variables with this \
-		                      name in blocks of the same kind (2 now, 1 before), so auxtools cannot \
-		                      determine which ones keep their values"]);
+		assert_eq!(refused, [
+			"code.dm:3: /f: n: cannot match static or const local variables with this name in blocks of the same kind (2 now, 1 before)"
+		]);
 	}
 
 	#[test]
 	fn a_request_sends_the_reads_of_a_local_that_the_new_code_renamed() {
 		let before = "/proc/f()\n\tvar/static/n = 7\n\tn++\n\treturn n\n";
 		let (old, changes) = edited("renamed", before, "/proc/f()\n\tvar/m = 7\n\tm++\n\treturn m\n");
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let reads: Vec<String> = sent
 			.local_reads
 			.iter()
@@ -673,7 +916,7 @@ mod tests {
 		let before = "var/state = 0\n/proc/register()\n\treturn 1\n/proc/f()\n\tvar/static/state = register()\n\treturn global.state + 1\n";
 		let (old, changes) = edited("unread-static", before, &before.replace("global.state + 1", "global.state + 2"));
 		assert_eq!(changes.plan.reloads[0].statics.len(), 1, "{:?}", changes.plan);
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let statics: Vec<&str> = sent.plan.reloads[0].statics.iter().map(|local| local.name.as_str()).collect();
 		assert!(statics.is_empty(), "expected no statics sent, got {:?}", statics);
 	}
@@ -683,7 +926,7 @@ mod tests {
 		let before = "var/const/N = 5\n/datum/t\n/datum/t/proc/f()\n\tvar/static/N = 7\n\tN++\n\treturn N + global.N\n";
 		let (old, changes) = edited("removed", before, "var/const/N = 5\n/datum/t\n");
 		assert_eq!(changes.plan.removed_procs.len(), 1, "{:?}", changes.plan);
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let reads: Vec<String> = sent
 			.local_reads
 			.iter()
@@ -703,7 +946,7 @@ mod tests {
 		};
 		assert_eq!(statics(&changes.plan), ["kept", "added"]);
 
-		let sent = request(&changes, &old, false);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		assert_eq!(statics(&sent.plan), ["added"]);
 		let procs = |plan: &dmasm::reload::Plan| plan.reloads.iter().map(|reload| reload.proc.to_string()).collect::<Vec<_>>();
 		assert_eq!(procs(&sent.plan), procs(&changes.plan));
@@ -714,26 +957,52 @@ mod tests {
 	}
 
 	#[test]
-	fn a_request_names_the_procs_whose_locals_share_a_changed_globals_name() {
-		let before = "var/const/N = 5\n/proc/a()\n\treturn N\n/proc/b()\n\tvar/static/N = 7\n\treturn N\n/proc/c()\n\tif \
-		              (prob(50))\n\t\tvar/const/N = 8\n\t\treturn N\n/proc/d()\n\tvar/static/N = 9\n\treturn N + global.N\n";
-		let (old, changes) = edited("shadowing", before, &before.replace("N = 5", "N = 10"));
-		assert_eq!(changes.plan.redeclared.len(), 1, "{:?}", changes.plan);
-		let sent = request(&changes, &old, false);
+	fn every_proc_whose_static_shares_a_root_variables_name_is_listed() {
+		let source = "var/N = 5\nvar/x = 1\n/proc/a()\n\treturn N\n/proc/b()\n\tvar/static/N = 7\n\treturn N\n/proc/c()\n\tif \
+		              (prob(50))\n\t\tvar/const/N = 8\n\t\treturn N\n/proc/d()\n\tvar/static/N = 9\n\treturn N + \
+		              global.N\n/proc/e()\n\tvar/static/M = 1\n\treturn M\n/proc/q()\n\treturn 1\n";
+		let (old, changes) = edited("shadowing", source, &source.replace("\treturn 1\n", "\treturn 2\n"));
+		assert!(changes.plan.redeclared.is_empty(), "{:?}", changes.plan);
+		let sent = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false);
 		let procs: Vec<String> = sent
 			.shadowing_procs
 			.iter()
 			.map(|p| format!("{} {} {:?}", p.global, p.proc.path, p.reads))
 			.collect();
 		assert_eq!(procs, ["N /b [Some(0)]", "N /c [Some(0)]", "N /d [Some(0), None]"]);
+		let names = source_globals(&old).names;
+		assert!(
+			names.iter().any(|name| name == "N") && names.iter().any(|name| name == "x"),
+			"{:?}",
+			names
+		);
+		assert!(!names.iter().any(|name| name == "M"), "{:?}", names);
+	}
+
+	#[test]
+	fn a_proc_whose_old_code_does_not_compile_is_listed_with_its_parsed_reads() {
+		let source = "var/N = 5\n/datum/t/proc/f()\n\treturn 0\n/datum/t/f()\n\treturn 1\n/datum/t/f()\n\treturn 2\n/proc/p()\n\tvar/static/N = \
+		              2\n\tN++\n\tif (/datum/t::f())\n\t\treturn N\n";
+		let (old, _) = edited("shadowing-parsed", source, source);
+		let listed = shadowing_procs(&old);
+		assert_eq!(listed.len(), 1, "{:?}", listed);
+		assert_eq!((listed[0].global.as_str(), listed[0].proc.path.as_str()), ("N", "/p"));
+		assert!(listed[0].reads.is_empty(), "{:?}", listed[0]);
+		assert!(
+			!listed[0].parsed.is_empty() && listed[0].parsed.iter().all(|read| read.of == ReadOf::Local(0)),
+			"{:?}",
+			listed[0]
+		);
 	}
 
 	#[test]
 	fn the_global_init_proc_goes_to_a_world_that_restarted() {
 		let (old, changes) = edited("global-init", "var/list/all = list(1)\n", "var/list/all = list(2)\n");
 		assert!(changes.global_init.is_some(), "{:?}", changes.deferred);
-		assert!(request(&changes, &old, false).global_init.is_none());
-		let restarted = request(&changes, &old, true);
+		assert!(request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), false)
+			.global_init
+			.is_none());
+		let restarted = request(&changes, &old, shadowing_procs(&old), SourceGlobals::default(), true);
 		assert_eq!(restarted.global_init, changes.global_init);
 		assert!(changes.plan.is_empty() && !restarted.is_empty());
 	}
@@ -747,5 +1016,156 @@ mod tests {
 		let mut procs: Vec<&str> = changes.plan.reloads.iter().map(|reload| reload.proc.path.as_str()).collect();
 		procs.sort_unstable();
 		assert_eq!(procs, ["/f", "/g"]);
+	}
+
+	#[test]
+	fn built_statics_describes_unread_consts_and_initializer_order() {
+		let source = [
+			"#define PAIR if (1) { var/static/x = mk(1); } if (1) { var/static/x = mk(2); }",
+			"/proc/mk(n)",
+			"\treturn n",
+			"var/x = mk(10)",
+			"/proc/p_mac()",
+			"\tPAIR",
+			"\tvar/const/c = 5",
+			"\treturn 0",
+			"/datum/a",
+			"\tvar/static/x = 20",
+			"\tproc/f()",
+			"\t\tvar/static/x = mk(30)",
+			"\t\treturn 0",
+			"/datum/a/f()",
+			"\tvar/static/x = mk(30)",
+			"\treturn 0",
+			""
+		]
+		.join("\n");
+		let (old, _) = edited("built-statics", &source, &source);
+		let manifest = built_statics(&old);
+
+		let p_mac = manifest.procs.iter().find(|entry| entry.proc.path == "/p_mac").expect("p_mac listed");
+		assert_eq!(
+			p_mac
+				.locals
+				.iter()
+				.map(|local| (local.name.as_str(), local.nth, local.constant))
+				.collect::<Vec<_>>(),
+			[("x", 0, false), ("x", 1, false), ("c", 0, true)]
+		);
+		assert!(p_mac.reads.is_empty(), "unread statics have no proc reads: {:?}", p_mac.reads);
+
+		let x = manifest.names.iter().find(|entry| entry.name == "x").expect("x listed");
+		assert_eq!(x.slots.len(), 6, "{:?}", x.slots);
+		assert_eq!(x.inits.len(), 5, "{:?}", x.inits);
+		assert_eq!(x.inits.iter().map(|init| &init.kind).collect::<Vec<_>>(), [
+			&auxtools_protocol::BuiltStaticKind::Proc {
+				proc: dmasm::reload::ProcKey {
+					path: "/p_mac".to_owned(),
+					override_id: 0
+				},
+				nth: 0
+			},
+			&auxtools_protocol::BuiltStaticKind::Proc {
+				proc: dmasm::reload::ProcKey {
+					path: "/p_mac".to_owned(),
+					override_id: 0
+				},
+				nth: 1
+			},
+			&auxtools_protocol::BuiltStaticKind::Global,
+			&auxtools_protocol::BuiltStaticKind::Proc {
+				proc: dmasm::reload::ProcKey {
+					path: "/datum/a/f".to_owned(),
+					override_id: 0
+				},
+				nth: 0
+			},
+			&auxtools_protocol::BuiltStaticKind::Proc {
+				proc: dmasm::reload::ProcKey {
+					path: "/datum/a/f".to_owned(),
+					override_id: 1
+				},
+				nth: 0
+			}
+		]);
+		assert!(x.inits.iter().all(|init| init.code_hash.is_some()), "{:?}", x.inits);
+		assert_ne!(x.inits[0].code_hash, x.inits[1].code_hash);
+		assert_eq!(x.inits[3].code_hash, x.inits[4].code_hash);
+		let c = manifest.names.iter().find(|entry| entry.name == "c").expect("c listed");
+		assert_eq!(c.slots.len(), 1);
+		assert_eq!(c.slots[0].literal, Some(auxtools_protocol::BuiltStaticValue::Number(5.0f32.to_bits())));
+		let type_x = x
+			.slots
+			.iter()
+			.find(|slot| matches!(&slot.kind, auxtools_protocol::BuiltStaticKind::Type(path) if path == "/datum/a"))
+			.expect("type x listed");
+		assert_eq!(type_x.literal, Some(auxtools_protocol::BuiltStaticValue::Number(20.0f32.to_bits())));
+	}
+
+	#[test]
+	fn source_globals_lists_local_scopes_only_for_procs_with_duplicate_names() {
+		let source = "\
+/proc/unique(a)
+\tvar/first = 1
+\tvar/second = 2
+\treturn first + second
+/proc/shared(a, b)
+\tvar/outer = 0
+\tif (a)
+\t\tvar/twin = 1
+\t\touter += twin
+\tif (b)
+\t\tvar/twin = 2
+\t\touter += twin
+\treturn outer
+";
+		let (old, _) = edited("local-scopes", source, source);
+		let globals = source_globals(&old);
+		assert_eq!(globals.local_scopes.len(), 1, "{:?}", globals.local_scopes);
+		let entry = &globals.local_scopes[0];
+		assert_eq!(entry.proc.path, "/shared");
+		assert_eq!(entry.files, ["code.dm"]);
+		let names: Vec<&str> = entry.declarations.iter().map(|decl| decl.name.as_str()).collect();
+		assert_eq!(names, ["outer", "twin", "twin"]);
+	}
+
+	#[test]
+	fn source_globals_updates_local_scopes_across_incremental_file_reload() {
+		let dir = std::env::temp_dir().join(format!("auxtools-reload-with-kept-scopes-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("world.dme"), "#include \"code.dm\"\n").unwrap();
+		std::fs::write(
+			dir.join("code.dm"),
+			"/proc/p(a)\n\tif (a)\n\t\tvar/x = 1\n\t\treturn x\n\tif (!a)\n\t\tvar/x = 2\n\t\treturn x\n"
+		)
+		.unwrap();
+		let mut snapshot = Snapshot::parse(&dir.join("world.dme"), &ParseOptions::default()).unwrap();
+		let initial = source_globals(&snapshot);
+		assert_eq!(
+			initial.local_scopes[0]
+				.declarations
+				.iter()
+				.map(|decl| (decl.name.as_str(), decl.line))
+				.collect::<Vec<_>>(),
+			[("x", 3), ("x", 6)]
+		);
+
+		std::fs::write(
+			dir.join("code.dm"),
+			"\n\n/proc/p(a)\n\tvar/lead = 0\n\tif (a)\n\t\tvar/x = 1\n\t\treturn x + lead\n\tif (!a)\n\t\tvar/x = 2\n\t\treturn x + lead\n"
+		)
+		.unwrap();
+		let reload = snapshot.reload_files(&dir, &[Path::new("code.dm")]).unwrap();
+		let updated = snapshot.with_kept(&reload, source_globals);
+		assert_eq!(
+			updated.local_scopes[0]
+				.declarations
+				.iter()
+				.map(|decl| (decl.name.as_str(), decl.line))
+				.collect::<Vec<_>>(),
+			[("lead", 4), ("x", 6), ("x", 9)]
+		);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

@@ -8,7 +8,7 @@ use std::{
 	}
 };
 
-use auxtools::*;
+use auxtools::{internals::registry, *};
 use auxtools_protocol::guest;
 
 type Formatter = unsafe extern "C" fn(*mut c_void, *const c_char, ...) -> usize;
@@ -48,16 +48,16 @@ pub fn give_keys_again() {
 	}
 }
 
-#[init(partial)]
-fn guests_of_a_new_world() -> Result<(), String> {
+#[init(world)]
+fn guests_of_a_new_world(_: auxtools::Byond) -> Result<(), String> {
 	if KEYS.lock().is_ok_and(|keys| !keys.given.is_empty()) {
 		let _ = take_the_call();
 	}
 	Ok(())
 }
 
-#[shutdown]
-fn guests_of_an_ending_world() {
+#[shutdown(world)]
+fn guests_of_an_ending_world(_: auxtools::Byond) {
 	give_keys_again();
 	give_the_call_back();
 }

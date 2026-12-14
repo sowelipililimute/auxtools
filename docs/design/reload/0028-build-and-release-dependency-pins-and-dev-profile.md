@@ -1,19 +1,23 @@
-# Dependency pins and the dev build profile
+# Dependencies and the dev build profile
 
-The workspace `Cargo.toml` configures three external dependencies directly in the manifest and
-overrides the optimization level of `byond-scan` for dev builds:
+`dreammaker` and `dap-types` come from the auxtools fork of SpacemanDMM because dmasm's proc
+compiler relies on parser fixes that are in the fork and not upstream.
 
-- **`dreammaker` and `dap-types`:** Sourced from `https://github.com/auxtools/SpacemanDMM` (branch
-  `master`), because dmasm's proc compiler relies on parser fixes that live in auxtools' fork of
-  SpacemanDMM rather than upstream.
-- **`byond-scan` pin:** Pinned to a tested Git revision directly in `Cargo.toml`, because external
-  projects that depend on auxtools do not use auxtools' `Cargo.lock` and receive only pins declared
-  in the manifest.
-- **`byond-scan` dev optimization:** `[profile.dev.package.byond-scan]` compiles `byond-scan` with
-  `opt-level = 3` in dev builds. auxtools locates BYOND's functions by scanning BYOND's code once
-  for each pattern with `byond-scan`, which takes tens of seconds at the start of every debugged
-  world when unoptimized.
+`auxtools` does not re-export `byond-scan`. `debug_server` depends on `byond-scan` directly, and
+the `check_recipes` example names `byond_scan` directly. Re-exporting a 0.x crate would make it
+part of `auxtools`'s public API, turning future `byond-scan` 0.x releases into breaking changes for
+`auxtools`.
+
+`[profile.dev.package.byond-scan]` compiles `byond-scan` at `opt-level = 3` in dev builds because
+unoptimized scanning takes several seconds instead of a fraction of a second. Resolving every recipe
+for BYOND 516.1687 on Windows with `check_recipes` in a dev build takes 5.2 seconds with only
+`auxtools` optimized, 0.08 seconds with only `byond-scan` optimized, and 0.08 seconds with both.
+Optimizing `auxtools` itself saves nothing measurable, so neither the workspace nor the user
+instructions ask for it. Because Cargo ignores a dependency's own profile settings, downstream
+crates must set this override in their own `Cargo.toml`.
 
 ## Applies to
 
 - `Cargo.toml`: `[workspace.dependencies]`, `[profile.dev.package.byond-scan]`
+- `auxtools/Cargo.toml`: `byond-scan`
+- `debug_server/Cargo.toml`: `byond-scan`

@@ -1,12 +1,13 @@
 use serde_json::json;
 
-use crate::{ok, world::World};
+use crate::{ok, paths, world::World};
 
 pub fn run() {
 	before_the_world_runs();
 	placing();
 	locations();
 	hitting();
+	files_with_one_name();
 }
 
 fn before_the_world_runs() {
@@ -83,6 +84,16 @@ fn placing() {
 	assert_eq!(set[0]["verified"], false);
 	assert_eq!(set[0]["message"], "no executable code at or after this line");
 	ok("invalid source breakpoint diagnostics");
+
+	let outside = at.dir.parent().unwrap().join("elsewhere").join("sub").join("tool.dm");
+	let set = world.set_breakpoints(&outside, json!([3]));
+	assert_eq!(set[0]["verified"], false, "{}", set[0]);
+	assert_eq!(
+		set[0]["message"],
+		"../elsewhere/sub/tool.dm matches multiple files in the world: sub/tool.dm, tool.dm"
+	);
+	world.set_breakpoints(&outside, json!([]));
+	ok("ambiguous file name diagnostic");
 
 	let first = world.set_breakpoints(&stepping, json!([leaf_1, leaf_2]));
 	let second = world.set_breakpoints(&at.file("errors.dm"), json!([at.line("fail_null")]));
@@ -233,5 +244,100 @@ fn hitting() {
 	}
 	world.finish("recurse");
 	ok("recursive breakpoint hits");
+	world.end();
+}
+
+fn files_with_one_name() {
+	let copy = super::reloading::copy_of_the_world("one_name");
+	let dir = super::reloading::long_name(copy.to_path_buf());
+	let (top, lib) = (dir.join("twin.dm"), dir.join("lib").join("twin.dm"));
+	std::fs::write(&top, "/proc/sc_twin()\n\tworld.log << \"dap: twin [twin_value()]\" // @twin_top\n").unwrap();
+	std::fs::write(&lib, "/proc/twin_value()\n\treturn 3 // @twin_lib\n").unwrap();
+	for dme in [dir.join("dap_test_host.dme"), dir.join("lib").join("lib.dme")] {
+		let source = std::fs::read_to_string(&dme).unwrap();
+		std::fs::write(&dme, source + "#include \"twin.dm\"\n").unwrap();
+	}
+	paths::compile(&dir.join("dap_test_host.dme"));
+
+	let mut world = World::launch_in(dir.clone(), json!({}));
+	world.catch_runtimes(false);
+	world.configure();
+	let shared = format!(
+		"DreamMaker records twin.dm as the file name for multiple files ({}, {})",
+		lib.display(),
+		top.display()
+	);
+	let mut refused = vec![];
+	for (file, marker) in [(&top, "twin_top"), (&lib, "twin_lib")] {
+		let line = world.marks.line(marker);
+		let set = world.set_breakpoints(file, json!([line]));
+		assert_eq!((&set[0]["verified"], &set[0]["message"]), (&json!(false), &json!(shared)), "{}", set[0]);
+		refused.push(set[0]["id"].clone());
+	}
+	let unlisted = dir.join("other").join("twin.dm");
+	let set = world.set_breakpoints(&unlisted, json!([2]));
+	assert_eq!((&set[0]["verified"], &set[0]["message"]), (&json!(false), &json!(shared)), "{}", set[0]);
+	world.set_breakpoints(&unlisted, json!([]));
+	ok("breakpoints refused in files with one name");
+
+	assert_eq!(locations_in(&mut world, &top, 1, Some(10)), Vec::<u64>::new());
+	let sources = world.request("loadedSources", json!({}))["sources"].clone();
+	for file in [&top, &lib] {
+		assert!(
+			sources.as_array().unwrap().iter().any(|source| source["path"] == json!(file)),
+			"{} is not a loaded source: {}",
+			file.display(),
+			sources
+		);
+	}
+	ok("locations and loaded sources of files with one name");
+	let told = format!(
+		"{}. Breakpoints and source locations are unavailable for these files. Rename one of the files or change how it is included to resolve this.",
+		shared
+	);
+	assert_eq!(world.output.matches(&told).count(), 1, "{}", world.output);
+	ok("files with one name reported once");
+
+	world.function_breakpoints(&["/proc/twin_value"]);
+	world.run("twin");
+	world.stop_on("breakpoint", "/twin_value", "twin_lib");
+	let thread = world.thread;
+	let frames = world.frames(thread);
+	for frame in &frames[..2] {
+		assert_eq!(
+			(&frame["source"]["name"], &frame["source"]["path"]),
+			(&json!("twin.dm"), &json!(null)),
+			"{}",
+			frame
+		);
+	}
+	world.function_breakpoints(&[]);
+	world.resume_through("twin");
+	ok("frames in files with one name show no source file");
+
+	world.set_breakpoints(&lib, json!([]));
+	std::fs::rename(&lib, dir.join("lib").join("twin_lib.dm")).unwrap();
+	let lib_dme = dir.join("lib").join("lib.dme");
+	let source = std::fs::read_to_string(&lib_dme).unwrap();
+	std::fs::write(&lib_dme, source.replace("#include \"twin.dm\"\n", "#include \"twin_lib.dm\"\n")).unwrap();
+	paths::compile(&dir.join("dap_test_host.dme"));
+	world.drop_events("breakpoint");
+	world.run("reboot");
+	world.wait_count("dap: world/New", 2);
+	world.wait_count("Reconnected to the world", 1);
+	let told = loop {
+		let event = world.event("breakpoint")["body"]["breakpoint"].clone();
+		if event["id"] == refused[0] {
+			break event;
+		}
+	};
+	let line = world.marks.line("twin_top");
+	assert_eq!((&told["verified"], &told["line"]), (&json!(true), &json!(line)), "{}", told);
+	world.run("twin");
+	world.stop_on("breakpoint", "/sc_twin", "twin_top");
+	assert_eq!(world.top_frame()["source"]["path"], json!(top));
+	world.set_breakpoints(&top, json!([]));
+	world.resume_through("twin");
+	ok("files with one name map again after a rebuild and reboot");
 	world.end();
 }

@@ -292,13 +292,215 @@ fn setting_in_a_caller(world: &mut World) {
 	ok("assignment in a caller's frame");
 }
 
+const FIRST_BUILD_WITH_FILTERS_AS_LIST: u64 = 1652;
+const BUILDS_WITH_UNREADABLE_IMAGE_VARS: std::ops::RangeInclusive<u64> = 1665..=1668;
+const IMAGE_VARS_BY_POSITION: &str = "BYOND 516.1665 to 516.1668 cannot index an image's vars list by position";
+const IMAGE_VAR_UNREADABLE: &str = "BYOND 516.1665 to 516.1668 cannot read this variable";
+
 fn byond_version(world: &mut World) -> u64 {
 	world.eval_global("world.byond_version").parse().unwrap()
+}
+
+fn byond_build(world: &mut World) -> u64 {
+	world.eval_global("world.byond_build").parse().unwrap()
+}
+
+fn inspect_database_stop(world: &mut World, query_var: &str, query_ready: bool, query_executed: bool) {
+	let frame = world.frame_id();
+	let locals_ref = world.scope(&frame, "Locals");
+	let first = world.variables(&locals_ref);
+	let second = world.variables(&locals_ref);
+	assert_eq!(first, second, "repeated Locals variables request differed");
+
+	let find = |name: &str| -> Value {
+		first
+			.iter()
+			.find(|v| v["name"] == name)
+			.unwrap_or_else(|| panic!("no {} in Locals: {:?}", name, named(&first)))
+			.clone()
+	};
+
+	let db = find("db");
+	assert_eq!(db["type"], "/database", "db variable: {}", db);
+	assert_ne!(db["variablesReference"], 0, "db should be expandable: {}", db);
+	assert_eq!(world.evaluate_in(&frame, "db", "watch")["result"], db["value"]);
+	assert_eq!(world.evaluate_in(&frame, "db.type", "watch")["result"], "/database");
+	let fields = world.variables(&db["variablesReference"].clone());
+	let pairs = named(&fields);
+	assert_eq!(value_of(&pairs, "type"), "/database");
+	let db_binobj = fields
+		.iter()
+		.find(|v| v["name"] == "_binobj")
+		.unwrap_or_else(|| panic!("db fields missing _binobj: {:?}", pairs));
+	if db_binobj["variablesReference"] != 0 {
+		world.variables(&db_binobj["variablesReference"].clone());
+	}
+	assert_eq!(world.evaluate_in(&frame, "db._binobj", "watch")["result"], value_of(&pairs, "_binobj"));
+
+	let q = find(query_var);
+	if query_ready {
+		assert_eq!(q["type"], "/database/query", "{} variable: {}", query_var, q);
+		assert_ne!(q["variablesReference"], 0, "{} should be expandable: {}", query_var, q);
+		assert_eq!(world.evaluate_in(&frame, query_var, "watch")["result"], q["value"]);
+		assert_eq!(
+			world.evaluate_in(&frame, &format!("{}.type", query_var), "watch")["result"],
+			"/database/query"
+		);
+		let fields = world.variables(&q["variablesReference"].clone());
+		let pairs = named(&fields);
+		assert_eq!(value_of(&pairs, "type"), "/database/query");
+		let q_binobj = fields
+			.iter()
+			.find(|v| v["name"] == "_binobj")
+			.unwrap_or_else(|| panic!("{} fields missing _binobj: {:?}", query_var, pairs));
+		if q_binobj["variablesReference"] != 0 {
+			world.variables(&q_binobj["variablesReference"].clone());
+		}
+		assert!(pairs.iter().any(|(name, _)| name == "database"), "{} fields: {:?}", query_var, pairs);
+		let db_field = value_of(&pairs, "database");
+		if query_executed {
+			assert_eq!(db_field, db["value"].as_str().unwrap());
+		}
+		assert_eq!(world.evaluate_in(&frame, &format!("{}.database", query_var), "watch")["result"], db_field);
+		assert_eq!(
+			world.evaluate_in(&frame, &format!("{}._binobj", query_var), "watch")["result"],
+			value_of(&pairs, "_binobj")
+		);
+	} else {
+		assert_eq!(q["value"], "null", "{} before construction: {}", query_var, q);
+	}
+}
+
+fn check_database_row(world: &mut World, row_var: &str) {
+	let row = world.variable("Locals", row_var);
+	assert_eq!(row["value"], "/list {len = 1}", "{} variable: {}", row_var, row);
+	assert_eq!(world.children(&row), [("[1]".to_owned(), "\"answer\" = \"test\"".to_owned())]);
+	assert_eq!(world.eval(&format!("{}[\"answer\"]", row_var)), "\"test\"");
+}
+
+fn step_into_mark(world: &mut World, proc: &str, mark: &str) {
+	let target_line = world.marks.line(mark);
+	for _ in 0..32 {
+		let stop = world.step("stepIn");
+		assert_eq!(stop.reason, "step", "stepIn to {} stopped for {:?}", mark, stop);
+		if stop.proc == proc && stop.line == target_line {
+			return;
+		}
+		let _ = world.scope_values("Arguments");
+		let _ = world.scope_values("Locals");
+	}
+	panic!("stepIn did not return to {} line {} ({}) within 32 steps", proc, target_line, mark);
+}
+
+fn database_query(world: &mut World) {
+	let expected_output = "dap: database_query test test 1\n";
+
+	let before = world.count(expected_output);
+	world.run_to("database_query", "/sc_database_query", "db_query_new");
+	inspect_database_stop(world, "q", false, false);
+	world.step_on("next", "/sc_database_query", "db_query_exec");
+	inspect_database_stop(world, "q", true, false);
+	world.step_on("next", "/sc_database_query", "db_query_row");
+	inspect_database_stop(world, "q", true, true);
+	world.step_on("next", "/sc_database_query", "db_query_after");
+	inspect_database_stop(world, "q", true, true);
+	check_database_row(world, "row");
+	world.step_on("next", "/sc_database_query", "db_query_close");
+	world.step_on("next", "/sc_database_query", "db_split_new");
+	inspect_database_stop(world, "q", true, false);
+	inspect_database_stop(world, "split_q", false, false);
+	world.step_on("next", "/sc_database_query", "db_split_exec");
+	inspect_database_stop(world, "split_q", true, false);
+	world.step_on("next", "/sc_database_query", "db_split_next");
+	inspect_database_stop(world, "split_q", true, true);
+	world.step_on("next", "/sc_database_query", "db_split_if");
+	world.step_on("next", "/sc_database_query", "db_split_row");
+	inspect_database_stop(world, "split_q", true, true);
+	world.step_on("next", "/sc_database_query", "db_split_after");
+	inspect_database_stop(world, "split_q", true, true);
+	check_database_row(world, "split_row");
+	world.resume_through("database_query");
+	assert_eq!(world.count(expected_output), before + 1, "output:\n{}", world.output);
+	assert_eq!(world.eval_global("1 + 1"), "2");
+	ok("stepping over /database/query");
+
+	let before = world.count(expected_output);
+	world.run_to("database_query", "/sc_database_query", "db_query_new");
+	inspect_database_stop(world, "q", false, false);
+	step_into_mark(world, "/sc_database_query", "db_query_exec");
+	inspect_database_stop(world, "q", true, false);
+	step_into_mark(world, "/sc_database_query", "db_query_row");
+	inspect_database_stop(world, "q", true, true);
+	step_into_mark(world, "/sc_database_query", "db_query_after");
+	inspect_database_stop(world, "q", true, true);
+	check_database_row(world, "row");
+	step_into_mark(world, "/sc_database_query", "db_query_close");
+	step_into_mark(world, "/sc_database_query", "db_split_new");
+	inspect_database_stop(world, "q", true, false);
+	inspect_database_stop(world, "split_q", false, false);
+	step_into_mark(world, "/sc_database_query", "db_split_exec");
+	inspect_database_stop(world, "split_q", true, false);
+	step_into_mark(world, "/sc_database_query", "db_split_next");
+	inspect_database_stop(world, "split_q", true, true);
+	step_into_mark(world, "/sc_database_query", "db_split_if");
+	step_into_mark(world, "/sc_database_query", "db_split_row");
+	inspect_database_stop(world, "split_q", true, true);
+	step_into_mark(world, "/sc_database_query", "db_split_after");
+	inspect_database_stop(world, "split_q", true, true);
+	check_database_row(world, "split_row");
+	world.resume_through("database_query");
+	assert_eq!(world.count(expected_output), before + 1, "output:\n{}", world.output);
+	assert_eq!(world.eval_global("2 + 2"), "4");
+	ok("stepping into /database/query");
+
+	let before = world.count(expected_output);
+	world.break_on(&[
+		"db_query_new",
+		"db_query_exec",
+		"db_query_row",
+		"db_query_after",
+		"db_split_new",
+		"db_split_exec",
+		"db_split_next",
+		"db_split_row",
+		"db_split_after"
+	]);
+	world.run("database_query");
+	for (mark, query_var, ready, executed) in [
+		("db_query_new", "q", false, false),
+		("db_query_exec", "q", true, false),
+		("db_query_row", "q", true, true),
+		("db_query_after", "q", true, true),
+		("db_split_new", "split_q", false, false),
+		("db_split_exec", "split_q", true, false),
+		("db_split_next", "split_q", true, true),
+		("db_split_row", "split_q", true, true),
+		("db_split_after", "split_q", true, true)
+	] {
+		world.stop_on("breakpoint", "/sc_database_query", mark);
+		inspect_database_stop(world, query_var, ready, executed);
+		if mark == "db_query_after" {
+			check_database_row(world, "row");
+		}
+		if mark == "db_split_after" {
+			check_database_row(world, "split_row");
+		}
+		if mark != "db_split_after" {
+			world.resume();
+		}
+	}
+	world.break_on(&[]);
+	world.resume_through("database_query");
+	assert_eq!(world.count(expected_output), before + 1, "output:\n{}", world.output);
+	assert_eq!(world.eval_global("3 + 3"), "6");
+	assert!(!world.output.contains("BUG:"), "BYOND complained:\n{}", world.output);
+	ok("continuing across /database/query breakpoints");
 }
 
 pub fn run() {
 	let mut world = World::start();
 	let version = byond_version(&mut world);
+	let build = byond_build(&mut world);
 
 	for (mark, value) in [("twin_1", "1"), ("twin_2", "2")] {
 		world.run_to("values", "/values", mark);
@@ -459,7 +661,65 @@ pub fn run() {
 	let inside = world.children(&variable("error"));
 	assert_eq!((value_of(&inside, "file"), value_of(&inside, "line")), ("\"file.dm\"", "3"));
 	assert_eq!(local("img"), "/image");
-	assert_eq!(value_of(&world.children(&variable("img")), "type"), "/image");
+	assert_eq!(local("drawn"), "/mutable_appearance");
+	assert_eq!(local("tasted"), "/image/tasted");
+	let image_vars_by_name = BUILDS_WITH_UNREADABLE_IMAGE_VARS.contains(&build);
+	for (image, kind) in [("img", "/image"), ("drawn", "/mutable_appearance")] {
+		let inside = world.children(&variable(image));
+		assert_eq!(value_of(&inside, "type"), kind);
+		assert_eq!(value_of(&inside, "alpha"), "255");
+		if image_vars_by_name {
+			assert_eq!(value_of(&inside, "pixloc"), IMAGE_VAR_UNREADABLE);
+		}
+	}
+	if image_vars_by_name {
+		assert_eq!(local("image_vars"), "/list {len = 60}");
+		let inside = world.children(&variable("image_vars"));
+		assert!(inside.iter().any(|(_, value)| value == "\"alpha\" = 255"), "{:?}", inside);
+		assert!(inside.iter().any(|(_, value)| value == IMAGE_VAR_UNREADABLE), "{:?}", inside);
+		let entries = variable("image_vars")["variablesReference"].clone();
+		assert!(cannot_set(&mut world, &entries, "[1]", "1").contains(IMAGE_VARS_BY_POSITION));
+		let watched = world.request("dataBreakpointInfo", json!({ "variablesReference": entries, "name": "[1]" }));
+		let set = world.request(
+			"setDataBreakpoints",
+			json!({ "breakpoints": [{ "dataId": watched["dataId"], "accessType": "write" }] })
+		);
+		assert!(
+			set["breakpoints"][0]["verified"] == false
+				&& set["breakpoints"][0]["message"]
+					.as_str()
+					.is_some_and(|why| why.contains(IMAGE_VARS_BY_POSITION)),
+			"{} {}",
+			watched,
+			set
+		);
+		world.request("setDataBreakpoints", json!({ "breakpoints": [] }));
+	}
+	assert_eq!(value_of(&world.children(&variable("tasted")), "flavour"), "\"sweet\"");
+	let tasted_vars = world.children(&variable("tasted_vars"));
+	assert_eq!(tasted_vars[0].1, "\"flavour\" = \"sweet\"", "{:?}", tasted_vars);
+	let frame = world.frame_id();
+	let offered = world.request("completions", json!({ "frameId": frame, "text": "img.render_", "column": 12 }));
+	let labels: Vec<&str> = offered["targets"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|t| t["label"].as_str().unwrap())
+		.collect();
+	assert!(labels.contains(&"render_source") && labels.contains(&"render_target"), "{:?}", labels);
+	assert_eq!(world.evaluate_in(&frame, "tasted.vars[1]", "hover")["result"], "\"flavour\"");
+	assert_eq!(world.evaluate_in(&frame, "tasted.vars[tasted.vars[1]]", "hover")["result"], "\"sweet\"");
+	assert_eq!(world.evaluate_in(&frame, "img.vars[\"alpha\"]", "hover")["result"], "255");
+	let indexed = world.request("completions", json!({ "frameId": frame, "text": "tasted.vars[1].", "column": 16 }));
+	assert_eq!(indexed["targets"].as_array().unwrap().len(), 0);
+	assert_eq!(world.eval("img.alpha"), "255");
+	assert_eq!(world.eval("drawn.alpha"), "255");
+	assert_eq!(world.eval("tasted.flavour"), "\"sweet\"");
+	assert_eq!(world.eval("img.vars[\"alpha\"]"), "255");
+	let img_ref = variable("img")["variablesReference"].clone();
+	assert_eq!(set(&mut world, &img_ref, "alpha", "128")["value"], "128");
+	assert_eq!(world.eval("img.alpha"), "128");
+	assert_eq!(set(&mut world, &img_ref, "alpha", "255")["value"], "255");
 	assert_eq!(local("appearance"), "appearance");
 	ok("matrix, regex and appearance variables");
 
@@ -496,7 +756,12 @@ pub fn run() {
 		let inside = world.children(&variable("this_proc"));
 		assert_eq!(value_of(&inside, "proc"), "/proc/values");
 		assert_eq!(value_of(&inside, "file"), "\"values.dm\"");
-		assert_eq!(local("filters"), "/list {len = 0}");
+		let filters = if build >= FIRST_BUILD_WITH_FILTERS_AS_LIST {
+			"/list {len = 0}"
+		} else {
+			"player.filters"
+		};
+		assert_eq!(local("filters"), filters);
 		ok("516 value types");
 	} else {
 		println!("(BYOND {} has no alists, vectors, pixlocs or callees to show)", version);
@@ -523,9 +788,10 @@ pub fn run() {
 	assert_eq!(value_of(&globals, "global_number"), "5");
 	assert_eq!(value_of(&globals, "global_list"), "/list {len = 3}");
 	assert_eq!(value_of(&globals, "early_global"), "5");
-	assert_eq!(value_of(&globals, "shared"), "9");
-	assert_eq!(value_of(&globals, "K"), "4");
-	ok("globals include statics and consts");
+	assert_eq!(value_of(&globals, "/datum/thing::shared"), "9");
+	assert_eq!(value_of(&globals, "/datum/thing::K"), "4");
+	assert!(!globals.iter().any(|(name, _)| name == "shared" || name == "K"), "{:?}", globals);
+	ok("globals include type statics and consts under their types");
 
 	assert!(!globals.iter().any(|(name, _)| name == "NORTH" || name == "MOB_LAYER"), "{:?}", globals);
 	let last = world.variable("Globals", "(BYOND built-ins)");
@@ -557,7 +823,12 @@ pub fn run() {
 	ok("updated locals after stepping and evaluation");
 
 	setting(&mut world, version);
+	let tasted_dels_before: u64 = world.eval("tasted_dels").parse().unwrap();
 	world.resume_through("values");
+	let tasted_dels_after: u64 = world.eval_global("tasted_dels").parse().unwrap();
+	assert_eq!(tasted_dels_after, tasted_dels_before + 1);
+	assert!(!world.output.contains("BUG:"), "BYOND complained:\n{}", world.output);
+	ok("image inspection does not leak images");
 
 	world.run_to("inside", "/datum/thing/inside", "inside_stop");
 	let arguments = world.scope_values("Arguments");
@@ -580,5 +851,282 @@ pub fn run() {
 
 	setting_in_a_caller(&mut world);
 	world.resume_through("inside");
+	database_query(&mut world);
+
+	duplicate_locals(&mut world);
+	duplicate_uninit_and_edges(&mut world);
+	duplicate_sleeping(&mut world);
+	duplicate_passive_reboot(&mut world);
+	world.end();
+
+	duplicate_reload_and_reboot();
+}
+
+fn check_agreed(world: &mut World, frame: &Value, name: &str, expected: &str) {
+	assert_eq!(world.local(name), expected, "variables view for {}", name);
+	assert_eq!(world.evaluate_in(frame, name, "hover")["result"], expected, "hover for {}", name);
+	assert_eq!(world.evaluate_in(frame, name, "repl")["result"], expected, "repl for {}", name);
+}
+
+fn duplicate_locals(world: &mut World) {
+	world.break_on(&[
+		"dup_loop_1",
+		"dup_loop_2",
+		"dup_switch_2",
+		"dup_nested",
+		"dup_outer_2",
+		"dup_catch",
+		"dup_after_catch",
+		"dup_spawn"
+	]);
+	world.run("duplicate_locals");
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_loop_1");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "i", "1");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_loop_1");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "i", "2");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_loop_2");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "i", "10");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_loop_2");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "i", "11");
+	world.resume();
+	ok("duplicate sibling loop locals across backward jumps");
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_switch_2");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "picked", "\"two\"");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_nested");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "outer_dup", "\"outer_1\"");
+	check_agreed(world, &frame, "inner_dup", "20");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_outer_2");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "outer_dup", "\"outer_2\"");
+	world.resume();
+	ok("duplicate locals in switch arms and nested siblings");
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_catch");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "err", "dup_boom");
+	assert_eq!(world.evaluate_in(&frame, "err.name", "hover")["result"], "\"dup_boom\"");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_after_catch");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "err", "dup_boom");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_locals", "dup_spawn");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "tag", "\"inside_spawn\"");
+	world.break_on(&[]);
+	world.resume_through("duplicate_locals");
+	ok("duplicate locals in catch parameters and spawn bodies");
+}
+
+fn duplicate_uninit_and_edges(world: &mut World) {
+	world.break_on(&["dup_after_use", "dup_uninit"]);
+	world.run("duplicate_uninit");
+
+	world.stop_on("breakpoint", "/sc_duplicate_uninit", "dup_after_use");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "slot", "\"first\"");
+	let locals_ref = world.scope(&frame, "Locals");
+	let set = world.request(
+		"setVariable",
+		json!({ "variablesReference": locals_ref, "name": "slot", "value": "\"edited_first\"" })
+	);
+	assert_eq!(set["value"], "\"edited_first\"");
+	check_agreed(world, &frame, "slot", "\"edited_first\"");
+
+	let info = world.request("dataBreakpointInfo", json!({ "variablesReference": locals_ref, "name": "slot" }));
+	let data_id = info["dataId"].as_str().unwrap().to_owned();
+	let watched = world.request("setDataBreakpoints", json!({ "breakpoints": [{ "dataId": data_id }] }));
+	assert_eq!(watched["breakpoints"][0]["verified"], true, "{}", watched);
+	world.resume();
+
+	world.stop_on("data breakpoint", "/sc_duplicate_uninit", "dup_after_watch");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "slot", "\"changed_first\"");
+	world.request("setDataBreakpoints", json!({ "breakpoints": [] }));
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_uninit", "dup_uninit");
+	let thread = world.thread;
+	let top = world.frames(thread)[0].clone();
+	let frame = top["id"].clone();
+	let reference = u128::from_str_radix(top["instructionPointerReference"].as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap();
+	let listing = world.request(
+		"disassemble",
+		json!({ "memoryReference": format!("0x{:020X}", reference & !0xFFFFu128), "instructionOffset": 0, "instructionCount": 1000 })
+	);
+	let instructions: Vec<&str> = listing["instructions"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|ins| ins["presentationHint"] != "invalid")
+		.filter_map(|ins| ins["instruction"].as_str())
+		.collect();
+	assert!(instructions.iter().any(|text| text.contains("local(2)")), "{:?}", instructions);
+	assert!(!instructions.iter().any(|text| text.contains("local(3)")), "{:?}", instructions);
+	check_agreed(world, &frame, "slot", "null");
+	world.break_on(&[]);
+	world.resume_through("duplicate_uninit");
+	ok("duplicate local after final use, assignment, data breakpoint, and operand-free uninitialized sibling");
+
+	world.break_on(&["dup_nocode_before", "dup_nocode_after"]);
+	world.run("duplicate_nocode_bp");
+
+	world.stop_on("breakpoint", "/sc_duplicate_nocode_bp", "dup_nocode_before");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "twin", "\"first\"");
+	let locals_ref = world.scope(&frame, "Locals");
+	let set = world.request(
+		"setVariable",
+		json!({ "variablesReference": locals_ref, "name": "twin", "value": "\"edited_before\"" })
+	);
+	assert_eq!(set["value"], "\"edited_before\"");
+	check_agreed(world, &frame, "twin", "\"edited_before\"");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_nocode_bp", "dup_nocode_after");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "twin", "\"second\"");
+	world.break_on(&[]);
+	world.resume_through("duplicate_nocode_bp");
+	ok("breakpoint on a no-code line before a duplicate declaration keeps the preceding local");
+
+	world.break_on(&["dup_multiline_cond", "dup_folded_uninit"]);
+	world.run("duplicate_folded_and_multiline");
+
+	world.stop_on("breakpoint", "/sc_duplicate_folded_and_multiline", "dup_multiline_cond");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "branch", "\"live_first\"");
+	world.resume();
+
+	world.stop_on("breakpoint", "/sc_duplicate_folded_and_multiline", "dup_folded_uninit");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "branch", "null");
+	world.break_on(&[]);
+	world.resume_through("duplicate_folded_and_multiline");
+	ok("constant-folded dead branches and multiline conditions preserve duplicate local scopes");
+}
+
+fn duplicate_sleeping(world: &mut World) {
+	world.run_to("duplicate_sleep", "/sc_duplicate_sleep", "dup_sleep_observe");
+	let threads = world.threads();
+	let sleeper = threads
+		.iter()
+		.find_map(|(id, name)| name.starts_with("/dup_sleeper  ").then_some(*id))
+		.unwrap_or_else(|| panic!("no sleeping /dup_sleeper in {:?}", threads));
+	let frame = world.frames(sleeper)[0]["id"].clone();
+	let locals = world.scope(&frame, "Locals");
+	let locals = named(&world.variables(&locals));
+	assert_eq!(value_of(&locals, "nap"), "\"first_nap\"", "{:?}", locals);
+	assert_eq!(world.evaluate_in(&frame, "nap", "hover")["result"], "\"first_nap\"");
+	assert_eq!(world.evaluate_in(&frame, "nap", "repl")["result"], "\"first_nap\"");
+	world.resume_through("duplicate_sleep");
+	ok("duplicate local in a sleeping frame at block end");
+}
+
+fn duplicate_passive_reboot(world: &mut World) {
+	let worlds = world.count("dap: world/New");
+	world.run("reboot");
+	world.wait_count("dap: world/New", worlds + 1);
+	world.run_to("duplicate_uninit", "/sc_duplicate_uninit", "dup_uninit");
+	let frame = world.frame_id();
+	check_agreed(world, &frame, "slot", "null");
+	world.resume_through("duplicate_uninit");
+	ok("duplicate locals survive reboot without hot reload");
+}
+
+fn duplicate_reload_and_reboot() {
+	let dir = super::reloading::copy_of_the_world("dup_locals");
+	let mut world = World::launch_in(dir.to_path_buf(), json!({ "hotReload": true }));
+	world.catch_runtimes(false);
+	world.configure();
+	world.wait_output("Hot reload active");
+
+	world.run_to("duplicate_reload", "/dup_reload_target", "dup_reload_old");
+	let frame = world.frame_id();
+	check_agreed(&mut world, &frame, "reordered", "\"old_first\"");
+
+	super::reloading::edit(
+		&mut world,
+		"stepping.dm",
+		"/proc/dup_reload_target(step_flag)\n\tvar/keep = 0\n\tif (step_flag)\n\t\tvar/reordered = \"old_first\"\n\t\tkeep += 1 // \
+		 @dup_reload_old\n\tif (step_flag)\n\t\tvar/reordered = \"old_second\"\n\t\tkeep += 1 // @dup_reload_second",
+		"/proc/dup_reload_target(step_flag)\n\tvar/added_first = \"new_lead\"\n\tvar/keep = 0\n\tif (step_flag)\n\t\tvar/reordered = \
+		 \"new_first\"\n\t\tkeep += 1 // @dup_reload_old\n\tif (step_flag)\n\t\tvar/reordered = \"new_second\"\n\t\tkeep += 1 // @dup_reload_second"
+	);
+	let frame = world.frame_id();
+	check_agreed(&mut world, &frame, "reordered", "\"old_first\"");
+	world.resume_through("duplicate_reload");
+	ok("paused old invocation keeps its duplicate local scopes across reload");
+
+	world.run_to("duplicate_reload", "/dup_reload_target", "dup_reload_second");
+	let frame = world.frame_id();
+	check_agreed(&mut world, &frame, "reordered", "\"new_second\"");
+	check_agreed(&mut world, &frame, "added_first", "\"new_lead\"");
+	world.resume_through("duplicate_reload");
+
+	let worlds = world.count("dap: world/New");
+	let restarts = world.output.matches("Reconnected to the world").count();
+	world.run("reboot");
+	world.wait_count("dap: world/New", worlds + 1);
+	world.wait_until("reloaded after reboot", |output| {
+		output.matches("Reconnected to the world").count() > restarts
+			&& output
+				.rsplit("Reconnected to the world")
+				.next()
+				.is_some_and(|after| after.lines().any(|line| line.starts_with("Hot reload: ") && line.ends_with(" ms")))
+	});
+
+	world.run_to("duplicate_reload", "/dup_reload_target", "dup_reload_second");
+	let frame = world.frame_id();
+	check_agreed(&mut world, &frame, "reordered", "\"new_second\"");
+	check_agreed(&mut world, &frame, "added_first", "\"new_lead\"");
+	world.resume_through("duplicate_reload");
+	ok("reloaded duplicate local scopes survive reboot");
+
+	world.run("duplicate_removed_start");
+	world.wait_output("dap: dup removed ready");
+	super::reloading::edit(
+		&mut world,
+		"stepping.dm",
+		"/proc/dup_removed_target()\n\tvar/cond = 1\n\tif (cond)\n\t\tvar/slot = \"first\"\n\t\tworld.log << \"dap: dup removed first \
+		 [slot]\"\n\tif (cond)\n\t\tvar/slot\n\t\tworld.log << \"dap: dup removed ready\"\n\t\tsleep(100)\n\t\tworld.log << \"dap: dup removed \
+		 woke\"\n\n/proc/sc_duplicate_removed_start()\n\tspawn (0)\n\t\tdup_removed_target()",
+		"/proc/sc_duplicate_removed_start()\n\treturn 0"
+	);
+	world.run_to("duplicate_removed_observe", "/sc_duplicate_removed_observe", "dup_removed_observe");
+	let threads = world.threads();
+	let removed = threads
+		.iter()
+		.find_map(|(id, name)| name.starts_with("/dup_removed_target  ").then_some(*id))
+		.unwrap_or_else(|| panic!("no sleeping /dup_removed_target in {:?}", threads));
+	let frame = world.frames(removed)[0]["id"].clone();
+	let locals = world.scope(&frame, "Locals");
+	let locals = named(&world.variables(&locals));
+	assert_eq!(value_of(&locals, "slot"), "null", "{:?}", locals);
+	assert_eq!(world.evaluate_in(&frame, "slot", "hover")["result"], "null");
+	assert_eq!(world.evaluate_in(&frame, "slot", "repl")["result"], "null");
+	world.resume_through("duplicate_removed_observe");
+	ok("sleeping frame in a removed proc keeps its duplicate local scopes");
+
 	world.end();
 }

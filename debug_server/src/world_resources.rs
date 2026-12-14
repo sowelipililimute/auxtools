@@ -60,19 +60,10 @@ pub fn built_file(file: &Path) -> bool {
 fn read_names() -> Option<Vec<String>> {
 	let data = std::fs::read(world_dmb()?.with_extension("rsc")).ok()?;
 	let mut names = vec![];
-	let mut at = 0;
-	while at + 5 <= data.len() {
-		let length = u32::from_le_bytes(data[at..at + 4].try_into().ok()?) as usize;
-		let record = &data[at + 4..(at + 5 + length).min(data.len())];
-		at += 5 + length;
-		if record.len() < 19 || record[0] == 0 {
-			continue;
-		}
-		if let Some(end) = record[18..].iter().position(|&b| b == 0) {
-			let name = String::from_utf8_lossy(&record[18..18 + end]).replace('\\', "/");
-			if !name.is_empty() && !names.contains(&name) {
-				names.push(name);
-			}
+	for entry in auxtools_dm::rsc::names(&data) {
+		let name = entry.name.replace('\\', "/");
+		if !names.contains(&name) {
+			names.push(name);
 		}
 	}
 	Some(names)

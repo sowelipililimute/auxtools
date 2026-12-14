@@ -1,5 +1,4 @@
-use auxtools::appearance_tables;
-use dmasm::assembler::AssembleEnv as _;
+use auxtools::internals::appearance_tables;
 
 use auxtools_protocol::{HotReloadResource, ReloadedResource};
 
@@ -21,11 +20,11 @@ pub fn prepare(resources: &[HotReloadResource]) -> Result<Vec<Prepared>, Vec<Str
 	if resources.is_empty() {
 		return Ok(vec![]);
 	}
-	appearance_tables::check().map_err(|e| vec![e])?;
+	unsafe { appearance_tables::check() }.map_err(|e| vec![e])?;
 	let mut prepared = vec![];
 	let mut errors = vec![];
 	for resource in resources {
-		match AssembleEnv.get_resource_index(&resource.path) {
+		match AssembleEnv::resource_index(&resource.path) {
 			Some(id) => prepared.push(Prepared {
 				path: resource.path.clone(),
 				id,
@@ -59,7 +58,7 @@ pub fn apply(prepared: &[Prepared]) -> Result<Applied, String> {
 		.iter()
 		.flat_map(|resource| resource.replaces.iter().map(|&old| (old, resource.id)))
 		.collect();
-	let repointed = appearance_tables::repoint(&mappings)?;
+	let repointed = unsafe { appearance_tables::repoint(&mappings) }?;
 	let reloaded = prepared
 		.iter()
 		.map(|resource| ReloadedResource {
@@ -80,5 +79,5 @@ pub fn apply(prepared: &[Prepared]) -> Result<Applied, String> {
 }
 
 pub fn resend(appearances: &[u32]) -> Result<usize, String> {
-	appearance_tables::resend(appearances)
+	unsafe { appearance_tables::resend(appearances) }
 }

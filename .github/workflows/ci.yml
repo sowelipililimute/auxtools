@@ -11,6 +11,11 @@ on:
         description: Release version (its tag must be in release.bundle)
         required: true
         type: string
+      prerelease:
+        description: Package the VS Code extension as a pre-release
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,15 +34,18 @@ env:
 jobs:
   format:
     name: Check formatting
-    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'willox' || github.repository_owner == 'auxtools'
+    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'auxtools'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify Rust version in rust-toolchain.toml
+      - name: Verify Rust version in rust-toolchain.toml and release.yml
         run: |
           [ "$RUSTUP_TOOLCHAIN" = "$RUST_VERSION" ] && grep -qxF "channel = \"$RUST_VERSION\"" rust-toolchain.toml || { echo "::error::RUSTUP_TOOLCHAIN or rust-toolchain.toml doesn't name Rust $RUST_VERSION"; exit 1; }
+          for name in RUST_VERSION RUSTUP_TOOLCHAIN; do
+            grep -qxF "      $name: $RUST_VERSION" .github/workflows/release.yml || { echo "::error::release.yml's $name isn't Rust $RUST_VERSION"; exit 1; }
+          done
 
       - name: Install rustfmt
         run: rustup toolchain install "$RUSTFMT_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
@@ -47,7 +55,7 @@ jobs:
 
   design-notes:
     name: Check design notes
-    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'willox' || github.repository_owner == 'auxtools'
+    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'auxtools'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -58,22 +66,22 @@ jobs:
 
   clippy:
     name: Lint with Clippy
-    if: (github.event_name == 'workflow_dispatch' || github.repository_owner == 'willox' || github.repository_owner == 'auxtools') && !inputs.version
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    if: (github.event_name == 'workflow_dispatch' || github.repository_owner == 'auxtools') && !inputs.version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     env:
-      TARGET: i686-unknown-linux-gnu
+      MSVC_SDK: ${{ github.workspace }}/.msvc-sdk
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install 32-bit compilers
+      - name: Install 32-bit compilers and LLVM tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-multilib g++-multilib
+          sudo apt-get install -y --no-install-recommends gcc-multilib g++-multilib clang lld llvm
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target "$TARGET" --no-self-update
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target i686-unknown-linux-gnu --target i686-pc-windows-msvc --no-self-update
           rustup default "$RUST_VERSION"
 
       - name: Restore Cargo crate cache
@@ -86,12 +94,31 @@ jobs:
           key: crates-linux-${{ hashFiles('Cargo.lock') }}
           restore-keys: crates-linux-
 
-      - name: Run Clippy
-        run: ci/clippy.sh --locked --target "$TARGET" --workspace
+      - name: Run Clippy for Linux
+        id: linux
+        run: cargo clippy --locked --target i686-unknown-linux-gnu --workspace --all-targets --all-features -- -D warnings
+
+      - name: Restore Windows SDK
+        if: ${{ !cancelled() && steps.linux.outcome != 'skipped' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .msvc-sdk
+          key: msvc-sdk-${{ hashFiles('ci/msvc/fetch-sdk.sh') }}
+
+      - name: Fetch Windows SDK
+        id: sdk
+        if: ${{ !cancelled() && steps.linux.outcome != 'skipped' }}
+        run: ci/msvc/fetch-sdk.sh "$MSVC_SDK"
+
+      - name: Run Clippy for Windows
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        run: |
+          . ci/msvc/env.sh
+          cargo clippy --locked --target i686-pc-windows-msvc --workspace --all-targets --all-features -- -D warnings
 
   minimum-rust:
     name: Build with Rust ${{ matrix.rust }}
-    if: (github.event_name == 'workflow_dispatch' || github.repository_owner == 'willox' || github.repository_owner == 'auxtools') && !inputs.version
+    if: (github.event_name == 'workflow_dispatch' || github.repository_owner == 'auxtools') && !inputs.version
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     strategy:
@@ -139,9 +166,51 @@ jobs:
       - name: Build
         run: cargo build --locked --target "$TARGET" $PACKAGES
 
+  crates:
+    name: Check crate packaging
+    if: (github.event_name == 'workflow_dispatch' || github.repository_owner == 'auxtools') && !inputs.version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TARGET: i686-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install 32-bit compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib g++-multilib
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target i686-unknown-linux-gnu --target i686-pc-windows-msvc --no-self-update
+          rustup default "$RUST_VERSION"
+
+      - name: Restore Cargo crate cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: crates-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: crates-linux-
+
+      - name: Dry-run publishing auxtools-impl and auxtools
+        run: cargo publish --dry-run --locked --target "$TARGET" -p auxtools-impl -p auxtools
+
+      - name: Build documentation as docs.rs does
+        env:
+          DOCS_RS: 1
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          for target in i686-unknown-linux-gnu i686-pc-windows-msvc; do
+            cargo doc --locked --no-deps --target "$target" -p auxtools -p auxtools-impl
+          done
+
   build-linux:
     name: Build for Linux
-    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'willox' || github.repository_owner == 'auxtools'
+    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'auxtools'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
@@ -215,7 +284,7 @@ jobs:
         run: cargo build --release --locked --target "$TARGET" --workspace
 
       - name: Build recipe checker
-        run: cargo build --release --locked --target "$TARGET" -p auxtools --example check_recipes
+        run: cargo build --release --locked --target "$TARGET" -p auxtools --features internals --example check_recipes
 
       - name: Build DreamMaker comparison tool
         run: cargo build --release --locked --target "$TARGET" -p dmasm-compiler --example compare_dreammaker
@@ -230,6 +299,7 @@ jobs:
           node editors/vscode/buildflags.test.js
           node editors/vscode/report.test.js
           node editors/vscode/messages.test.js
+          node editors/vscode/requests.test.js
           python3 editors/vscode/package.py --out "$RUNNER_TEMP/auxtools.vsix"
           python3 -m zipfile -e "$RUNNER_TEMP/auxtools.vsix" "$RUNNER_TEMP/vsix"
           node editors/vscode/package.test.js "$RUNNER_TEMP/vsix"
@@ -281,7 +351,7 @@ jobs:
 
   build-windows:
     name: Build for Windows
-    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'willox' || github.repository_owner == 'auxtools'
+    if: github.event_name == 'workflow_dispatch' || github.repository_owner == 'auxtools'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
@@ -370,7 +440,7 @@ jobs:
       - name: Build recipe checker
         run: |
           . ci/msvc/env.sh
-          cargo build --release --locked --target "$TARGET" -p auxtools --example check_recipes
+          cargo build --release --locked --target "$TARGET" -p auxtools --features internals --example check_recipes
 
       - name: Build unit tests
         run: |
@@ -465,8 +535,13 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           RELEASE: ${{ inputs.version }}
+          EXPECTED_WINE_VERSION: wine-11.0*
         run: |
-          git archive --format=tar.gz -o "$RUNNER_TEMP/source.tar.gz" HEAD
+          git archive --format=tar -o "$RUNNER_TEMP/source.tar" HEAD
+          mkdir -p "$RUNNER_TEMP/wine-version/ci"
+          printf '%s\n' "$EXPECTED_WINE_VERSION" >"$RUNNER_TEMP/wine-version/ci/expected-wine-version.txt"
+          tar -rf "$RUNNER_TEMP/source.tar" -C "$RUNNER_TEMP/wine-version" ci/expected-wine-version.txt
+          gzip -c "$RUNNER_TEMP/source.tar" >"$RUNNER_TEMP/source.tar.gz"
           COMMIT=$(git rev-parse HEAD)
           export COMMIT
           if [ -n "$RELEASE" ]; then
@@ -480,18 +555,33 @@ jobs:
   test-windows:
     name: Test on Windows
     needs: build-windows
-    if: inputs.version
     runs-on: windows-2022
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        byond: ["515.1637", "515.1644", "515.1647", "516.1652", "516.1657", "516.1659", "516.1670", "516.1674", "516.1685", "516.1689"]
+        byond: ${{ fromJSON(inputs.version && '["515.1637", "515.1644", "515.1647", "516.1652", "516.1657", "516.1659", "516.1670", "516.1674", "516.1685", "516.1689"]' || '["516.1689"]') }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download release commits
+        if: inputs.version
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release.bundle
+          path: ${{ runner.temp }}
+
+      - name: Check out release commit
+        if: inputs.version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bundle=$(cygpath -u "$RUNNER_TEMP")/release.bundle
+          git fetch --no-tags "$bundle" "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          git checkout --detach "v$VERSION"
 
       - name: Download Windows bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -500,6 +590,7 @@ jobs:
           path: bundle
 
       - name: Restore BYOND
+        if: ${{ !inputs.version }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .byond
@@ -515,6 +606,14 @@ jobs:
 
       - name: Check registry patterns
         run: programs/check_recipes.exe windows "${{ matrix.byond }}" .byond/byond/bin/byondcore.dll
+
+      - name: Turn on full page heap for DreamDaemon
+        shell: pwsh
+        run: |
+          foreach ($view in @("64", "32")) {
+            reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\dd.exe" /v GlobalFlag /t REG_DWORD /d 0x02000000 /f /reg:$view
+            reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\dd.exe" /v PageHeapFlags /t REG_DWORD /d 0x3 /f /reg:$view
+          }
 
       - name: Run tests
         run: ci/run-tests.sh programs .byond/byond
@@ -555,6 +654,8 @@ jobs:
           path: bundle
 
       - name: Package extension
+        env:
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           mkdir -p target/i686-unknown-linux-gnu/release target/i686-pc-windows-msvc/release
           tar -xf bundle/bundle-linux.tar -C target/i686-unknown-linux-gnu/release --strip-components=1 released/libdebug_server.so
@@ -562,13 +663,25 @@ jobs:
           tar -xf bundle/bundle-windows.tar -C target/i686-pc-windows-msvc/release --strip-components=1 released/debug_server.dll
           tar -xf bundle/bundle-windows.tar -C target/i686-pc-windows-msvc/release auxtools.exe
           if grep -q 'asked for with #panic' target/i686-unknown-linux-gnu/release/libdebug_server.so target/i686-pc-windows-msvc/release/debug_server.dll; then echo "a debug library has the tests' console commands"; exit 1; fi
-          python3 editors/vscode/package.py | tee packed.txt
+          flags=()
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--pre-release)
+          fi
+          python3 editors/vscode/package.py "${flags[@]}" | tee packed.txt
           grep -q "(2 platforms)" packed.txt
 
       - name: Verify extension package
         run: |
           python3 -m zipfile -e auxtools-*.vsix "$RUNNER_TEMP/vsix"
           node editors/vscode/package.test.js "$RUNNER_TEMP/vsix"
+
+      - name: Check pre-release packaging
+        if: ${{ !inputs.version }}
+        run: |
+          manifest() { python3 -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("extension.vsixmanifest").decode())' "$1"; }
+          python3 editors/vscode/package.py --pre-release --out "$RUNNER_TEMP/pre-release.vsix"
+          manifest "$RUNNER_TEMP/pre-release.vsix" | grep -q 'Id="Microsoft.VisualStudio.Code.PreRelease" Value="true"' || { echo "::error::package.py --pre-release did not mark the package as a pre-release"; exit 1; }
+          if manifest auxtools-*.vsix | grep -q 'Microsoft.VisualStudio.Code.PreRelease'; then echo "::error::the release package is marked as a pre-release"; exit 1; fi
 
       - name: Upload extension
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

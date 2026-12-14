@@ -21,14 +21,11 @@ pub(super) fn emit(
         }
     }
     let logic = super::fold::is_logic(&condition);
-    let condition = compiler.emit_expr(condition)?;
-    compiler.emit_move_to_stack(condition)?;
-    if !logic {
-        if let Some(crate::Node::Instruction(Instruction::GetFlag, _)) = compiler.nodes.last() {
-            compiler.nodes.pop();
-            return emit_branches(compiler, lhs, rhs);
-        }
+    let condition = compiler.emit_expr_or_flag(condition)?;
+    if !logic && matches!(condition, EvalKind::Flag { .. }) {
+        return emit_branches(compiler, lhs, rhs);
     }
+    compiler.emit_move_to_stack(condition)?;
 
     let label_rhs = format!("LAB_RHS_{:0>4X}", compiler.label_count);
     let label_end = format!("LAB_END_{:0>4X}", compiler.label_count);

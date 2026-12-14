@@ -74,7 +74,7 @@ pub fn frame(frame: &StackFrame) -> Value {
 		"proc": proc_name(&frame.instruction.proc),
 		"file": frame.file,
 		"line": frame.line,
-		"offset": frame.instruction.offset,
+		"offset": frame.instruction.offset_words,
 		"old_code": frame.old_code
 	})
 }
@@ -215,5 +215,25 @@ mod tests {
 			text: "/proc/x".to_owned()
 		};
 		assert_eq!(value(&other), json!({ "kind": "proc", "text": "/proc/x" }));
+	}
+
+	#[test]
+	fn a_frame_keeps_its_external_offset_key() {
+		let shown = super::frame(&auxtools_protocol::StackFrame {
+			id: 1,
+			instruction: auxtools_protocol::InstructionRef {
+				proc: auxtools_protocol::ProcRef {
+					path: "/proc/x".to_owned(),
+					override_id: 0
+				},
+				offset_words: 12
+			},
+			line: Some(4),
+			file: Some("x.dm".to_owned()),
+			old_code: false,
+			code: auxtools_protocol::CodeRef { proc: 1, old: 0 }
+		});
+		assert_eq!(shown["offset"], 12);
+		assert!(shown.get("offset_words").is_none());
 	}
 }

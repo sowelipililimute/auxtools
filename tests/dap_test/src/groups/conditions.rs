@@ -55,12 +55,15 @@ pub fn run() {
 	}
 	let (_, line) = world.marks.place("leaf_1");
 	let said = format!(
-		"Breakpoint at stepping.dm:{}: condition `x.len > 3` failed: runtime error: Cannot read 3.len. Hits where the condition fails are skipped. \
-		 This message is shown once.",
+		"Breakpoint at stepping.dm:{}: condition `x.len > 3` failed: runtime error: Cannot read 3.len. Hits where the condition fails are skipped.",
 		line
 	);
 	assert_eq!(world.count(&said), 1, "expected exactly one diagnostic matching {:?}", said);
-	assert_eq!(world.count("This message is shown once."), 1, "diagnostic was reported more than once");
+	assert_eq!(
+		world.count("Hits where the condition fails are skipped."),
+		1,
+		"diagnostic was reported more than once"
+	);
 	ok("condition runtime errors reported once");
 
 	world.break_if(&[("leaf_1", "x == 8 || x.len")]);
@@ -74,27 +77,71 @@ pub fn run() {
 	assert_eq!(world.count(failed), 2);
 	ok("conditions that fail on some hits");
 
-	let set = world.try_break_if(&[("leaf_1", "x =="), ("leaf_2", "y == 4"), ("middle_3", "nowhere_at_all == 1")]);
+	let set = world.try_break_if(&[
+		("leaf_1", "x =="),
+		("leaf_2", "y == 4"),
+		("middle_3", "nowhere_at_all == 1"),
+		("leaf_1", "missing_proc() == 1"),
+		("leaf_1", "name == \"thing\"")
+	]);
 	assert_eq!(set[0]["verified"], false, "{}", set[0]);
 	let why = set[0]["message"].as_str().unwrap();
 	assert!(why.starts_with("condition failed to compile: parse error: "), "{}", why);
-	assert_eq!((&set[1]["verified"], &set[2]["verified"]), (&json!(true), &json!(true)));
+	assert_eq!(set[1]["verified"], true, "{}", set[1]);
+	assert_eq!(set[2]["verified"], false, "{}", set[2]);
+	assert_eq!(
+		set[2]["message"].as_str().unwrap(),
+		"condition failed to compile: undefined variable: nowhere_at_all"
+	);
+	assert_eq!(set[3]["verified"], false, "{}", set[3]);
+	assert_eq!(
+		set[3]["message"].as_str().unwrap(),
+		"condition failed to compile: proc not found: /proc/missing_proc"
+	);
+	assert_eq!(set[4]["verified"], false, "{}", set[4]);
+	assert_eq!(
+		set[4]["message"].as_str().unwrap(),
+		"condition failed to compile: undefined variable: name"
+	);
 	world.run("middle");
 	world.stop_on("breakpoint", "/leaf", "leaf_2");
 	world.resume_through("middle");
-	let undefined = format!("{}undefined variable: nowhere_at_all", failed);
-	world.wait_count(&undefined, 1);
-	assert_eq!(world.count(&undefined), 1);
+	assert_eq!(world.count(&format!("{}undefined variable: nowhere_at_all", failed)), 0);
+
+	let set = world.try_break_if(&[
+		("bump_1", "type == /datum/thing/sub"),
+		("bump_1", "sub_only == 7"),
+		("bump_1", "sub_ping() == 7"),
+		("bump_1", "size == 0")
+	]);
+	assert_eq!(set[0]["verified"], true, "{}", set[0]);
+	assert_eq!(set[1]["verified"], true, "{}", set[1]);
+	assert_eq!(set[2]["verified"], true, "{}", set[2]);
+	assert_eq!(set[3]["verified"], false, "{}", set[3]);
+	assert_eq!(
+		set[3]["message"].as_str().unwrap(),
+		"condition failed to compile: undefined variable: size"
+	);
+
 	let set = world.request(
 		"setFunctionBreakpoints",
-		json!({ "breakpoints": [{ "name": "/proc/leaf", "condition": "x x" }, { "name": "/proc/middle" }] })
+		json!({ "breakpoints": [
+			{ "name": "/proc/leaf", "condition": "x x" },
+			{ "name": "/proc/leaf", "condition": "nowhere_at_all == 1" },
+			{ "name": "/proc/middle" }
+		] })
 	);
 	assert_eq!(set["breakpoints"][0]["verified"], false);
 	assert!(set["breakpoints"][0]["message"]
 		.as_str()
 		.unwrap()
 		.starts_with("condition failed to compile: "));
-	assert_eq!(set["breakpoints"][1]["verified"], true);
+	assert_eq!(set["breakpoints"][1]["verified"], false);
+	assert_eq!(
+		set["breakpoints"][1]["message"].as_str().unwrap(),
+		"condition failed to compile: undefined variable: nowhere_at_all"
+	);
+	assert_eq!(set["breakpoints"][2]["verified"], true);
 	world.function_breakpoints(&[]);
 	ok("condition compile errors at installation");
 
@@ -107,6 +154,14 @@ pub fn run() {
 	ok("removing a condition");
 
 	hit_counts(&mut world);
+
+	world.exception_filters(&["runtimes", "evalRuntimes"], &[]);
+	world.break_if(&[("leaf_1", "x.len > 3")]);
+	world.run_through("middle");
+	assert!(!world.has_event("stopped"), "condition runtime error paused on evalRuntimes");
+	world.exception_filters(&["runtimes"], &[]);
+	world.break_on(&[]);
+	ok("condition errors do not pause on evalRuntimes");
 	world.end();
 }
 

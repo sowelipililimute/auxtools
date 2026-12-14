@@ -36,7 +36,7 @@ pub fn run() {
 		.strip_prefix("0x")
 		.unwrap_or_else(|| panic!("the top frame's instruction is {}", reference));
 	assert!(
-		hex.len() == 16 && u64::from_str_radix(hex, 16).is_ok(),
+		hex.len() == 20 && u128::from_str_radix(hex, 16).is_ok(),
 		"the top frame's instruction is {}",
 		reference
 	);

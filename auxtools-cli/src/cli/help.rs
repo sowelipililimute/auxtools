@@ -15,20 +15,16 @@ pub struct Page {
 }
 
 const STEP_SECTIONS: &str = "Behavior:
-  Requires a paused world. Resumes execution and waits until the world pauses
-  again or the step completes. If the step pauses the world, it stays paused
-  after this command exits. If the last frame returns, execution continues.
+  Resumes execution and waits until the world pauses again or the step
+  completes. If the step pauses the world, it stays paused after this command
+  exits. Use continue to resume, or pass --hold-max to resume automatically.
 
-  On timeout, this command stops waiting and exits with code 2 without
-  pausing or resuming the world. A timeout does not mean the step completed.
+  On a timeout (exit code 2), the step stays armed and can pause the world
+  later if another client (such as an editor or the launcher) is connected.
 
 Output:
   Reports the execution fields of status: pid, paused, reason, message,
-  caught, changes, stack, and instruction (populated only when stepping by
-  instruction).
-
-  On timeout, prints the last state the world reported if it answers within
-  2 seconds. An absent pause does not guarantee the world is running.
+  caught, changes, stack, and instruction.
 
 Exit codes:
   0  The world paused, or the step completed.
@@ -50,18 +46,13 @@ ARGS  Arguments for the BYOND host program, replacing the defaults
   Press Ctrl+C once for a graceful shutdown, or twice to terminate the
   process.
 
-  The launcher neither builds the .dmb nor pauses execution, and other
-  auxtools commands or editors can attach while it runs. Use 'auxtools reboot'
-  to load a rebuilt .dmb.
+  Other auxtools commands and editors can attach while the world runs. Use
+  'auxtools reboot' to load a rebuilt .dmb.
 
-  If the debug library cannot start (for example, on an unsupported BYOND
-  build), the launcher reports the reason and the world continues running
-  without debugging until you stop it.
-
-  With --lcov or --cobertura, records line coverage from the world's first
-  line until it exits, combining reboots into one report written on exit.
-  The world must be compiled with debug information (#define DEBUG). If the
-  world crashes or is terminated instead of shutting down, no report is
+  With --lcov or --cobertura, records line and branch coverage from the
+  world's first line until it exits, combining reboots into one report written
+  on exit. The world must be compiled with debug information (#define DEBUG).
+  If the world crashes or is terminated instead of shutting down, no report is
   written, and the launcher exits with code 1 if the world's exit code was 0.
 
 Output:
@@ -72,8 +63,7 @@ Output:
 Exit codes:
   0  Detached world started, or foreground world exited with code 0.
   1  Launch failed.
-  2  Detached startup did not complete within 120 seconds, so the world was
-     stopped.
+  2  Detached startup timed out and the world was stopped.
   4  Foreground world exited with a nonzero code or was terminated."
 	},
 	Page {
@@ -83,18 +73,10 @@ Exit codes:
 		usage: "auxtools list [--json]",
 		arguments: "",
 		sections: "Output:
-  Text output prints a table of worlds, followed by any startup error lines.
-  JSON output is an array of world records containing pid, program, dmb, args,
-  cwd, protocol, compatible, responsive, and unavailable (empty if none are
-  found).
-
-  compatible is false when a world uses a different debug protocol. Attach
-  using an auxtools CLI with the same protocol. Incompatible worlds are not
-  queried, so their responsive field is null.
-
-  responsive is false when a world does not answer within 5 seconds, leaving
-  dmb, args, and cwd unknown. unavailable holds the reason the debug library
-  could not start, or null. Such worlds can only be stopped."
+  Text output prints a table of worlds. JSON output is an array of world
+  records containing pid, program, dmb, args, cwd, protocol, compatible,
+  responsive, and unavailable (the reason the debug library could not start,
+  or null)."
 	},
 	Page {
 		path: &["status"],
@@ -103,22 +85,11 @@ Exit codes:
 		usage: "auxtools [--pid PID] status [--json]",
 		arguments: "",
 		sections: "Output:
-  Shows the execution state, pause details (including up to 20 stack frames)
-  when paused, uptime, world.time, load count, and the latest hot reload
-  result.
-
   JSON contains pid, paused, reason, message, caught, changes, stack,
-  instruction, uptime_ms, world_time, loads, and last_reload. uptime_ms is the
-  time since the latest world load, world_time is in deciseconds, loads counts
-  world loads in this process (1 initially, plus 1 per reboot), and
-  last_reload is a reload journal entry or null.
+  instruction, uptime_ms, world_time, loads, and last_reload.
 
   When paused, reason is \"breakpoint\", \"step\", \"pause\", \"runtime\", or
-  \"change\". A runtime error sets message and caught. A data breakpoint sets
-  changes (entries with name, old, and new). instruction is always null here
-  (it is set only by step-over --instruction and step-in --instruction).
-  Inapplicable fields are null, or empty arrays for changes and stack. A
-  running world reports paused=false with no pause details."
+  \"change\". A data breakpoint sets changes (entries with name, old, and new)."
 	},
 	Page {
 		path: &["stop"],
@@ -128,22 +99,10 @@ Exit codes:
 		arguments: "",
 		sections: "Behavior:
   Calls world.Del(), which also shuts down the launcher if the world was
-  started by launch. If world.Del() returns without ending the world, the
-  debug server still shuts down. In a launched world, an uncaught runtime
-  error in world.Del() leaves the debug server running and stop reports the
-  failure.
-
-  Pass --kill to terminate the process if --timeout expires or world.Del()
-  fails with a runtime error. You can also retry with --kill as long as the
-  debug server remains reachable.
-
-  If the debug library could not start, world.Del() cannot run, so stop
-  terminates the process immediately even without --kill. After termination,
-  the process must exit within --kill-timeout (5 seconds by default).
+  started by launch.
 
 Output:
-  JSON contains pid, stopped, and killed (true when the process was forcibly
-  terminated).
+  JSON contains pid, stopped, and killed.
 
 Exit codes:
   0  World process exited.
@@ -158,13 +117,8 @@ Exit codes:
 		usage: "auxtools [--pid PID] reboot [--timeout SECONDS] [--json]",
 		arguments: "",
 		sections: "Behavior:
-  Calls world.Reboot() to reload the .dmb, closing existing debug connections.
-  In a world started by launch with hot reload, the launcher restores active
-  reloads at startup. Reloads that need a resource absent from the build wait
-  until world/New along with any later queued reloads.
-
-  Returns once the new world starts running. To wait for a reboot without
-  triggering one, use wait reboot.
+  Calls world.Reboot() to reload the .dmb. In a world started by launch with
+  hot reload, the launcher restores active reloads at startup.
 
 Output:
   JSON contains pid and rebooted.
@@ -182,18 +136,11 @@ Exit codes:
 		usage: "auxtools [--pid PID] reconnect [--timeout SECONDS] [--json]",
 		arguments: "",
 		sections: "Behavior:
-  Hot reload sends an updated .dmf skin or client script only when clients log
-  in, so already-connected clients keep the previous version. This command
-  asks each connected client to reconnect (equivalent to DreamSeeker's
-  .reconnect), causing each client to log out and back in.
-
-  When DreamSeeker hosts the world, its window cannot reconnect without
-  restarting the world, so this command reboots the world instead and waits
-  for it to start running.
+  Asks each connected client to reconnect (equivalent to DreamSeeker's
+  .reconnect). When DreamSeeker hosts the world, reboots the world instead.
 
 Output:
-  JSON contains pid and either reconnected (the number of clients asked to
-  reconnect) or rebooted (when DreamSeeker hosts the world).
+  JSON contains pid and either reconnected or rebooted.
 
 Exit codes:
   0  Clients were asked to reconnect, or the world rebooted and started.
@@ -210,14 +157,7 @@ Exit codes:
 		sections: "Behavior:
   Shows all categories by default, or only the categories selected by flags.
   Entries appear oldest first, with entry numbers continuing across reboots.
-  The journal retains only the latest 4,000 entries.
-
-  --follow reconnects automatically across reboots and exits with code 0 when
-  the world exits. Runtime errors are recorded without pausing execution.
-
-  World output is captured only for worlds started by the launcher using
-  dreamdaemon (dd.exe on Windows), because dreamseeker and dreamdaemon-gui do
-  not pass their output to the launcher.
+  --follow reconnects automatically across reboots.
 
 Output:
   Each JSON Lines entry contains number, time (Unix milliseconds), world_time
@@ -235,10 +175,7 @@ Exit codes:
 		summary: "Show stack frames for a paused world, innermost first.",
 		usage: "auxtools [--pid PID] stack [--all] [--json]",
 		arguments: "",
-		sections: "Behavior:
-  Requires a paused world.
-
-Output:
+		sections: "Output:
   JSON is an array of frames, each with proc, file, line, offset, and
   old_code. With --all, JSON is an array of stacks, each with id, name,
   sleeping, and frames."
@@ -249,16 +186,9 @@ Output:
 		summary: "Show arguments and local variables for a paused stack frame.",
 		usage: "auxtools [--pid PID] vars [--frame N] [--globals] [--json [--depth N]]",
 		arguments: "",
-		sections: "Behavior:
-  Requires a paused world.
-
-Output:
-  Text output truncates values longer than 250 characters to their first 200
-  characters and shows the full length. Use --json or eval for full values.
-
-  JSON contains arguments, locals, and (with --globals) globals, encoded as in
-  eval. Each variable consumes one level of --depth, so at the default depth
-  lists expand while object variables do not."
+		sections: "Output:
+  JSON contains arguments, locals, and (with --globals) globals, encoded
+  as in eval."
 	},
 	Page {
 		path: &["eval"],
@@ -275,21 +205,14 @@ auxtools [--pid PID] eval - [OPTIONS]",
   In a paused world, expressions can access the selected frame's variables and
   src. In a running world, they can access globals and call procs. Separate
   multiple statements with newlines or ';' to form a proc body, which returns
-  its explicit return value or last expression (or '.', if the final statement
-  is an assignment, increment, or other non-value statement).
+  its explicit return value or last expression.
 
-  If launch started the world with hot reload, expressions can use the
-  project's #define macros. Evaluation can mutate world state through
-  assignments and proc calls. An error in the expression exits with code 1 and
-  prints the location and call stack when known. A runtime error inside a
-  called proc terminates only that proc (returning null to its caller as in
-  DM), prints to stderr, and lets evaluation continue.
+  Expressions can use the project's #define macros. In a paused frame,
+  __FILE__ and __LINE__ give the frame's file and line. Evaluation can mutate
+  world state through assignments and proc calls.
 
-  Direct evaluation cannot sleep or move to the background (such as via
-  world.loop_checks or set background = 1). Pass --spawn to run such code on a
-  launched world. Spawned code runs outside any frame (use --src to set src),
-  pauses at breakpoints, runs after resuming if the world is paused, and logs
-  its result to the journal (readable via log --spawned). In a launched world,
+  Pass --spawn to run code that sleeps or moves to the background. Spawned
+  code pauses at breakpoints and logs its result to the journal.
   auxtools_kept() persists values between evaluations until reboot (for
   example, auxtools_kept()[\"m\"] = m).
 
@@ -301,12 +224,8 @@ Output:
   Objects are {ref, type, name} (plus vars when expanded), type paths are
   {path}, and other values are {kind, text}.
 
-  --depth controls expansion depth for direct evaluation: lists expand at
-  depth 1+, object variables at depth 2+, and each nesting level consumes one
-  depth level. Unexpanded lists render as {list: true, len}, and unexpanded
-  objects omit vars. With --spawn and no --wait, outputs the spawn number
-  (JSON: {spawn}). With --spawn --wait --json, results always render at depth
-  1 regardless of --depth.
+  Unexpanded lists render as {list: true, len}. With --spawn and no --wait,
+  outputs the spawn number (JSON: {spawn}).
 
 Exit codes:
   0  Evaluation completed, or the code was spawned.
@@ -320,9 +239,8 @@ Exit codes:
 		brief: "Show a proc's location, definitions, and reload status",
 		summary: "Show a proc's source location, definition count, and hot reload status.",
 		usage: "auxtools [--pid PID] proc /PATH[#N] [--json]",
-		arguments: "/PATH  Proc path, with or without /proc/ (for example, /mob/proc/attack
-       or /mob/attack). For unnamed procs, use the stack trace name:
-       (global init), (in list), or (var initializer).
+		arguments: "/PATH  Proc path, with or without /proc/, or an unnamed proc name such as
+       (global init).
 #N     Zero-based definition index. [default: 0]",
 		sections: "Output:
   JSON contains proc, file, line, definitions, and reloaded (null, \"lines\",
@@ -337,9 +255,6 @@ Exit codes:
        (global init).
 #N     Zero-based definition index. [default: 0]",
 		sections: "Output:
-  Lists each instruction with its bytecode offset, text, and source line,
-  reflecting any hot-reloaded bytecode.
-
   JSON contains proc, file, and instructions (entries with offset, text, and
   line)."
 	},
@@ -351,8 +266,7 @@ Exit codes:
 		arguments: "",
 		sections: "Behavior:
   Keeps the world paused after this command exits. Use continue to resume, or
-  pass --hold-max to resume automatically after SECONDS with no debugger
-  connected. If the world is already paused, keeps the pause and reports it.
+  pass --hold-max to resume automatically.
 
 Output:
   Reports the execution fields of status: pid, paused, reason, message,
@@ -364,11 +278,7 @@ Output:
 		summary: "Resume execution of a paused world.",
 		usage: "auxtools [--pid PID] continue [--json]",
 		arguments: "",
-		sections: "Behavior:
-  Requires a paused world. Returns once execution resumes without waiting for
-  another pause.
-
-Output:
+		sections: "Output:
   JSON contains pid and resumed."
 	},
 	Page {
@@ -404,49 +314,36 @@ auxtools [--pid PID] wait reload [OPTIONS]
 auxtools [--pid PID] wait reboot [OPTIONS]",
 		arguments: "",
 		sections: "Commands:
-  pause   Wait for any pause, or for breakpoints, changes, or runtime errors
+  pause   Wait for a pause, breakpoint, change, or runtime error
   reload  Wait for a hot reload attempt and report its result
   reboot  Wait for a reboot and for the debug server to be ready
 
-Specify pause, reload, or reboot. 'auxtools wait' alone prints this help and
-exits with code 1. Run 'auxtools wait COMMAND --help' for options."
+Run 'auxtools wait COMMAND --help' for options."
 	},
 	Page {
 		path: &["wait", "pause"],
-		brief: "Wait for any pause, or for breakpoints, changes, or runtime errors",
+		brief: "Wait for a pause, breakpoint, change, or runtime error",
 		summary: "Wait for execution to pause and report the location and reason.",
 		usage: "auxtools [--pid PID] wait pause [OPTIONS]",
 		arguments: "",
 		sections: "Behavior:
-  Without --break, --change, or --runtimes (including flags that imply it),
-  waits for any pause. With one or more of them, waits only for pauses they
-  cause and ignores others.
+  Without --break, --change, or --runtimes, waits for any pause. With one or
+  more of them, waits only for pauses they cause and ignores others. All
+  temporary breakpoints and data breakpoints are removed on exit.
 
-  If the world is already paused and --change is not given, returns
-  immediately (after validating and placing any --break locations). With
-  --change on a paused world, resolves data breakpoints in the selected frame,
-  resumes execution, and waits. Data breakpoints support object variables,
-  list entries, globals, and proc variables. All temporary breakpoints and
-  data breakpoints are removed on exit.
+  Once the wait is set up, resolved breakpoint locations and
+  \"catching runtime errors\" (omitted from JSON) are printed to stderr.
 
-  Invalid breakpoint locations fail before waiting begins, and resolved
-  breakpoint locations are printed to stderr and included in JSON output. By
-  default, the world stays paused after this command exits. Pass --no-hold to
-  skip holding the pause (another debugger or an existing hold can still keep
-  the world paused).
-
-  --if does not filter runtime errors or pauses from other clients.
-  --runtime-filter matches messages by comma-separated substrings: 'bounds,
-  null' matches either, and '!libdreamluau' excludes matching messages.
+  By default, the world stays paused after this command exits. Resume with
+  continue or --hold-max, or pass --no-hold to skip holding the pause.
 
 Input:
   For EXPR and CONDITION, @FILE reads the text from FILE. Write @@ for text
   starting with @.
 
 Output:
-  Reports the execution fields of status plus already (true if already
-  paused), breakpoints (requested and resolved locations), and watching
-  (data breakpoint targets and initial values).
+  Reports the execution fields of status plus already, breakpoints, and
+  watching.
 
 Exit codes:
   0  World paused, or was already paused.
@@ -467,11 +364,9 @@ Examples:
 		usage: "auxtools [--pid PID] wait reload [--since N] [--timeout SECONDS] [--json]",
 		arguments: "",
 		sections: "Behavior:
-  Waits for the next hot reload attempt without triggering a reload or pausing
-  the world. Start this command before saving source files, or pass --since N
-  with an earlier journal entry number to match a reload that has already
-  finished (while that entry remains in the journal). Reconnects across
-  reboots.
+  Waits for the next hot reload attempt. Start this command before saving
+  source files, or pass --since N with an earlier journal entry number to
+  match a reload that has already finished. Reconnects across reboots.
 
 Output:
   One reload journal entry, with the same fields as log --reloads.
@@ -488,13 +383,7 @@ Exit codes:
 		summary: "Wait for the world to reboot and for its debug server to be ready.",
 		usage: "auxtools [--pid PID] wait reboot [--since N] [--timeout SECONDS] [--json]",
 		arguments: "",
-		sections: "Behavior:
-  Waits for a reboot without starting one or pausing the world. After the
-  reboot, reconnects and returns once the new world starts running (with
-  startup hot reload changes restored). With --since N, a world-load entry
-  already in the journal after N ends the wait immediately.
-
-Output:
+		sections: "Output:
   One world-load journal entry, with the same fields as log --world.
 
 Exit codes:
@@ -511,14 +400,8 @@ Exit codes:
 		arguments: "LOCATION  One or more FILE:LINE or /proc/path[#N] locations.
           #N selects a zero-based definition index. [default: 0]",
 		sections: "Behavior:
-  Prints the location and caller of each hit by default. With --by, suppresses
-  per-hit lines and prints counts at exit, highest first (--by and --log
-  cannot be used together). With both --for and --count, stops at whichever
-  limit is reached first.
-
-  If --if fails with an error, the hit is skipped, counted as skipped, and the
-  error is printed once. If --by EXPR fails, the hit is counted under the
-  error text. Temporary breakpoints are removed on exit.
+  Prints the location and caller of each hit by default. Temporary breakpoints
+  are removed on exit.
 
 Input:
   For MESSAGE, CONDITION, and EXPR, @FILE reads the text from FILE. Write @@
@@ -569,27 +452,16 @@ Exit codes:
 #N     Zero-based definition index. [default: 0]",
 		sections: "Behavior:
   Profiles until --for expires or you press Ctrl+C, then prints the report.
-  Profiling slows execution, and only one profile can run in a world at a
-  time.
-
-  Includes code run by eval, while excluding sleeping time and BYOND work
-  between DM runs. Each instruction's self time lasts until the next
-  instruction begins. Time in called procs is tracked separately and excludes
-  calls that sleep. Profiler overhead is estimated from the cheapest sampled
-  instruction's average time and subtracted.
 
 Output:
-  Without proc paths, lists the slowest procs and source lines (up to --top of
-  each). With proc paths, prints the proc table followed by per-instruction
-  listings grouped by source line, showing offset, hits, share of proc self
-  time, nanoseconds per hit, and average call time per hit.
+  Without proc paths, lists the slowest procs and source lines. With proc
+  paths, prints the proc table followed by per-instruction listings grouped
+  by source line.
 
-  --html also writes an interactive HTML report. --json emits one JSON object
-  with seconds, ended (\"time\" or \"interrupted\"), overhead_ns,
+  JSON contains seconds, ended (\"time\" or \"interrupted\"), overhead_ns,
   instructions, ns, and procs. Each proc has proc, override, old_code, file,
   line, calls, instructions, ns, callee_ns, and listing (entries with offset,
-  text, line, source, hits, ns, and callee_ns). Without proc paths, listing is
-  null for procs outside --top.
+  text, line, source, hits, ns, and callee_ns).
 
 Exit codes:
   0  Duration reached, or interrupted with Ctrl+C.
@@ -606,21 +478,15 @@ Exit codes:
      [default: the only .dme in the current directory]",
 		sections: "Behavior:
   Compiles every proc and reports known bugs affecting the selected BYOND
-  build, without writing a .dmb or requiring BYOND to be installed.
-
-  Parse errors and procs that fail to compile are reported as not checked
-  without changing the exit code. Text output lists them on stderr and JSON
-  output includes them.
+  build, without writing a .dmb or requiring BYOND to be installed. Parse
+  errors and procs that fail to compile are reported without changing the
+  exit code.
 
 Output:
-  Lists each issue with its file, optional line number, proc, and message
-  (paths relative to the project directory), followed by a summary of issues
-  and checked procs (printed to stderr when issues are found).
-
-  JSON contains byond, procs (checked count), found, not_checked, and
-  parse_errors. found entries have id (stable across wording changes), file,
-  line, proc, override, and text. not_checked entries have file, proc,
-  override, and error. parse_errors entries are FILE:LINE: TEXT strings.
+  JSON contains byond, procs, found, not_checked, and parse_errors. found
+  entries have id, file, line, proc, override, and text. not_checked entries
+  have file, proc, override, and error. parse_errors entries are
+  FILE:LINE: TEXT strings.
 
 Exit codes:
   0  No known bugs found.
@@ -635,7 +501,7 @@ Exit codes:
 		arguments: "",
 		sections: "Behavior:
   Handles editor requests to launch or attach to worlds, debug them, and
-  hot-reload source changes. Writes only DAP messages to stdout."
+  hot-reload source changes."
 	},
 	Page {
 		path: &["help"],
@@ -949,7 +815,7 @@ pub fn unparsed(error: &clap::Error, args: &[String], root: &clap::Command) -> U
 mod tests {
 	use std::time::Duration;
 
-	use auxtools_cli::{byond::Server, local::PROBE_PATIENCE};
+	use auxtools_cli::byond::Server;
 
 	use super::{command_path, overview, page, render, spec, PAGES};
 	use crate::cli::{
@@ -1271,12 +1137,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_times_and_exit_codes_in_the_prose_are_the_commands() {
-		let sections = |name: &str| page(&[name]).unwrap().sections;
-		let within = |time: Duration| format!("within {} seconds", time.as_secs());
-		assert!(sections("launch").contains(&within(launch::COMING_UP)), "{}", sections("launch"));
-		assert!(sections("list").contains(&within(PROBE_PATIENCE)), "{}", sections("list"));
-
+	fn the_exit_codes_in_the_prose_are_the_commands() {
 		fn codes(text: &str) -> Vec<i32> {
 			let listed = text.split("Exit codes:\n").nth(1).unwrap_or_default();
 			listed

@@ -21,6 +21,50 @@ fn calls_on_a_value_go_by_name_to_find_verbs_too() {
 }
 
 #[test]
+fn a_debugger_write_is_refused_by_name_only_for_datum_consts() {
+    for (code, name) in [
+        ("world.cpu = 1", "cpu"),
+        ("world.view++", "view"),
+        ("world?.view = 1", "view"),
+        ("world:contents += 1", "contents"),
+        ("x.type = 1", "type"),
+        ("x:vars = null", "vars"),
+    ] {
+        let error = compile_expr(code, &["x"]).expect_err(code);
+        assert_eq!(
+            error.to_string(),
+            format!("cannot change constant variable: {name}"),
+            "{code}"
+        );
+    }
+    for code in [
+        "world?:view = 1",
+        "world.fps = 1",
+        "x:x = 1",
+        "x?:view = 1",
+        "world.contents[1] = x",
+        "x.area = x",
+        "x.turf = null",
+        "x.b.turf = null",
+        "x.port = 1",
+        "x.host = \"h\"",
+        "x.url = \"u\"",
+        "x.process = 1",
+        "x.cpu = 1",
+        "x.connection = 1",
+        "x:locs = null",
+        "x?:cpu = 1",
+        "usr.loc.x = 5",
+        "usr.loc.loc = x",
+        "usr.loc.y++",
+        "usr.loc.loc.loc = null",
+        "usr.loc:x = 1",
+    ] {
+        compile_expr(code, &["x"]).expect(code);
+    }
+}
+
+#[test]
 fn what_follows_an_expression_is_an_error() {
     for code in [
         "x x",
@@ -84,11 +128,8 @@ fn an_expression_ends_where_it_ends() {
         "'file.dmi'",
         "1e3",
     ] {
-        match compile_expr(code, &["x"]) {
-            Err(CompileError::ExpectedEnd) => {
-                panic!("{} was taken to have something after it", code)
-            }
-            _ => {}
+        if let Err(CompileError::ExpectedEnd) = compile_expr(code, &["x"]) {
+            panic!("{} was taken to have something after it", code)
         }
     }
 }
@@ -98,11 +139,21 @@ use dmasm_compiler::ByondVersion;
 
 fn scoped(code: &str, params: &[&str]) -> Result<Vec<Instruction>, CompileError> {
     let scope = ExprScope {
-        has_src_var: &|name| matches!(name, "hp" | "name"),
+        static_local: &|name| match name {
+            "kept" => Some(ExprGlobal::Id(9)),
+            "twin" | "own" => Some(ExprGlobal::Id(11)),
+            "unpaired" => Some(ExprGlobal::Ambiguous { slots: 2 }),
+            "lost" => Some(ExprGlobal::NotFound),
+            _ => None,
+        },
+        has_src_var: &|name| matches!(name, "hp" | "name" | "own"),
         has_src_proc: &|name| name == "bump",
         global: &|name| match name {
-            "ticks" | "name" => Some(ExprGlobal::Listed),
+            "ticks" => Some(ExprGlobal::Id(5)),
+            "name" => Some(ExprGlobal::Id(6)),
             "added" => Some(ExprGlobal::Id(77)),
+            "shared" => Some(ExprGlobal::Ambiguous { slots: 3 }),
+            "twin" => Some(ExprGlobal::Id(12)),
             _ => None,
         },
         globals: "globals",
@@ -198,42 +249,88 @@ fn a_var_of_src_comes_before_a_global() {
 }
 
 #[test]
-fn a_global_is_read_and_written_through_the_globals_list() {
-    assert_eq!(
-        scoped("ticks", &[]).unwrap(),
-        written_out("globals[\"ticks\"]", &[])
-    );
-    assert_eq!(
-        scoped("ticks + hp", &[]).unwrap(),
-        written_out("globals[\"ticks\"] + src.hp", &[])
-    );
-    assert_eq!(
-        scoped("ticks = 3", &[]).unwrap(),
-        written_out("globals[\"ticks\"] = 3", &[])
-    );
-    assert_eq!(
-        scoped("ticks.len", &[]).unwrap(),
-        written_out("globals[\"ticks\"].len", &[])
-    );
-}
-
-#[test]
-fn a_global_that_isnt_listed_is_read_by_its_id() {
-    for code in ["added", "global.added"] {
+fn a_global_is_read_and_written_in_its_own_slot() {
+    let slot = |ins: &[Instruction], name: &str| {
+        ins.iter()
+            .flat_map(|i| i.variables())
+            .flat_map(|v| v.globals())
+            .find(|g| g.name.0 == name.as_bytes())
+            .and_then(|g| g.id)
+    };
+    for (code, name, id) in [
+        ("ticks", "ticks", 5),
+        ("ticks + hp", "ticks", 5),
+        ("ticks = 3", "ticks", 5),
+        ("ticks.len", "ticks", 5),
+        ("global.ticks", "ticks", 5),
+        ("global.ticks.len", "ticks", 5),
+        ("global.ticks = hp", "ticks", 5),
+        ("global.name", "name", 6),
+        ("added", "added", 77),
+        ("global.added", "added", 77),
+        ("added = 3", "added", 77),
+    ] {
         let ins = scoped(code, &[]).unwrap();
+        assert_eq!(slot(&ins, name), Some(id), "{}: {:?}", code, ins);
         assert!(
-            matches!(&ins[1], Instruction::GetVar(dmasm_bytecode::Variable::Global(global)) if global.id == Some(77)),
+            !ins.iter().any(|i| matches!(i, Instruction::PushVal(dmasm_bytecode::Value::DMString(s)) if s.0 == name.as_bytes())),
             "{}: {:?}",
             code,
             ins
         );
     }
-    let ins = scoped("added = 3", &[]).unwrap();
-    assert!(
-        ins.iter().any(|i| matches!(i, Instruction::SetVarExpr(dmasm_bytecode::Variable::Global(global)) if global.id == Some(77))),
-        "{:?}",
-        ins
+}
+
+#[test]
+fn a_static_of_the_frame_s_proc_comes_before_src_and_globals() {
+    let slot = |ins: &[Instruction], name: &str| {
+        ins.iter()
+            .flat_map(|i| i.variables())
+            .flat_map(|v| v.globals())
+            .find(|g| g.name.0 == name.as_bytes())
+            .and_then(|g| g.id)
+    };
+    for (code, name, id) in [
+        ("kept", "kept", 9),
+        ("kept = 2", "kept", 9),
+        ("kept + ticks", "kept", 9),
+        ("twin", "twin", 11),
+        ("own", "own", 11),
+        ("global.twin", "twin", 12),
+        ("global.twin = 1", "twin", 12),
+    ] {
+        let ins = scoped(code, &[]).unwrap();
+        assert_eq!(slot(&ins, name), Some(id), "{}: {:?}", code, ins);
+    }
+    assert_eq!(
+        scoped("kept", &["kept"]).unwrap(),
+        written_out("kept", &["kept"])
     );
+    let error = scoped("unpaired", &[]).unwrap_err();
+    assert!(
+        matches!(&error, CompileError::AmbiguousGlobal { name, slots: 2 } if name == "unpaired"),
+        "{}",
+        error
+    );
+    let error = scoped("lost + 1", &[]).unwrap_err();
+    assert!(
+        matches!(&error, CompileError::StaticNotFound(name) if name == "lost"),
+        "{}",
+        error
+    );
+}
+
+#[test]
+fn a_global_that_shares_its_name_with_statics_it_cannot_be_told_from_is_an_error() {
+    for code in ["shared + 1", "global.shared = 2"] {
+        let error = scoped(code, &[]).unwrap_err();
+        assert!(
+            matches!(&error, CompileError::AmbiguousGlobal { name, slots: 3 } if name == "shared"),
+            "{}: {}",
+            code,
+            error
+        );
+    }
 }
 
 #[test]
@@ -280,26 +377,6 @@ fn what_the_frame_has_keeps_its_meaning() {
             name
         );
     }
-}
-
-#[test]
-fn global_dot_is_a_global_whatever_src_has() {
-    assert_eq!(
-        scoped("global.ticks", &[]).unwrap(),
-        written_out("globals[\"ticks\"]", &[])
-    );
-    assert_eq!(
-        scoped("global.name", &[]).unwrap(),
-        written_out("globals[\"name\"]", &[])
-    );
-    assert_eq!(
-        scoped("global.ticks.len", &[]).unwrap(),
-        written_out("globals[\"ticks\"].len", &[])
-    );
-    assert_eq!(
-        scoped("global.ticks = hp", &[]).unwrap(),
-        written_out("globals[\"ticks\"] = src.hp", &[])
-    );
 }
 
 #[test]
@@ -508,6 +585,7 @@ fn a_proc_path_dreammaker_refuses_is_taken_with_a_warning() {
         "/datum/foo/bar/proc/twice",
         &["globals"],
         Some(&ExprScope {
+            static_local: &|_| None,
             has_src_var: &|_| false,
             has_src_proc: &|_| false,
             global: &|_| None,
@@ -572,6 +650,9 @@ fn a_unary_operator_applies_to_a_safe_chain_that_stops() {
         ("!a?.f()", Instruction::Not),
         ("-a?.f()", Instruction::UnaryNeg),
         ("!a?.b", Instruction::Not),
+        ("~a?.b", Instruction::Bnot),
+        ("-a?.b++", Instruction::UnaryNeg),
+        ("!++a?.b", Instruction::Not),
     ] {
         let nodes = compile_expr(code, &["a"]).expect("expression compilation failed");
         let target = nodes
@@ -581,7 +662,7 @@ fn a_unary_operator_applies_to_a_safe_chain_that_stops() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{}: no null check in {:?}", code, nodes));
-        let at = |want: &dyn Fn(&Node) -> bool| nodes.iter().position(|node| want(node)).unwrap();
+        let at = |want: &dyn Fn(&Node) -> bool| nodes.iter().position(want).unwrap();
         let landing = at(&|node| matches!(node, Node::Label(label) if *label == target));
         let applied = at(&|node| matches!(node, Node::Instruction(ins, _) if *ins == op));
         assert!(landing < applied, "{}: {:?}", code, nodes);
@@ -682,4 +763,17 @@ fn an_expression_records_no_lines_and_names_no_line_in_an_error() {
         compile_expr("..()", &[]).unwrap_err().to_string(),
         "`.()` and `..()` calls are not supported in debugger expressions"
     );
+}
+
+#[test]
+fn debugger_code_finds_names_in_the_running_world() {
+    for code in [
+        "undefinedthing",
+        "x.nonexistent",
+        "x:nonexistent",
+        "x.nonexistent = 1",
+        "global.vars.len",
+    ] {
+        instructions(code, &["x"]);
+    }
 }

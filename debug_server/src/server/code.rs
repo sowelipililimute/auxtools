@@ -1,15 +1,64 @@
+use auxtools_protocol::{
+	file_names::{self, Ambiguous},
+	CURRENT_CODE, MAX_OLD_CODE, UNNUMBERED
+};
+
 use super::*;
 
-const UNNUMBERED: u16 = u16::MAX;
+struct OldCodes {
+	by_id: Vec<usize>,
+	by_ptr: HashMap<usize, u32>,
+	limit: u32
+}
+
+impl OldCodes {
+	fn new(limit: u32) -> Self {
+		Self {
+			by_id: vec![],
+			by_ptr: HashMap::new(),
+			limit
+		}
+	}
+
+	fn assign(&mut self, running: usize) -> u32 {
+		if let Some(&id) = self.by_ptr.get(&running) {
+			return id;
+		}
+		let Ok(count) = u32::try_from(self.by_id.len()) else {
+			return UNNUMBERED;
+		};
+		if count >= self.limit {
+			return UNNUMBERED;
+		}
+		let Some(id) = count.checked_add(1).filter(|&id| id != CURRENT_CODE && id != UNNUMBERED) else {
+			return UNNUMBERED;
+		};
+		self.by_id.push(running);
+		self.by_ptr.insert(running, id);
+		id
+	}
+
+	fn get(&self, old: u32) -> Option<usize> {
+		let index = old.checked_sub(1).and_then(|i| usize::try_from(i).ok())?;
+		self.by_id.get(index).copied()
+	}
+}
 
 pub(super) struct Codes {
-	pub(super) old_codes: RefCell<Vec<usize>>
+	old_codes: RefCell<OldCodes>
 }
 
 impl Codes {
-	pub(super) const fn new() -> Self {
+	pub(super) fn new() -> Self {
 		Self {
-			old_codes: RefCell::new(vec![])
+			old_codes: RefCell::new(OldCodes::new(MAX_OLD_CODE))
+		}
+	}
+
+	#[cfg(test)]
+	fn with_old_code_limit(limit: u32) -> Self {
+		Self {
+			old_codes: RefCell::new(OldCodes::new(limit))
 		}
 	}
 
@@ -23,8 +72,8 @@ impl Codes {
 
 	pub(super) fn code_of(&self, frame: &debug::StackFrame, old: bool) -> CodeRef {
 		let mut code = CodeRef {
-			proc: frame.proc.id.0,
-			old: 0
+			proc: frame.proc.id().index(),
+			old: CURRENT_CODE
 		};
 		if old {
 			code.old = self.old_code_number(unsafe { *(*frame.context).bytecode() } as usize);
@@ -32,43 +81,31 @@ impl Codes {
 		code
 	}
 
-	pub(super) fn old_code_number(&self, running: usize) -> u16 {
-		let mut old_codes = self.old_codes.borrow_mut();
-		if let Some(at) = old_codes.iter().position(|&old| old == running) {
-			return at as u16 + 1;
-		}
-		if old_codes.len() >= usize::from(UNNUMBERED - 1) {
-			return UNNUMBERED;
-		}
-		old_codes.push(running);
-		old_codes.len() as u16
+	pub(super) fn old_code_number(&self, running: usize) -> u32 {
+		self.old_codes.borrow_mut().assign(running)
 	}
 
-	pub(super) fn old_code(&self, path: &str, old: u16) -> Result<usize, String> {
+	pub(super) fn old_code(&self, path: &str, old: u32) -> Result<usize, String> {
+		let old_codes = self.old_codes.borrow();
 		if old == UNNUMBERED {
-			return Err(format!(
-				"{} is running replaced code without an ID: the debugger has reached its limit of {} old code versions",
-				path,
-				UNNUMBERED - 1
-			));
+			return Err(format!("{}: debugger reached its limit of {} old code versions", path, old_codes.limit));
 		}
-		let running = self.old_codes.borrow().get(usize::from(old).wrapping_sub(1)).copied();
-		running.ok_or_else(|| format!("{} has no old code version {}", path, old))
+		old_codes.get(old).ok_or_else(|| format!("{} has no old code version {}", path, old))
 	}
 
 	pub(super) fn disassemble(&self, code: CodeRef) -> Result<Disassembly, String> {
-		let proc = Proc::from_id(raw_types::procs::ProcId(code.proc)).ok_or_else(|| format!("the world has no proc {:#x}", code.proc))?;
-		let bytecode = if code.old == 0 {
+		let proc = crate::proc_by_id(raw_types::procs::ProcId::new(code.proc)).ok_or_else(|| format!("the world has no proc {:#x}", code.proc))?;
+		let bytecode = if code.old == CURRENT_CODE {
 			original_code(&proc)
 		} else {
-			let running = self.old_code(&proc.path, code.old)?;
-			match auxtools::bytecode_at(running as *const u32) {
+			let running = self.old_code(proc.path(), code.old)?;
+			match auxtools::internals::bytecode::bytecode_at(crate::byond(), running as *const u32) {
 				Some(old) => Cow::Owned(crate::instruction_hooking::unpatched(running as *const u32, old)),
-				None => return Err(format!("{} has no old code version {}", proc.path, code.old))
+				None => return Err(format!("{} has no old code version {}", proc.path(), code.old))
 			}
 		};
 
-		let mut env = disassemble_env::DisassembleEnv;
+		let mut env = disassemble_env::DisassembleEnv { byond: crate::byond() };
 		let (nodes, error) = dmasm::disassembler::disassemble(&bytecode, &mut env);
 		let first_line = nodes.iter().find_map(|node| match node {
 			dmasm::Node::Instruction(dmasm::Instruction::DbgLine(line), _) => Some(*line),
@@ -85,7 +122,7 @@ impl Codes {
 				line = Some(*at);
 			}
 			instructions.push(BytecodeInstruction {
-				offset: debug.offset as u16,
+				offset_words: debug.offset as u16,
 				words: debug.bytecode.to_vec(),
 				text: ins.to_string(),
 				line
@@ -94,7 +131,7 @@ impl Codes {
 		}
 		for (at, word) in bytecode.iter().enumerate().skip(read) {
 			instructions.push(BytecodeInstruction {
-				offset: at as u16,
+				offset_words: at as u16,
 				words: vec![*word],
 				text: String::new(),
 				line: None
@@ -114,7 +151,7 @@ impl Codes {
 			Some(proc) => {
 				let bytecode = original_code(&proc);
 
-				let mut env = crate::DisassembleEnv;
+				let mut env = crate::DisassembleEnv { byond: crate::byond() };
 				let (nodes, error) = dmasm::disassembler::disassemble(&bytecode, &mut env);
 				let dism = dmasm::format_disassembly(&nodes, None);
 
@@ -151,11 +188,14 @@ impl Codes {
 		};
 		Ok(ProcInfo {
 			proc: unnamed::proc_ref(&proc),
-			code: CodeRef { proc: proc.id.0, old: 0 },
+			code: CodeRef {
+				proc: proc.id().index(),
+				old: 0
+			},
 			file: code_index::file_of(&proc),
 			line: code_index::of(&proc).lines().next(),
 			definitions,
-			reloaded: hot_reload::reloaded(proc.id.0)
+			reloaded: hot_reload::reloaded(proc.id().index())
 		})
 	}
 
@@ -187,7 +227,7 @@ impl Codes {
 			id,
 			instruction: InstructionRef {
 				proc: unnamed::proc_ref(&frame.proc),
-				offset: frame.offset as u32
+				offset_words: frame.offset as u32
 			},
 			line,
 			file,
@@ -196,33 +236,18 @@ impl Codes {
 		}
 	}
 
-	pub(super) fn normalized(path: &str) -> String {
-		path.replace('\\', "/").to_ascii_lowercase()
-	}
-
 	pub(super) fn procs_in(file: &str) -> (Vec<String>, Vec<(ProcRef, Vec<u32>)>) {
-		let normalize = Self::normalized;
-		let wanted = normalize(file);
-		let same = |file: &str| file == wanted;
-		let alike = |file: &str| file.ends_with(&format!("/{}", wanted)) || wanted.ends_with(&format!("/{}", file));
-
 		let index = code_index::by_file();
-		let matching = |test: &dyn Fn(&str) -> bool| -> (Vec<String>, Vec<u32>) {
-			let files: Vec<(&String, &Vec<u32>)> = index.iter().filter(|(file, _)| test(&normalize(file))).collect();
-			let mut ids: Vec<u32> = files.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
-			ids.sort_unstable();
-			ids.dedup();
-			(files.iter().map(|(file, _)| normalize(file)).collect(), ids)
-		};
-		let (mut files, mut ids) = matching(&same);
-		if ids.is_empty() {
-			(files, ids) = matching(&alike);
-		}
+		let named = file_names::matching(file, index.keys().map(String::as_str)).unwrap_or_else(|Ambiguous(_)| vec![]);
+		let mut ids: Vec<u32> = named.iter().flat_map(|name| index[*name].iter().copied()).collect();
+		ids.sort_unstable();
+		ids.dedup();
+		let files: Vec<String> = named.iter().map(|name| file_names::normalized(name)).collect();
 		let procs = ids
 			.into_iter()
-			.filter_map(|id| Proc::from_id(raw_types::procs::ProcId(id)))
+			.filter_map(|id| crate::proc_by_id(raw_types::procs::ProcId::new(id)))
 			.map(|proc| {
-				let lines = code_index::of(&proc).lines_in(|file| files.contains(&Self::normalized(file)));
+				let lines = code_index::of(&proc).lines_in(|file| files.contains(&file_names::normalized(file)));
 				let proc = unnamed::proc_ref(&proc);
 				(proc, lines)
 			})
@@ -253,8 +278,8 @@ impl Codes {
 			if !lines.contains(&line) {
 				continue;
 			}
-			if let Some(offset) = self.offset_of(proc.clone(), line, Some(&files)) {
-				found.push(InstructionRef { proc, offset });
+			if let Some(offset_words) = self.offset_of(proc.clone(), line, Some(&files)) {
+				found.push(InstructionRef { proc, offset_words });
 			}
 		}
 		found
@@ -283,7 +308,7 @@ impl Codes {
 
 	pub(super) fn offset_of(&self, proc: ProcRef, line: u32, files: Option<&[String]>) -> Option<u32> {
 		let proc = unnamed::find(&proc.path, proc.override_id)?;
-		let wanted = |file: &str| files.is_some_and(|files| files.contains(&Self::normalized(file)));
+		let wanted = |file: &str| files.is_some_and(|files| files.contains(&file_names::normalized(file)));
 		code_index::of(&proc).offset_of(line, files.map(|_| &wanted as &dyn Fn(&str) -> bool))
 	}
 }
@@ -293,19 +318,35 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn old_code_past_the_last_id_is_refused() {
+	fn old_codes_past_u16_max_stay_numbered_and_unique() {
 		let codes = Codes::new();
-		codes.old_codes.borrow_mut().extend(1..usize::from(UNNUMBERED - 1));
-		let (last, past, further) = (0x1000_0000, 0x2000_0000, 0x3000_0000);
-		assert_eq!(codes.old_code_number(last), UNNUMBERED - 1);
+		let total = u32::from(u16::MAX) + 5;
+		for n in 1..=total {
+			let ptr = 0x1000 + n as usize * 4;
+			assert_eq!(codes.old_code_number(ptr), n);
+		}
+		for n in [1, u32::from(u16::MAX) - 1, u32::from(u16::MAX), u32::from(u16::MAX) + 1, total] {
+			let ptr = 0x1000 + n as usize * 4;
+			assert_eq!(codes.old_code_number(ptr), n);
+			assert_eq!(codes.old_code("/f", n), Ok(ptr));
+		}
+	}
+
+	#[test]
+	fn old_code_past_the_last_id_is_refused() {
+		let codes = Codes::with_old_code_limit(3);
+		let (first, second, last, past, further) = (0x1000_0000, 0x1000_0004, 0x1000_0008, 0x2000_0000, 0x3000_0000);
+		assert_eq!(codes.old_code_number(first), 1);
+		assert_eq!(codes.old_code_number(second), 2);
+		assert_eq!(codes.old_code_number(last), 3);
 		assert_eq!(codes.old_code_number(past), UNNUMBERED);
 		assert_eq!(codes.old_code_number(further), UNNUMBERED);
-		assert_eq!(codes.old_code_number(last), UNNUMBERED - 1);
-		assert_eq!(codes.old_code("/f", UNNUMBERED - 1), Ok(last));
+		assert_eq!(codes.old_code_number(last), 3);
+		assert_eq!(codes.old_code("/f", 3), Ok(last));
 		assert_eq!(
 			codes.old_code("/f", UNNUMBERED),
-			Err("/f is running replaced code without an ID: the debugger has reached its limit of 65534 old code versions".to_owned())
+			Err("/f: debugger reached its limit of 3 old code versions".to_owned())
 		);
-		assert_eq!(codes.old_code("/f", 0), Err("/f has no old code version 0".to_owned()));
+		assert_eq!(codes.old_code("/f", CURRENT_CODE), Err("/f has no old code version 0".to_owned()));
 	}
 }

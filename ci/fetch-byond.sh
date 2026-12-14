@@ -42,7 +42,11 @@ for url in "${BYOND_MIRROR:-https://byond-builds.dm-lang.org}/$major/$zip" "http
 done
 [ -f "$dest/$zip" ] || { echo "couldn't fetch $zip" >&2; exit 1; }
 
-unzip -q "$dest/$zip" -d "$dest"
+if command -v unzip >/dev/null 2>&1; then
+	unzip -q "$dest/$zip" -d "$dest"
+else
+	ZIP="$dest/$zip" DEST="$dest" powershell -NoProfile -Command '$ProgressPreference = "SilentlyContinue"; Expand-Archive -LiteralPath $env:ZIP -DestinationPath $env:DEST -Force'
+fi
 rm "$dest/$zip"
 [ -d "$dest/byond/bin" ] || { echo "$zip has no byond/bin" >&2; exit 1; }
 echo "$expected" >"$dest/sha256"

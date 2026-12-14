@@ -20,7 +20,8 @@ const REMEMBERED: usize = 1000;
 struct Macros {
 	by_name: HashMap<String, Macro>,
 	given: Option<Vec<Macro>>,
-	expanded: HashMap<String, Result<Option<String>, String>>
+	expanded: HashMap<String, Expansion>,
+	expanded_at: HashMap<ExpansionKey, Result<Option<String>, String>>
 }
 
 impl Macros {
@@ -33,7 +34,8 @@ impl Macros {
 		Self {
 			by_name,
 			given,
-			expanded: HashMap::new()
+			expanded: HashMap::new(),
+			expanded_at: HashMap::new()
 		}
 	}
 }
@@ -87,34 +89,133 @@ pub fn builtin_macros(stddef: &str) -> Vec<Macro> {
 	defined.into_values().map(|(_, define)| define).collect()
 }
 
-pub fn expand(text: &str) -> Result<Cow<'_, str>, String> {
+pub const FILE: &str = "__FILE__";
+pub const LINE: &str = "__LINE__";
+
+pub const LOCATION_UNAVAILABLE: &str = "Requires a paused stack frame with debug information (build with #define DEBUG)";
+
+pub fn is_location(name: &str) -> bool {
+	name == FILE || name == LINE
+}
+
+fn unplaced(name: &str, place: Place) -> bool {
+	(name == FILE && place.file.is_none()) || (name == LINE && place.line.is_none())
+}
+
+fn refuse_unplaced(names: &[String], place: Place) -> Result<(), String> {
+	match names.iter().find(|name| unplaced(name, place)) {
+		Some(name) => Err(format!("undefined variable: {name}. {LOCATION_UNAVAILABLE}")),
+		None => Ok(())
+	}
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct Place<'a> {
+	pub file: Option<&'a str>,
+	pub line: Option<u32>
+}
+
+type ExpansionKey = (String, Option<String>, Option<u32>);
+
+enum Expansion {
+	Anywhere(Result<Option<String>, String>),
+	ByPlace
+}
+
+pub fn expand<'a>(text: &'a str, place: Place) -> Result<Cow<'a, str>, String> {
+	if text.contains(FILE) || text.contains(LINE) {
+		refuse_unplaced(&names(text), place)?;
+	}
+	let text = located(text, place).map_or(Cow::Borrowed(text), Cow::Owned);
 	let mut macros = MACROS.lock().unwrap();
 	let Some(macros) = macros.as_mut() else {
-		return Ok(Cow::Borrowed(text));
+		return Ok(text);
 	};
-	let expanded = match macros.expanded.get(text) {
-		Some(expanded) => expanded.clone(),
+	let key = || (text.to_string(), place.file.map(str::to_owned), place.line);
+	let cached = match macros.expanded.get(text.as_ref()) {
+		Some(Expansion::Anywhere(expanded)) => Some(expanded.clone()),
+		Some(Expansion::ByPlace) => macros.expanded_at.get(&key()).cloned(),
+		None => None
+	};
+	let expanded = match cached {
+		Some(expanded) => expanded,
 		None => {
-			let expanded = expand_with(&macros.by_name, text);
-			if macros.expanded.len() >= REMEMBERED {
+			let mut by_place = false;
+			let expanded = expand_noting(&macros.by_name, &text, place, &mut by_place);
+			if macros.expanded.len() + macros.expanded_at.len() >= REMEMBERED {
 				macros.expanded.clear();
+				macros.expanded_at.clear();
 			}
-			macros.expanded.insert(text.to_owned(), expanded.clone());
+			if by_place {
+				macros.expanded.insert(text.to_string(), Expansion::ByPlace);
+				macros.expanded_at.insert(key(), expanded.clone());
+			} else {
+				macros.expanded.insert(text.to_string(), Expansion::Anywhere(expanded.clone()));
+			}
 			expanded
 		}
 	};
-	expanded.map(|expanded| expanded.map_or(Cow::Borrowed(text), Cow::Owned))
+	expanded.map(|expanded| expanded.map_or(text, Cow::Owned))
 }
 
-pub fn expand_with(macros: &HashMap<String, Macro>, text: &str) -> Result<Option<String>, String> {
+fn located(text: &str, place: Place) -> Option<String> {
+	if place == Place::default() {
+		return None;
+	}
+	let file = place.file.map(dm_string);
+	let line = place.line.map(|line| line.to_string());
+	let ctx = Context::default();
+	let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+	let mut out = String::new();
+	let mut copied = 0;
+	for token in dreammaker::lexer::Lexer::new(&ctx, FileId::BUILTINS, text.as_bytes()) {
+		let Token::Ident(name, _) = &token.token else {
+			continue;
+		};
+		let replacement = match name.as_str() {
+			FILE => file.as_deref(),
+			LINE => line.as_deref(),
+			_ => None
+		};
+		let Some(replacement) = replacement else {
+			continue;
+		};
+		let start = byte_offset(&line_starts, token.start)?;
+		out.push_str(text.get(copied..start)?);
+		out.push_str(replacement);
+		copied = start + name.len();
+	}
+	if copied == 0 {
+		return None;
+	}
+	out.push_str(text.get(copied..)?);
+	Some(out)
+}
+
+fn dm_string(text: &str) -> String {
+	let mut quoted = String::from('"');
+	for c in text.chars() {
+		if matches!(c, '\\' | '"' | '[') {
+			quoted.push('\\');
+		}
+		quoted.push(c);
+	}
+	quoted.push('"');
+	quoted
+}
+
+fn byte_offset(line_starts: &[usize], at: Location) -> Option<usize> {
+	Some(line_starts.get((at.line as usize).checked_sub(1)?)? + (at.column as usize).checked_sub(1)?)
+}
+
+fn expand_noting(macros: &HashMap<String, Macro>, text: &str, place: Place, by_place: &mut bool) -> Result<Option<String>, String> {
 	if macros.is_empty() {
 		return Ok(None);
 	}
 	let ctx = Context::default();
 	let tokens: Vec<_> = dreammaker::lexer::Lexer::new(&ctx, FileId::BUILTINS, text.as_bytes()).collect();
 	let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-	let offset =
-		|at: Location| -> Option<usize> { Some(line_starts.get((at.line as usize).checked_sub(1)?)? + (at.column as usize).checked_sub(1)?) };
+	let offset = |at: Location| byte_offset(&line_starts, at);
 
 	let mut out = String::new();
 	let mut copied = 0;
@@ -149,7 +250,7 @@ pub fn expand_with(macros: &HashMap<String, Macro>, text: &str) -> Result<Option
 		let (Some(used), Some(before)) = (text.get(start..end), text.get(copied..start)) else {
 			return Err(format!("could not locate macro {} in expression text", name));
 		};
-		let expanded = expand_use(macros, used)?;
+		let expanded = expand_use(macros, used, place, by_place)?;
 		out.push_str(before);
 		if out.chars().next_back().zip(expanded.chars().next()).is_some_and(|(a, b)| glued(a, b)) {
 			out.push(' ');
@@ -212,14 +313,17 @@ fn names(text: &str) -> Vec<String> {
 		.collect()
 }
 
-fn expand_use(macros: &HashMap<String, Macro>, used: &str) -> Result<String, String> {
+fn expand_use(macros: &HashMap<String, Macro>, used: &str, place: Place, by_place: &mut bool) -> Result<String, String> {
 	let mut needed = vec![];
 	let mut seen = HashSet::new();
 	let mut names_left = names(used);
 	while let Some(name) = names_left.pop() {
 		if let Some(define) = macros.get(&name) {
 			if seen.insert(name) {
-				names_left.extend(names(&define.text));
+				let body_names = names(&define.text);
+				*by_place |= body_names.iter().any(|name| is_location(name));
+				refuse_unplaced(&body_names, place)?;
+				names_left.extend(body_names);
 				needed.push(define);
 			}
 		}
@@ -227,7 +331,7 @@ fn expand_use(macros: &HashMap<String, Macro>, used: &str) -> Result<String, Str
 
 	let mut buffer = String::new();
 	for define in needed {
-		buffer += &define_line(define);
+		buffer += &define_line(define, place);
 	}
 	buffer += used;
 	buffer.push('\n');
@@ -241,13 +345,13 @@ fn expand_use(macros: &HashMap<String, Macro>, used: &str) -> Result<String, Str
 	Ok(text_of(&expanded))
 }
 
-fn define_line(define: &Macro) -> String {
+fn define_line(define: &Macro, place: Place) -> String {
 	let mut line = format!("#define {}", define.name);
 	if !define.params.is_empty() {
 		line += &format!("({})", define.params.join(", "));
 	}
 	line.push(' ');
-	line += &define.text;
+	line += &located(&define.text, place).unwrap_or_else(|| define.text.clone());
 	line.push('\n');
 	line
 }
@@ -256,7 +360,7 @@ fn define_line(define: &Macro) -> String {
 mod tests {
 	use std::collections::HashMap;
 
-	use super::{builtin_macros, expand_with, Macro};
+	use super::{builtin_macros, expand_noting, located, Macro, Place};
 
 	fn macros() -> HashMap<String, Macro> {
 		let define = |name: &str, params: &[&str], text: &str| Macro {
@@ -277,7 +381,7 @@ mod tests {
 	}
 
 	fn expanded(text: &str) -> Option<String> {
-		expand_with(&macros(), text).unwrap()
+		expand_noting(&macros(), text, Place::default(), &mut false).unwrap()
 	}
 
 	#[test]
@@ -301,8 +405,60 @@ mod tests {
 	}
 
 	#[test]
+	fn file_and_line_come_from_the_frame() {
+		let at = |file, line| Place { file, line };
+		let place = at(Some("a.dm"), Some(7));
+		assert_eq!(located("__LINE__ + 1", place).as_deref(), Some("7 + 1"));
+		assert_eq!(
+			located("\"[__FILE__]:[__LINE__]\"", at(Some("code\\x[1].dm"), Some(3))).as_deref(),
+			Some("\"[\"code\\\\x\\[1].dm\"]:[3]\"")
+		);
+		assert_eq!(
+			located("__FILE__ + __LINE__", at(Some("a.dm"), None)).as_deref(),
+			Some("\"a.dm\" + __LINE__")
+		);
+		assert_eq!(located("\"__LINE__\" + x__LINE__", place), None);
+		assert_eq!(located("__LINE__", Place::default()), None);
+		let mut macros = macros();
+		macros.insert("HERE".to_owned(), Macro {
+			name: "HERE".to_owned(),
+			params: vec![],
+			text: "\"[__FILE__]:[__LINE__]\"".to_owned()
+		});
+		assert_eq!(
+			expand_noting(&macros, "HERE", place, &mut false).unwrap().as_deref(),
+			Some("\"[\"a.dm\"]:[7]\"")
+		);
+		let depends_on_place = |text| {
+			let mut by_place = false;
+			expand_noting(&macros, text, place, &mut by_place).unwrap();
+			by_place
+		};
+		let unplaced = expand_noting(&macros, "DOUBLE(HERE)", at(Some("a.dm"), None), &mut false).unwrap_err();
+		assert!(unplaced.starts_with("undefined variable: __LINE__. "), "{unplaced}");
+		assert!(depends_on_place("DOUBLE(HERE)") && !depends_on_place("DOUBLE(ANSWER)") && !depends_on_place("__LINE__"));
+	}
+
+	#[test]
+	fn a_refusal_without_a_place_is_not_reused_at_a_place() {
+		super::set(vec![Macro {
+			name: "HERE".to_owned(),
+			params: vec![],
+			text: "__LINE__".to_owned()
+		}]);
+		assert!(super::expand("HERE", Place::default()).is_err());
+		let at = |line| Place {
+			file: Some("a.dm"),
+			line: Some(line)
+		};
+		assert_eq!(super::expand("HERE", at(7)).unwrap(), "7");
+		assert_eq!(super::expand("HERE", at(8)).unwrap(), "8");
+		assert!(super::expand("HERE", Place::default()).is_err());
+	}
+
+	#[test]
 	fn a_use_without_its_end_is_an_error() {
-		assert!(expand_with(&macros(), "DOUBLE(1").is_err());
+		assert!(expand_noting(&macros(), "DOUBLE(1", Place::default(), &mut false).is_err());
 	}
 
 	#[test]
@@ -313,7 +469,17 @@ mod tests {
 		let mut names: Vec<&str> = by_name.keys().map(String::as_str).collect();
 		names.sort();
 		assert_eq!(names, ["LINEAR_RAND", "REGEX_QUOTE", "TILE_BOUND"]);
-		assert_eq!(expand_with(&by_name, "TILE_BOUND | LINEAR_RAND").unwrap().as_deref(), Some("256 | 2"));
-		assert_eq!(expand_with(&by_name, "REGEX_QUOTE(\"a\")").unwrap().as_deref(), Some("regex((\"a\"), 1)"));
+		assert_eq!(
+			expand_noting(&by_name, "TILE_BOUND | LINEAR_RAND", Place::default(), &mut false)
+				.unwrap()
+				.as_deref(),
+			Some("256 | 2")
+		);
+		assert_eq!(
+			expand_noting(&by_name, "REGEX_QUOTE(\"a\")", Place::default(), &mut false)
+				.unwrap()
+				.as_deref(),
+			Some("regex((\"a\"), 1)")
+		);
 	}
 }

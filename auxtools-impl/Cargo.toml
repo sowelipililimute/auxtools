@@ -1,12 +1,16 @@
 [package]
 name = "auxtools-impl"
 description = "Procedural macros for the auxtools crate"
-version = "0.1.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version = "1.88"
 repository.workspace = true
+documentation = "https://docs.rs/auxtools-impl"
 license.workspace = true
+keywords = ["byond", "dm", "ss13"]
+categories = ["development-tools::procedural-macro-helpers"]
+include = ["/src", "/LICENSE"]
 
 [lib]
 proc-macro = true
@@ -15,7 +19,7 @@ doctest = false
 [dependencies]
 proc-macro2 = "1.0"
 quote = "1.0"
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 
 [lints]
 workspace = true

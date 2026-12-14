@@ -3,7 +3,10 @@ use std::{
 	sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError}
 };
 
-use auxtools::{raw_types::procs::ProcId, *};
+use auxtools::{
+	internals::{procs::ProcInternals, raw_types::procs::ProcId},
+	*
+};
 use dmasm::disassembler::DisassembleEnv;
 
 use crate::instruction_hooking::{is_breakpoint_word, original_code};
@@ -22,13 +25,22 @@ enum Step<'a> {
 	Other
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalOp {
+	pub offset: u16,
+	pub slot: u32,
+	pub catch_store: bool
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Code {
 	offsets: Box<[u16]>,
 	end: u32,
+	complete: bool,
 	marks: Box<[Mark]>,
 	files: Box<[String]>,
-	local_uses: Box<[(u32, u32, u32)]>
+	local_uses: Box<[(u32, u32, u32)]>,
+	local_ops: Box<[LocalOp]>
 }
 
 impl Code {
@@ -45,22 +57,31 @@ impl Code {
 			}
 		}
 
-		let (nodes, _error) = dmasm::disassembler::disassemble(bytecode, env);
+		let (nodes, error) = dmasm::disassembler::disassemble(bytecode, env);
+		let mut complete = error.is_none();
 		let mut offsets = Vec::with_capacity(nodes.len());
 		let mut end = 0;
 		let mut marks = vec![];
 		let mut files: Vec<String> = vec![];
 		let mut local_uses: Vec<(u32, u32, u32)> = vec![];
+		let mut local_ops: Vec<LocalOp> = vec![];
+		let mut catch_targets: Vec<u32> = vec![];
+		let mut in_catch_store = false;
 		let mut found = vec![];
 		for node in &nodes {
 			let dmasm::Node::Instruction(ins, debug) = node else {
 				continue;
 			};
 			let (Ok(offset), Ok(instruction)) = (u16::try_from(debug.offset), u16::try_from(offsets.len())) else {
+				complete = false;
 				break;
 			};
+			if catch_targets.contains(&debug.offset) {
+				in_catch_store = true;
+			}
 			match ins {
 				dmasm::Instruction::DbgFile(name) => {
+					in_catch_store = false;
 					let name = String::from_utf8_lossy(&name.0);
 					let file = files.iter().position(|file| *file == name).unwrap_or_else(|| {
 						files.push(name.into_owned());
@@ -72,18 +93,31 @@ impl Code {
 						value: file as u32
 					});
 				}
-				dmasm::Instruction::DbgLine(line) => marks.push(Mark {
-					instruction,
-					file: false,
-					value: *line
-				}),
-				_ => {}
+				dmasm::Instruction::DbgLine(line) => {
+					in_catch_store = false;
+					marks.push(Mark {
+						instruction,
+						file: false,
+						value: *line
+					});
+				}
+				dmasm::Instruction::Try(dmasm::Label::Offset(target)) => {
+					catch_targets.push(*target);
+					in_catch_store = false;
+				}
+				dmasm::Instruction::PushVal(dmasm::Value::Null) | dmasm::Instruction::SetVar(dmasm::Variable::Local(_)) | dmasm::Instruction::Pop => {
+				}
+				_ => in_catch_store = false
 			}
+			let catch_store = in_catch_store && matches!(ins, dmasm::Instruction::SetVar(dmasm::Variable::Local(_)));
 			found.clear();
 			for var in ins.variables() {
 				locals_in(var, &mut found);
 			}
+			found.sort_unstable();
+			found.dedup();
 			for &slot in &found {
+				local_ops.push(LocalOp { offset, slot, catch_store });
 				match local_uses.binary_search_by_key(&slot, |(slot, ..)| *slot) {
 					Ok(at) => local_uses[at].2 = debug.offset,
 					Err(at) => local_uses.insert(at, (slot, debug.offset, debug.offset))
@@ -95,9 +129,11 @@ impl Code {
 		Code {
 			offsets: offsets.into(),
 			end,
+			complete,
 			marks: marks.into(),
 			files: files.into(),
-			local_uses: local_uses.into()
+			local_uses: local_uses.into(),
+			local_ops: local_ops.into()
 		}
 	}
 
@@ -261,6 +297,61 @@ impl Code {
 		let (_, first, last) = self.local_uses[at];
 		Some((first, last))
 	}
+
+	pub fn files(&self) -> &[String] {
+		&self.files
+	}
+
+	pub fn local_ops(&self) -> &[LocalOp] {
+		&self.local_ops
+	}
+
+	pub const fn is_complete(&self) -> bool {
+		self.complete
+	}
+
+	pub fn scope_offset(&self, offset: u32, before: bool) -> Option<u32> {
+		let Ok(at) = self.offsets.binary_search_by(|start| (*start as u32).cmp(&offset)) else {
+			return Some(offset);
+		};
+		let line_mark = self
+			.marks
+			.binary_search_by_key(&at, |mark| usize::from(mark.instruction))
+			.ok()
+			.filter(|&mark| !self.marks[mark].file);
+		let (true, Some(mark_idx)) = (before, line_mark) else {
+			return Some(offset);
+		};
+		if self.marks[..mark_idx].iter().any(|mark| !mark.file) {
+			return offset.checked_sub(1);
+		}
+		self.marks[mark_idx + 1..]
+			.iter()
+			.find(|mark| !mark.file)
+			.map(|mark| u32::from(self.offsets[usize::from(mark.instruction)]))
+	}
+
+	pub fn instruction_places(&self) -> Vec<(u16, Option<usize>, Option<u32>, bool)> {
+		let mut marks = self.marks.iter().peekable();
+		let mut file = None;
+		let mut line = None;
+		let mut out = Vec::with_capacity(self.offsets.len());
+		for (at, &offset) in self.offsets.iter().enumerate() {
+			let executable = match marks.next_if(|mark| mark.instruction as usize == at) {
+				Some(mark) if mark.file => {
+					file = Some(mark.value as usize);
+					false
+				}
+				Some(mark) => {
+					line = Some(mark.value);
+					false
+				}
+				None => true
+			};
+			out.push((offset, file, line, executable));
+		}
+		out
+	}
 }
 
 fn alike_but_lines<E: DisassembleEnv>(a: &[u32], b: &[u32], env: &mut E) -> bool {
@@ -318,6 +409,7 @@ impl Files {
 struct Index {
 	procs: HashMap<u32, Entry>,
 	old: HashMap<usize, Arc<Code>>,
+	exact_old: HashMap<usize, Arc<Code>>,
 	alike: HashMap<(usize, usize), bool>,
 	files: Option<Files>
 }
@@ -364,12 +456,12 @@ fn index_for_sure() -> MutexGuard<'static, Index> {
 pub fn of(proc: &Proc) -> Arc<Code> {
 	let (at, len) = unsafe { proc.bytecode_mut_ptr() };
 	let at = at as usize;
-	if let Some(code) = index().and_then(|index| index.get(proc.id.0, at, len)) {
+	if let Some(code) = index().and_then(|index| index.get(proc.id().index(), at, len)) {
 		return code;
 	}
-	let code = Arc::new(Code::read(&original_code(proc), &mut crate::DisassembleEnv));
+	let code = Arc::new(Code::read(&original_code(proc), &mut crate::DisassembleEnv { byond: crate::byond() }));
 	if let Some(mut index) = index() {
-		index.keep(proc.id.0, at, len, code.clone());
+		index.keep(proc.id().index(), at, len, code.clone());
 	}
 	code
 }
@@ -392,9 +484,9 @@ pub fn running(proc: &Proc, running: *const u32) -> Option<Arc<Code>> {
 		}
 	}
 
-	let old = auxtools::bytecode_at(running)?;
-	let alike = alike_but_lines(&old, &original_code(proc), &mut crate::DisassembleEnv);
-	let code = (!alike).then(|| Arc::new(Code::read(&old, &mut crate::DisassembleEnv)));
+	let old = auxtools::internals::bytecode::bytecode_at(crate::byond(), running)?;
+	let alike = alike_but_lines(&old, &original_code(proc), &mut crate::DisassembleEnv { byond: crate::byond() });
+	let code = (!alike).then(|| Arc::new(Code::read(&old, &mut crate::DisassembleEnv { byond: crate::byond() })));
 	if !old.iter().any(|&word| is_breakpoint_word(word)) {
 		if let Some(mut index) = index() {
 			index.alike.insert(key, alike);
@@ -406,11 +498,46 @@ pub fn running(proc: &Proc, running: *const u32) -> Option<Arc<Code>> {
 	code
 }
 
+pub(crate) fn select_running_code<T>(
+	running: *const u32,
+	current: *const u32,
+	current_code: impl FnOnce() -> T,
+	old_code: impl FnOnce() -> Option<T>
+) -> Option<T> {
+	if std::ptr::eq(running, current) {
+		Some(current_code())
+	} else {
+		old_code()
+	}
+}
+
+pub fn exact_running(proc: &Proc, running: *const u32) -> Option<Arc<Code>> {
+	let (current, _) = unsafe { proc.bytecode_mut_ptr() };
+	select_running_code(
+		running,
+		current,
+		|| of(proc),
+		|| {
+			let key = running as usize;
+			if let Some(code) = index().and_then(|index| index.exact_old.get(&key).cloned()) {
+				return Some(code);
+			}
+			let old = auxtools::internals::bytecode::bytecode_at(crate::byond(), running)?;
+			let clean = crate::instruction_hooking::unpatched(running, old);
+			let code = Arc::new(Code::read(&clean, &mut crate::DisassembleEnv { byond: crate::byond() }));
+			if let Some(mut index) = index() {
+				index.exact_old.insert(key, code.clone());
+			}
+			Some(code)
+		}
+	)
+}
+
 pub fn start_file(bytecode: &[u32]) -> Option<String> {
 	match bytecode {
 		[op, id, ..] if *op == dmasm::Opcode::DbgFile.word() => {
-			let name = unsafe { StringRef::from_id(raw_types::strings::StringId(*id)) };
-			Some(String::from_utf8_lossy(name.data()).into_owned())
+			let name = unsafe { StringRef::from_id(StringId::new(*id)) };
+			Some(String::from_utf8_lossy(&name.to_bytes()).into_owned())
 		}
 		_ => None
 	}
@@ -421,7 +548,7 @@ pub fn file_of(proc: &Proc) -> Option<String> {
 }
 
 fn files_named(id: u32) -> Vec<String> {
-	let Some(proc) = Proc::from_id(ProcId(id)) else {
+	let Some(proc) = crate::proc_by_id(ProcId::new(id)) else {
 		return vec![];
 	};
 	let bytecode = original_code(&proc);
@@ -430,7 +557,9 @@ fn files_named(id: u32) -> Vec<String> {
 	};
 	let dbg_file = dmasm::Opcode::DbgFile.word();
 	let mut files = match bytecode.iter().skip(2).any(|&word| word == dbg_file) {
-		true => Code::read(&bytecode, &mut crate::DisassembleEnv).files.into_vec(),
+		true => Code::read(&bytecode, &mut crate::DisassembleEnv { byond: crate::byond() })
+			.files
+			.into_vec(),
 		false => vec![]
 	};
 	if !files.contains(&file) {
@@ -440,7 +569,7 @@ fn files_named(id: u32) -> Vec<String> {
 }
 
 pub fn by_file() -> Arc<FileProcs> {
-	let count = auxtools::runtime_tables::proc_count();
+	let count = unsafe { auxtools::internals::runtime_tables::proc_count() };
 	let (counted, changed) = {
 		let mut index = index_for_sure();
 		let files = index.files.get_or_insert_default();
@@ -461,20 +590,20 @@ pub fn by_file() -> Arc<FileProcs> {
 }
 
 pub fn proc_changed(id: ProcId) {
-	index_for_sure().proc_changed(id.0);
+	index_for_sure().proc_changed(id.index());
 }
 
 fn forget_everything() {
 	*index_for_sure() = Index::default();
 }
 
-#[shutdown]
-fn world_ended() {
+#[shutdown(world)]
+fn world_ended(_: auxtools::Byond) {
 	forget_everything();
 }
 
-#[init(partial)]
-fn world_loaded() -> Result<(), String> {
+#[init(world)]
+fn world_loaded(_: auxtools::Byond) -> Result<(), String> {
 	forget_everything();
 	Ok(())
 }
@@ -1048,8 +1177,10 @@ mod tests {
 
 	#[test]
 	fn a_proc_read_again_unasked_has_its_files_read_again() {
-		let mut index = Index::default();
-		index.files = Some(Files::default());
+		let mut index = Index {
+			files: Some(Files::default()),
+			..Index::default()
+		};
 		index.keep(7, 0x1000, 12, Arc::new(two_lines()));
 		index.keep(7, 0x1000, 12, Arc::new(two_lines()));
 		assert!(index.files.as_ref().unwrap().changed.is_empty());

@@ -1,7 +1,14 @@
+use std::process::ExitCode;
+
 use dmasm_compiler::compiler::{compile_proc, ProcSource};
-fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    let code = std::fs::read_to_string(&a[1]).unwrap();
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [file_path, type_path, proc_name] = args.as_slice() else {
+        eprintln!("usage: probe_compile FILE TYPE PROC (use \"\" for global procs)");
+        return ExitCode::from(2);
+    };
+    let code = std::fs::read_to_string(file_path).unwrap();
     let byond = match std::env::var("BYOND") {
         Ok(v) => {
             let (major, build) = v.split_once('.').expect("BYOND=MAJOR.BUILD");
@@ -15,15 +22,34 @@ fn main() {
     let mut parser = dreammaker::Parser::new(&ctx, pp);
     parser.enable_procs();
     let tree = parser.parse_object_tree();
-    let ty = if a[2].is_empty() {
+    let errors: Vec<String> = ctx
+        .errors()
+        .iter()
+        .filter(|e| e.severity() == dreammaker::Severity::Error)
+        .map(|e| {
+            format!(
+                "{}:{}: {}",
+                e.location().line,
+                e.location().column,
+                e.description()
+            )
+        })
+        .collect();
+    if !errors.is_empty() {
+        for error in &errors {
+            eprintln!("parse error: {error}");
+        }
+        return ExitCode::from(1);
+    }
+    let ty = if type_path.is_empty() {
         tree.root()
     } else {
-        tree.find(&a[2]).expect("type")
+        tree.find(type_path).expect("type")
     };
     let value = ty
         .get()
         .procs
-        .get(a[3].as_str())
+        .get(proc_name.as_str())
         .expect("proc")
         .value
         .last()
@@ -34,8 +60,9 @@ fn main() {
         .replace('\\', "/");
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::for_build(&tree, byond),
         ty,
-        name: &a[3],
+        name: proc_name,
         value,
         file: &file,
         debug_info: std::env::var("DEBUG").is_ok(),
@@ -50,4 +77,5 @@ fn main() {
             println!("warning: {w}");
         }
     }
+    ExitCode::SUCCESS
 }

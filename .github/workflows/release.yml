@@ -1,12 +1,18 @@
 name: Release
+run-name: Release ${{ inputs.version || 'master''s version' }}${{ inputs.prerelease && ' (prerelease)' || '' }}
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g., 4.0.0)
-        required: true
+        description: Release version (e.g., 4.0.0). Leave blank for master's version without its -dev suffix
+        required: false
         type: string
+      prerelease:
+        description: Prerelease (VS Code Marketplace pre-release and crates.io VERSION-pre only, no Open VSX)
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -21,8 +27,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
-      VERSION: ${{ inputs.version }}
+      REQUESTED: ${{ inputs.version }}
+      PRERELEASE: ${{ inputs.prerelease }}
     steps:
       - name: Check the branch
         if: github.ref != 'refs/heads/master'
@@ -35,13 +44,15 @@ jobs:
           persist-credentials: false
 
       - name: Check the version
+        id: version
         run: |
           fail() { echo "::error::$1"; exit 1; }
           newer_or_equal() { [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; }
 
+          current=$(ci/set-version.py)
+          VERSION=${REQUESTED:-${current%-dev}}
           [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "Invalid release version: $VERSION (expected MAJOR.MINOR.PATCH)"
 
-          current=$(ci/set-version.py)
           newer_or_equal "$VERSION" "${current%-dev}" || fail "$VERSION is older than master's version, $current"
 
           tags=$(git ls-remote --tags --refs origin | sed -n 's|.*refs/tags/v||p')
@@ -52,6 +63,15 @@ jobs:
           if [ -n "$latest" ]; then
             newer_or_equal "$VERSION" "$latest" || fail "$VERSION is older than the latest release, $latest"
           fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ "$PRERELEASE" = true ]; then
+            kind="prerelease: VS Code Marketplace pre-release $VERSION and crates.io $VERSION-pre, no Open VSX"
+          else
+            kind="release: VS Code Marketplace, Open VSX and crates.io $VERSION"
+          fi
+          echo "Releasing $VERSION as a $kind" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit release and next development version
         run: |
@@ -86,30 +106,42 @@ jobs:
       id-token: write
     uses: ./.github/workflows/ci.yml
     with:
-      version: ${{ inputs.version }}
+      version: ${{ needs.prepare.outputs.version }}
+      prerelease: ${{ inputs.prerelease }}
 
   release:
     name: Publish
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write
       id-token: write
     env:
-      VERSION: ${{ inputs.version }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ inputs.prerelease }}
+      CARGO_TERM_COLOR: always
+      RUST_VERSION: 1.99.1
+      RUSTUP_TOOLCHAIN: 1.99.1
+      TARGET: i686-unknown-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
 
       - name: Install vsce and ovsx
         run: npm ci --prefix ci/vsce --ignore-scripts --no-audit --no-fund
+
+      - name: Install Rust and 32-bit compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib g++-multilib
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET" --no-self-update
 
       - name: Download release commits
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -144,7 +176,7 @@ jobs:
       - name: Download extension
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: auxtools-${{ inputs.version }}.vsix
+          name: auxtools-${{ needs.prepare.outputs.version }}.vsix
           path: dist
 
       - name: Push release tag and development commit
@@ -162,14 +194,60 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l dist
+          flags=()
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--prerelease)
+          fi
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "Release v$VERSION already exists"
           else
-            gh release create "v$VERSION" dist/* --verify-tag --title "auxtools $VERSION" --generate-notes
+            gh release create "v$VERSION" dist/* --verify-tag --title "auxtools $VERSION" --generate-notes "${flags[@]}"
           fi
 
       - name: Publish extension to Visual Studio Marketplace
-        run: ci/vsce/node_modules/.bin/vsce publish --oidc --skip-duplicate --packagePath "dist/auxtools-$VERSION.vsix"
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--pre-release)
+          fi
+          ci/vsce/node_modules/.bin/vsce publish --oidc --skip-duplicate --packagePath "dist/auxtools-$VERSION.vsix" "${flags[@]}"
 
       - name: Publish extension to Open VSX
+        if: ${{ !inputs.prerelease }}
         run: ci/vsce/node_modules/.bin/ovsx publish --trusted-publishing --skip-duplicate --packagePath "dist/auxtools-$VERSION.vsix"
+
+      - name: Publish crates to crates.io
+        env:
+          USER_AGENT: auxtools-release (https://github.com/auxtools/auxtools)
+          API: https://crates.io/api/v1
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/crates" "v$VERSION"
+          cd "$RUNNER_TEMP/crates"
+          crate_version=$VERSION
+          if [ "$PRERELEASE" = true ]; then
+            crate_version=$VERSION-pre
+            ci/set-version.py "$crate_version"
+          fi
+
+          packages=()
+          for crate in auxtools-impl auxtools; do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' -A "$USER_AGENT" "$API/crates/$crate/$crate_version")
+            case $status in
+              200) echo "$crate $crate_version is already on crates.io" ;;
+              404) packages+=(-p "$crate") ;;
+              *) echo "::error::crates.io answered $status when asked for $crate $crate_version"; exit 1 ;;
+            esac
+          done
+          if [ ${#packages[@]} -eq 0 ]; then
+            exit 0
+          fi
+
+          jwt=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=crates.io" | jq -r .value)
+          echo "::add-mask::$jwt"
+          token=$(jq -n --arg jwt "$jwt" '{jwt: $jwt}' | curl -sSf -A "$USER_AGENT" -H "Content-Type: application/json" --data-binary @- "$API/trusted_publishing/tokens" | jq -r .token)
+          echo "::add-mask::$token"
+          [ -n "$token" ] && [ "$token" != null ] || { echo "::error::crates.io gave no publishing token"; exit 1; }
+          revoke() { curl -sS -o /dev/null -X DELETE -A "$USER_AGENT" -H "Authorization: Bearer $token" "$API/trusted_publishing/tokens" || true; }
+          trap revoke EXIT
+
+          CARGO_REGISTRY_TOKEN=$token cargo publish --locked --allow-dirty --target "$TARGET" "${packages[@]}"

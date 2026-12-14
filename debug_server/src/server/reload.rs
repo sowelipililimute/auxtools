@@ -20,7 +20,6 @@ impl Reloads {
 	}
 
 	pub(super) fn record_named_files(&mut self, request: &HotReloadRequest) {
-		use dmasm::assembler::AssembleEnv as _;
 		for name in crate::world_resources::not_built(request) {
 			let Some(file) = crate::assemble_env::resource_file(&name) else {
 				continue;
@@ -29,7 +28,7 @@ impl Reloads {
 			if self.resource_ids.contains_key(&path) || crate::world_resources::built_file(&file) {
 				continue;
 			}
-			if let Some(id) = crate::assemble_env::AssembleEnv.get_resource_index(&name) {
+			if let Some(id) = crate::assemble_env::AssembleEnv::resource_index(&name) {
 				self.resource_ids.insert(path, vec![id]);
 			}
 		}
@@ -47,8 +46,7 @@ impl Reloads {
 			if shared {
 				self.resource_ids.remove(&resource.path);
 				warnings.push(format!(
-					"resource reload: {} has the same bytes as resource {}, so they share an ID. Later edits to {} will not change appearances that \
-					 use the shared ID",
+					"resource reload: {} has the same bytes as resource {}. Later edits to {} will not change appearances",
 					resource.path, resource.id, resource.path
 				));
 			} else {
@@ -107,10 +105,7 @@ impl Server {
 				let mut waiting = request.clone();
 				let mut early = vec![];
 				let mut failures = vec![];
-				let early_init = request
-					.global_init
-					.as_ref()
-					.map(|init| crate::hot_reload::early_global_init(init, request));
+				let (staged_next, early_init) = crate::hot_reload::stage_early_reload(request);
 				if let Some(Err(e)) = &early_init {
 					early.push(format!("{}: reboot will use the build's global and static initializers", e));
 				}
@@ -128,10 +123,11 @@ impl Server {
 							new_vars: globals,
 							..Default::default()
 						},
+						source_globals: crate::hot_reload::current_source_globals(),
 						..Default::default()
 					};
 					if crate::world_resources::not_built(&alone).is_empty() {
-						let result = self.apply_hot_reload(&alone, from);
+						let result = self.apply_hot_reload(&alone, from, true);
 						if result.applied {
 							waiting.global_init = None;
 							waiting.plan.new_vars = others;
@@ -140,13 +136,13 @@ impl Server {
 						failures = result.failures;
 					}
 				}
+				crate::hot_reload::commit_staged_deferred(staged_next);
 				self.reloads.waiting_reloads.push((from, waiting));
 				let why = if files.is_empty() {
 					"queued behind an earlier reload and will apply when world/New starts".to_owned()
 				} else {
 					format!(
-						"deferred until world/New because these resource files require the loaded resource cache: {}. Map atoms use the compiled \
-						 code until then",
+						"deferred until world/New for resource files: {}. Map atoms use the compiled code until then",
 						files.join(", ")
 					)
 				};
@@ -160,10 +156,10 @@ impl Server {
 				};
 			}
 		}
-		self.apply_hot_reload(request, from)
+		self.apply_hot_reload(request, from, false)
 	}
 
-	fn apply_hot_reload(&mut self, request: &HotReloadRequest, from: Option<ClientId>) -> HotReloadResult {
+	fn apply_hot_reload(&mut self, request: &HotReloadRequest, from: Option<ClientId>, early: bool) -> HotReloadResult {
 		let mut id_warnings = vec![];
 		let mut with_ids;
 		let request = if request.resources.is_empty() {
@@ -193,8 +189,7 @@ impl Server {
 				for &id in &resource.ids {
 					match owner(id) {
 						Some(other) => id_warnings.push(format!(
-							"resource reload: {} and {} have the same bytes and share an ID. Appearances using that ID will not update. Rebuild to \
-							 separate them",
+							"resource reload: {} and {} have the same bytes, so appearances using them will not update. Rebuild to separate them",
 							path, other
 						)),
 						None => kept.push(id)
@@ -204,16 +199,16 @@ impl Server {
 			}
 			&with_ids
 		};
-		self.eval.in_eval = true;
-		auxtools::instruction_hook::hear_all();
-		self.eval.eval_error = None;
+		auxtools::internals::instruction_hook::hear_all();
+		Evaluation::forget_error();
 
 		let mut warnings = id_warnings;
 		let mut failures = vec![];
 		let mut skipped = vec![];
-		let prepared = Self::prepare_hot_reload(request, &mut warnings, &mut skipped);
+		let prepared = Self::prepare_hot_reload(request, early, &mut warnings, &mut skipped);
 		let result = match prepared {
 			Ok((appended, applied)) => {
+				warnings.extend(hot_reload::stale_text2path_warning(&appended));
 				hot_reload::apply(appended, &mut self.breakpoints.claims, &mut warnings, &mut failures);
 				warnings.extend(applied.warnings);
 				let resent = if applied.appearances.is_empty() {
@@ -246,8 +241,7 @@ impl Server {
 			}
 		};
 
-		self.eval.in_eval = false;
-		if let Some(err) = self.eval.eval_error.take() {
+		if let Some(err) = Evaluation::take_error() {
 			self.notify(format!("Runtime error during hot reload: {}", err));
 		}
 
@@ -260,17 +254,18 @@ impl Server {
 
 	fn prepare_hot_reload(
 		request: &HotReloadRequest,
+		early: bool,
 		warnings: &mut Vec<String>,
 		skipped: &mut Vec<String>
 	) -> Result<(hot_reload::Appended, resource_reload::Applied), Vec<String>> {
 		let added = hot_reload::add_types(&request.plan.new_types)?;
 		let unused_types = |mut errors: Vec<String>| {
-			if added > 0 {
-				errors.push(format!("{} new types remain allocated but unused", added));
+			if added.allocated > 0 {
+				errors.push(format!("{} new types remain allocated but unused", added.allocated));
 			}
 			errors
 		};
-		let prepared = hot_reload::prepare(request, warnings, skipped).map_err(unused_types)?;
+		let prepared = hot_reload::prepare(request, &added.reset, early, warnings, skipped).map_err(unused_types)?;
 		let resources = resource_reload::prepare(&request.resources).map_err(unused_types)?;
 		let appended = hot_reload::append(prepared).map_err(unused_types)?;
 		match resource_reload::apply(&resources) {
@@ -280,6 +275,7 @@ impl Server {
 	}
 
 	pub fn world_data_loaded(&mut self) {
+		crate::hot_reload::deferred_reloads_starting();
 		self.apply_pending_script();
 		for (from, request) in std::mem::take(&mut self.reloads.waiting_reloads) {
 			let result = self.hot_reload(&request, from);

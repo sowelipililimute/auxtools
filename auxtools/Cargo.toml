@@ -5,23 +5,57 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version = "1.88"
+links = "auxtools"
 repository.workspace = true
+documentation = "https://docs.rs/auxtools"
+readme = "README.md"
 license.workspace = true
+keywords = ["byond", "dm", "ss13", "hooking", "ffi"]
+categories = ["api-bindings", "development-tools::ffi", "game-development"]
+include = ["/build.rs", "/src", "/README.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+targets = ["i686-unknown-linux-gnu", "i686-pc-windows-msvc"]
+
+[features]
+internals = ["dep:ctor"]
 
 [build-dependencies]
 cc = "1.0"
 
 [dependencies]
-auxtools-impl = { path = "../auxtools-impl", version = "0.1.0", package = "auxtools-impl" }
-byond-scan = { workspace = true }
+auxtools-impl = { path = "../auxtools-impl", version = "=4.1.6-dev" }
 inventory = "0.3"
-ahash = "0.8"
-fxhash = "0.2"
-ctor = "0.2"
+ctor = { version = "0.2", optional = true }
 retour = { workspace = true }
+byond-scan = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["libloaderapi"] }
+
+[[example]]
+name = "text_distance"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "list_queries"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "weak_watchers"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "world_state"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "error_handling"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "check_recipes"
+required-features = ["internals"]
 
 [lints]
 workspace = true

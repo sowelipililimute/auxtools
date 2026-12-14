@@ -1,4 +1,7 @@
 var/rounds = 0
+var/list/woken = list()
+var/spawn_release = FALSE
+var/branch_sleep_done = 0
 
 #define DOUBLE_IT(x) ((x) * 2)
 #define ANSWER 42
@@ -18,6 +21,7 @@ var/datum/held/held = new
 
 /proc/slow_double(n, wait = 2)
 	sleep(wait)
+	woken += n
 	return n * 2
 
 /proc/slow_fail()
@@ -66,6 +70,12 @@ var/datum/held/held = new
 
 /proc/run_until_stopped()
 	var/said = 0
+	if (fexists("branch_phase_1"))
+		fdel("branch_phase_1")
+		branch_exercise(1)
+	if (fexists("branch_phase_2"))
+		fdel("branch_phase_2")
+		branch_exercise(2)
 	while (!fexists("stop"))
 		world.log << "attach test: [value()]"
 		tally()
@@ -74,9 +84,6 @@ var/datum/held/held = new
 		if (rounds % 5 == 0)
 			if (fexists("fail"))
 				fdel("fail")
-				spawn(0)
-					fail()
-			if (fexists("failing"))
 				spawn(0)
 					fail()
 			if (fexists("reboot"))
@@ -89,6 +96,12 @@ var/datum/held/held = new
 		sleep(1)
 	world.log << "attach test: done"
 	del(world)
+
+/proc/spin()
+	var/x = 0
+	for(var/i in 1 to 3000000)
+		x++
+	return x
 
 /proc/value()
 	return 1
@@ -152,6 +165,108 @@ var/datum/held/held = new
 
 /atom/proc/atom_act()
 	return "atom"
+
+/proc/branch_if_both(both_flag)
+	if (both_flag)
+		return 21
+	return 22
+
+/proc/branch_if_one(one_flag)
+	if (one_flag)
+		return 21
+	return 22
+
+/proc/branch_never_called(never_flag)
+	if (never_flag)
+		return 21
+	return 22
+
+/proc/branch_loops()
+	var/total = 0
+	for (var/range_i in 1 to 3)
+		total += range_i
+	for (var/step_j in 1 to 5 step 2)
+		total += step_j
+	for (var/iter_x in list(10, 20))
+		total += iter_x
+	return total
+
+/proc/branch_short_circuit(sc_a, sc_b)
+	if (sc_a && sc_b)
+		return 21
+	if (sc_a || sc_b)
+		return 22
+	return 20
+
+/proc/branch_switch(sw_val)
+	switch (sw_val)
+		if (1, 2)
+			return "shared"
+		if (3)
+			return "three"
+		else
+			return "other"
+
+/proc/branch_switch_range(swr_val)
+	switch (swr_val)
+		if (1 to 3)
+			return "range"
+		if (10)
+			return "ten"
+		else
+			return "other"
+
+/proc/branch_null_safe(datum/held/ns_target)
+	var/ns_count = ns_target?.count
+	return ns_count
+
+/proc/branch_sleeping(sleep_flag)
+	if (sleep_flag)
+		sleep(1)
+	if (sleep_flag == 1)
+		branch_sleep_done++
+	else
+		branch_sleep_done++
+
+/proc/branch_across_reboot(reboot_phase)
+	if (reboot_phase == 1)
+		return "first"
+	return "second"
+
+/proc/branch_pick(pick_weight, pick_alt)
+	var/pick_a = pick(prob(50); 1, pick_alt)
+	var/pick_b = pick(pick_weight; 1, 2)
+	return pick_a + pick_b
+
+/proc/branch_exercise(phase)
+	branch_across_reboot(phase)
+	if (phase == 1)
+		branch_if_both(1)
+		branch_if_both(0)
+		branch_if_one(1)
+		branch_loops()
+		branch_short_circuit(0, 1)
+		branch_short_circuit(1, 0)
+		branch_short_circuit(1, 1)
+		branch_short_circuit(0, 0)
+		branch_switch(1)
+		branch_switch(2)
+		branch_switch(3)
+		branch_switch(9)
+		branch_switch_range(2)
+		branch_switch_range(10)
+		branch_switch_range(99)
+		branch_null_safe(held)
+		branch_null_safe(null)
+		for (var/pick_k in 1 to 4)
+			branch_pick(50, 2)
+		branch_sleep_done = 0
+		spawn(0)
+			branch_sleeping(1)
+		spawn(0)
+			branch_sleeping(0)
+		while (branch_sleep_done < 2)
+			sleep(1)
 
 /proc/last_in_file()
 	return "last [rounds]"

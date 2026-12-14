@@ -1,6 +1,7 @@
 use dreammaker::ast::{
-    Case, Expression, Follow, ForKeyValueStatement, ForListStatement, ForRangeStatement, MiniExpr,
-    Parameter, Prefab, Spanned, Statement, Term, VarStatement, VarType,
+    self, Case, Expression, Follow, ForKeyValueStatement, ForListStatement, ForListVar,
+    ForRangeStatement, Ident, MiniExpr, Parameter, Prefab, Spanned, Statement, Term, VarStatement,
+    VarType,
 };
 use dreammaker::constants::{Constant, Pop};
 use dreammaker::objtree::ProcValue;
@@ -88,7 +89,7 @@ pub(crate) fn walk_statement<'a>(statement: &'a Statement, each: &mut dyn FnMut(
         Statement::ForList(for_list) => {
             let ForListStatement {
                 var_type,
-                name,
+                var,
                 input_type: _,
                 in_list,
                 block,
@@ -96,7 +97,7 @@ pub(crate) fn walk_statement<'a>(statement: &'a Statement, each: &mut dyn FnMut(
             if let Some(var_type) = var_type {
                 type_names(var_type, each);
             }
-            each(Node::Name(name.as_str()));
+            loop_var(var, each);
             optional(in_list, each);
             walk_block(block, each);
         }
@@ -112,15 +113,17 @@ pub(crate) fn walk_statement<'a>(statement: &'a Statement, each: &mut dyn FnMut(
             if let Some(var_type) = var_type {
                 type_names(var_type, each);
             }
-            each(Node::Name(key.as_str()));
-            each(Node::Name(value.as_str()));
+            loop_var(key, each);
+            loop_var(value, each);
             optional(in_list, each);
             walk_block(block, each);
         }
         Statement::ForRange(for_range) => {
             let ForRangeStatement {
+                keyword: _,
                 var_type,
-                name,
+                var,
+                input_type: _,
                 start,
                 end,
                 step,
@@ -129,7 +132,7 @@ pub(crate) fn walk_statement<'a>(statement: &'a Statement, each: &mut dyn FnMut(
             if let Some(var_type) = var_type {
                 type_names(var_type, each);
             }
-            each(Node::Name(name.as_str()));
+            loop_var(var, each);
             walk_expression(start, each);
             walk_expression(end, each);
             optional(step, each);
@@ -181,11 +184,7 @@ pub(crate) fn walk_statement<'a>(statement: &'a Statement, each: &mut dyn FnMut(
             catch_block,
         } => {
             walk_block(try_block, each);
-            for path in catch_params.iter() {
-                for part in path.iter() {
-                    each(Node::Name(part.as_str()));
-                }
-            }
+            all(catch_params, each);
             walk_block(catch_block, each);
         }
         Statement::Continue(label) | Statement::Break(label) => {
@@ -198,6 +197,35 @@ pub(crate) fn walk_statement<'a>(statement: &'a Statement, each: &mut dyn FnMut(
             each(Node::Name(name.as_str()));
             walk_block(block, each);
         }
+    }
+}
+
+pub fn catch_declarations(params: &[Expression]) -> Vec<&ast::CatchVar> {
+    params.iter().filter_map(catch_declaration).collect()
+}
+
+fn catch_declaration(param: &Expression) -> Option<&ast::CatchVar> {
+    let Expression::Base { term, follow } = param else {
+        return None;
+    };
+    let dereferenced = follow
+        .iter()
+        .all(|f| matches!(f.elem, Follow::Unary(dreammaker::ast::UnaryOp::Dereference)));
+    match &term.elem {
+        Term::CatchVar(var) if follow.is_empty() => Some(var),
+        Term::Expr(inner) if dereferenced => catch_declaration(inner),
+        _ => None,
+    }
+}
+
+pub fn catch_stored_name(place: &Expression) -> Option<&Ident> {
+    match place {
+        Expression::Base { term, follow } if follow.is_empty() => match &term.elem {
+            Term::Ident(name) => Some(name),
+            Term::Expr(inner) => catch_stored_name(inner),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -237,6 +265,7 @@ fn walk_term<'a>(term: &'a Term, each: &mut dyn FnMut(Node<'a>)) {
     each(Node::Term(term));
     match term {
         Term::Null
+        | Term::Omitted
         | Term::Int(_)
         | Term::Float(_)
         | Term::String(_)
@@ -246,6 +275,13 @@ fn walk_term<'a>(term: &'a Term, each: &mut dyn FnMut(Node<'a>)) {
         | Term::__TYPE__
         | Term::__IMPLIED_TYPE__ => {}
         Term::Ident(name) | Term::GlobalIdent(name) => each(Node::Name(name.as_str())),
+        Term::CatchVar(var) => {
+            type_names(&var.var_type, each);
+            each(Node::Name(var.name.as_str()));
+            for size in var.sizes.iter().flatten() {
+                walk_expression(size, each);
+            }
+        }
         Term::Expr(inner) => walk_expression(inner, each),
         Term::Prefab(prefab) => walk_prefab(prefab, each),
         Term::InterpString(_, parts) => {
@@ -257,9 +293,11 @@ fn walk_term<'a>(term: &'a Term, each: &mut dyn FnMut(Node<'a>)) {
             each(Node::Name(name.as_str()));
             all(args, each);
         }
-        Term::SelfCall(args) | Term::ParentCall(args) | Term::List(args) | Term::Alist(args) => {
-            all(args, each)
-        }
+        Term::SelfCall(args)
+        | Term::ParentCall(args)
+        | Term::List(args)
+        | Term::Alist(args)
+        | Term::SizedList(args) => all(args, each),
         Term::NewImplicit { args } => maybe_all(args, each),
         Term::NewPrefab { prefab, args } => {
             walk_prefab(prefab, each);
@@ -329,10 +367,14 @@ fn declared<'a>(var: &'a VarStatement, each: &mut dyn FnMut(Node<'a>)) {
         var_type,
         name,
         value,
+        list_sizes,
     } = var;
     type_names(var_type, each);
     each(Node::Name(name.as_str()));
     optional(value, each);
+    for size in list_sizes.iter() {
+        walk_expression(size, each);
+    }
 }
 
 fn type_names<'a>(var_type: &'a VarType, each: &mut dyn FnMut(Node<'a>)) {
@@ -343,6 +385,13 @@ fn type_names<'a>(var_type: &'a VarType, each: &mut dyn FnMut(Node<'a>)) {
     } = var_type;
     for part in type_path.iter() {
         each(Node::Name(part.as_str()));
+    }
+}
+
+fn loop_var<'a>(var: &'a ForListVar, each: &mut dyn FnMut(Node<'a>)) {
+    match var {
+        ForListVar::Name(name) => each(Node::Name(name.as_str())),
+        ForListVar::Place(place) => walk_expression(place, each),
     }
 }
 

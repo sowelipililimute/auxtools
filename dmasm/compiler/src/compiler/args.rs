@@ -1,4 +1,4 @@
-use dreammaker::ast::{AssignOp, Expression, Follow, ListAccessKind, PropertyAccessKind, Term};
+use dreammaker::ast::{AssignOp, Expression, Term};
 
 use crate::{
     compiler::{CompileError, Compiler, EvalKind},
@@ -22,28 +22,18 @@ fn unroll(expr: &Expression) -> &Expression {
     }
 }
 
-fn can_short_circuit(expr: &Expression) -> bool {
-    match expr {
-        Expression::Base { term: _, follow } => {
-            for follow in follow {
-                match follow.elem {
-                    Follow::Index(ListAccessKind::Safe, _) => return true,
-                    Follow::Field(PropertyAccessKind::SafeDot, _) => return true,
-                    Follow::Field(PropertyAccessKind::SafeColon, _) => return true,
-                    Follow::Call(PropertyAccessKind::SafeDot, _, _) => return true,
-                    Follow::Call(PropertyAccessKind::SafeColon, _, _) => return true,
-
-                    _ => {}
-                }
-            }
-
-            false
+fn argument_lhs_uses_safe_access(lhs: &Expression) -> bool {
+    fn uses_safe_access(expr: &Expression) -> bool {
+        match expr {
+            Expression::Base { follow, .. } => follow
+                .iter()
+                .any(|f| super::statements::is_safe_follow(&f.elem)),
+            Expression::AssignOp { lhs, .. } => uses_safe_access(lhs),
+            Expression::BinaryOp { .. } | Expression::TernaryOp { .. } => false,
         }
-
-        Expression::AssignOp { op: _, lhs, rhs: _ } => can_short_circuit(lhs),
-        Expression::BinaryOp { .. } => false,
-        Expression::TernaryOp { .. } => false,
     }
+
+    uses_safe_access(unroll(lhs))
 }
 
 fn has_assoc_argument(context: ArgsContext, args: &[Expression]) -> Result<bool, CompileError> {
@@ -58,7 +48,7 @@ fn has_assoc_argument(context: ArgsContext, args: &[Expression]) -> Result<bool,
                     rhs: _,
                 } = arg
                 {
-                    if can_short_circuit(unroll(lhs)) {
+                    if argument_lhs_uses_safe_access(lhs) {
                         continue;
                     }
 
@@ -76,7 +66,7 @@ fn has_assoc_argument(context: ArgsContext, args: &[Expression]) -> Result<bool,
                     rhs: _,
                 } = unroll(arg)
                 {
-                    if can_short_circuit(unroll(lhs)) {
+                    if argument_lhs_uses_safe_access(lhs) {
                         continue;
                     }
 
@@ -244,4 +234,74 @@ fn do_assoc(
     }
 
     Ok(ArgsResult::Assoc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ByondVersion;
+
+    fn call_args(code: &str) -> Vec<Expression> {
+        match super::super::parse_expr(code, ByondVersion::LATEST).unwrap() {
+            Expression::Base { term, follow } if follow.is_empty() => match term.elem {
+                Term::Call(_, args) => args.into_vec(),
+                other => panic!("expected call, got {:?}", other),
+            },
+            other => panic!("expected call expression, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn safe_access_in_argument_lhs_does_not_make_call_or_list_associative() {
+        for expr in [
+            "a?.b = 1",
+            "a?:b = 1",
+            "a?[1] = 1",
+            "a?.f() = 1",
+            "a?:f() = 1",
+            "(a?.b) = 1",
+            "((a?[1])) = 1",
+            "a?.b = c = 1",
+            "(a?.b = c) = 1",
+        ] {
+            let args = call_args(&format!("f({expr})"));
+            assert!(
+                !has_assoc_argument(ArgsContext::Proc, &args).unwrap(),
+                "proc call should not be associative for {}",
+                expr
+            );
+            assert!(
+                !has_assoc_argument(ArgsContext::List, &args).unwrap(),
+                "list() should not be associative for {}",
+                expr
+            );
+        }
+    }
+
+    #[test]
+    fn parenthesized_and_mixed_named_arguments_follow_context_rules() {
+        let paren_arg = call_args("f((a = 1))");
+        assert!(!has_assoc_argument(ArgsContext::Proc, &paren_arg).unwrap());
+        assert!(has_assoc_argument(ArgsContext::List, &paren_arg).unwrap());
+
+        let paren_lhs = call_args("f((a) = 1)");
+        assert!(!has_assoc_argument(ArgsContext::Proc, &paren_lhs).unwrap());
+        assert!(has_assoc_argument(ArgsContext::List, &paren_lhs).unwrap());
+
+        let paren_safe_arg = call_args("f((a?.b = 1))");
+        assert!(!has_assoc_argument(ArgsContext::Proc, &paren_safe_arg).unwrap());
+        assert!(!has_assoc_argument(ArgsContext::List, &paren_safe_arg).unwrap());
+
+        for mixed in ["f(a?.b = 1, key = 2)", "f(key = 1, a?.b = 2)"] {
+            let args = call_args(mixed);
+            assert!(has_assoc_argument(ArgsContext::Proc, &args).unwrap());
+            assert!(has_assoc_argument(ArgsContext::List, &args).unwrap());
+        }
+
+        for plain in ["f(a.b = 1)", "f(a:b = 1)", "f(a[1] = 1)"] {
+            let args = call_args(plain);
+            assert!(has_assoc_argument(ArgsContext::Proc, &args).unwrap());
+            assert!(has_assoc_argument(ArgsContext::List, &args).unwrap());
+        }
+    }
 }

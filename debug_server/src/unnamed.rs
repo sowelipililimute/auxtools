@@ -1,4 +1,7 @@
-use auxtools::{raw_types::procs::ProcId, runtime_tables, Proc};
+use auxtools::{
+	internals::{raw_types::procs::ProcId, runtime_tables},
+	Proc
+};
 
 use auxtools_protocol::{ProcRef, Reloaded, GLOBAL_INIT};
 
@@ -8,15 +11,15 @@ const IN_LIST: &str = "(in list)";
 const OTHER: &str = "(var initializer)";
 
 pub fn proc_ref(proc: &Proc) -> ProcRef {
-	if !proc.path.is_empty() {
+	if !proc.path().is_empty() {
 		return ProcRef {
-			path: proc.path.clone(),
+			path: proc.path().to_owned(),
 			override_id: proc.override_id()
 		};
 	}
-	if let Some(now) = Proc::from_id(proc.id).filter(|now| !now.path.is_empty()) {
+	if let Some(now) = crate::proc_by_id(proc.id()).filter(|now| !now.path().is_empty()) {
 		return ProcRef {
-			path: now.path,
+			path: now.path().to_owned(),
 			override_id: 0
 		};
 	}
@@ -39,10 +42,10 @@ pub fn proc_name(proc: &Proc) -> String {
 
 pub fn find(path: &str, override_id: u32) -> Option<Proc> {
 	if !path.starts_with('(') {
-		return Proc::find_override(path, override_id);
+		return crate::byond().proc_override(path, override_id);
 	}
 	if path == OTHER {
-		return Proc::find_override("", override_id);
+		return crate::byond().proc_override("", override_id);
 	}
 	let kinds = UnnamedProcKinds::read().ok()?;
 	let id = match (path, override_id) {
@@ -50,7 +53,7 @@ pub fn find(path: &str, override_id: u32) -> Option<Proc> {
 		(IN_LIST, n) => *kinds.in_lists.get(n as usize)?,
 		_ => return None
 	};
-	Proc::from_id(ProcId(id))
+	crate::proc_by_id(ProcId::new(id))
 }
 
 struct UnnamedProcKinds {
@@ -60,22 +63,23 @@ struct UnnamedProcKinds {
 
 impl UnnamedProcKinds {
 	fn read() -> Result<Self, String> {
-		let in_lists = runtime_tables::in_list_procs()?;
-		let global_init = Proc::overrides("")
+		let in_lists = unsafe { runtime_tables::in_list_procs() }?;
+		let global_init = crate::byond()
+			.proc_overrides("")
 			.iter()
-			.map(|proc| proc.id)
+			.map(|proc| proc.id())
 			.filter(|&id| {
-				Proc::from_id(id).is_some_and(|now| now.path.is_empty())
-					&& !in_lists.contains(&id.0)
-					&& hot_reload::reloaded(id.0) != Some(Reloaded::Added)
+				crate::proc_by_id(id).is_some_and(|now| now.path().is_empty())
+					&& !in_lists.contains(&id.index())
+					&& hot_reload::reloaded(id.index()) != Some(Reloaded::Added)
 			})
-			.map(|id| id.0)
+			.map(|id| id.index())
 			.max();
 		Ok(Self { in_lists, global_init })
 	}
 
 	fn name(&self, proc: &Proc) -> Option<ProcRef> {
-		let id = proc.id.0;
+		let id = proc.id().index();
 		let (path, override_id) = if self.global_init == Some(id) {
 			(GLOBAL_INIT, 0)
 		} else {

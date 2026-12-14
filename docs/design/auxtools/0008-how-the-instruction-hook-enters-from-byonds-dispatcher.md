@@ -1,88 +1,57 @@
 # Entering the instruction hook from BYOND's dispatcher
 
-BYOND's instruction dispatcher (`execute_instruction`) keeps the running frame and opcode in
-registers while leaving `EAX`, `ECX`, and `EDX` live across the dispatch jump. Because no calling
-convention supported by Rust matches this register state, auxtools enters its instruction hook
-through custom assembly stubs: `detour` first tries patching the dispatcher's opcode jump table and
-falls back to a whole-function detour if the table is not found.
+BYOND's dispatcher (`execute_instruction`) keeps the frame and opcode in registers and leaves `EAX`,
+`ECX`, and `EDX` live across the dispatch jump. Because no Rust calling convention matches, auxtools
+enters its instruction hook through assembly stubs. `detour` first patches the dispatcher's opcode
+jump table and falls back to detouring the whole function when the table cannot be found or used.
 
-## Dispatcher registers and frame layout
+The frame and opcode registers are `EDI`/`EDX` on Windows, `EDI`/`ECX` on Linux before `515.1644`,
+and `ESI`/`EBX` on Linux from `515.1644`.
 
-The registers used by `execute_instruction` vary by platform and BYOND build:
+## Jump-table stubs and page permissions
 
-| Build | Frame | Opcode |
-|---|---|---|
-| Windows | EDI | EDX |
-| Linux before 515.1644 | EDI | ECX |
-| Linux from 515.1644 (`LINUX_FRAMELESS`) | ESI | EBX |
+`take_table` requires every original table entry to lie inside BYOND's own executable code (the
+executable segments of `libbyond.so` or executable sections of `byondcore.dll`, checked through
+`byond-scan`'s `Module::current` and `is_executable`). An entry outside BYOND's code means another
+library (such as a second library built on auxtools) has already patched the table, and chaining
+stubs could dispatch one instruction forever. Checking BYOND's executable ranges rather than a fixed
+distance from the dispatcher catches foreign stubs mapped nearby and tolerates future BYOND builds
+whose opcode handlers sit further away. `take_table` also checks that no entry matches auxtools' own
+stubs as a direct statement of the rule, though that check cannot fire in practice because auxtools'
+stubs never lie inside BYOND's executable code and each loaded auxtools library takes the table at
+most once. When `take_table` refuses the table, auxtools falls back to detouring the whole
+dispatcher.
 
-The start of a frame has this layout (described by `FrameStart`):
+To avoid a call per instruction, the stubs and `about_to_run` read the bytecode pointer at frame
+offset `0x10` and the bytecode offset at `0x14` directly. Before installing, `take_table` checks
+that byte 3 of the dispatcher is `0x14` and byte 6 is `0x10` (its first two frame reads), because
+two of the registry's dispatcher signatures (Linux 516 and Windows) leave those displacements as
+wildcards. A build with a different frame layout or register assignment needs new stubs and a new
+assembly entry, and this check refuses the table stubs if the layout moves.
 
-| Offset | Field |
-|---|---|
-| 0x00 | proc instance pointer |
-| 0x04 | parent frame |
-| 0x08 | file name |
-| 0x0C | line |
-| 0x10 | bytecode pointer |
-| 0x14 | bytecode offset (u16) |
+Each stub pushes `EAX`, `ECX`, `EDX`, and the frame before calling into Rust and restores them
+afterward because the dispatcher keeps those registers live, and the 16 bytes pushed keep the Linux
+stack 16-byte aligned at the call. If the handler changed the bytecode, offset, or opcode, the stub
+re-dispatches from the start of the dispatcher, and otherwise it jumps to BYOND's original entry.
 
-BYOND 516 has `0x18D` opcodes, and BYOND 515 has `0x179`.
+A jump table can share memory pages with executable code (for example in Windows BYOND), so making
+it writable must never remove execute access, or the process crashes. On Linux, `writable` reads
+`/proc/self/maps` and fails without changing anything when it cannot confirm the pages' current
+protection, because a wrong guess could strip execute access from code. On Windows, `writable`
+requests `PAGE_EXECUTE_READWRITE` first and only then narrows pages that were data-only back to
+read-write, so code pages never lose execute access even briefly.
 
-## Jump-table stubs
+## Whole-function detour and limits
 
-`take_table` locates the dispatcher's opcode jump table by scanning for a
-`cmp REGISTER, last opcode`, a near or short `ja` to the unknown-opcode path, and a
-`jmp [table + REGISTER * 4]`. The opcode count is the compared value plus one, up to `MOST_OPCODES`
-(`0x200`). Every table entry must lie within `0x100000` bytes of the dispatcher so chained stubs
-cannot dispatch one instruction forever. On every supported build, BYOND's entries are within
-`0x1A000`. `take_table` saves BYOND's entries in `ORIGINAL_TABLE` and points every entry at a stub.
-A detour on the unknown-opcode path handles opcodes past the end of the table.
-
-- **Naked stubs:** Each platform and register pair has its own set of naked stubs: `table_stub_*`,
-  `first_stub_*`, and `unknown_stub_*`.
-- **Register and stack preservation:** Each stub pushes `EAX`, `ECX`, `EDX`, and the frame before
-  calling into Rust, then restores them afterward because the dispatcher keeps `EAX`, `ECX`, and
-  `EDX` live. The 16 bytes pushed also keep the stack 16-byte aligned at the call site on Linux.
-- **Direct frame reads:** To avoid a function call on every instruction, the stubs and
-  `about_to_run` read the bytecode pointer at `0x10` and the bytecode offset at `0x14` directly.
-  Before installing anything, `take_table` verifies that byte 3 of the dispatcher's code is `0x14`
-  and byte 6 is `0x10` (the displacements of its first two frame reads). Two of the registry's
-  signature masks do not check them.
-- **Re-dispatch on change:** After running the handler, `instruction_dispatched` returns `1` if the
-  bytecode, offset, or opcode changed. The stub then jumps back to the start of the dispatcher to
-  dispatch again. Otherwise it jumps to BYOND's original entry for the opcode.
-
-## Whole-function detour
-
-If `take_table` cannot find or use the jump table, auxtools detours the start of
-`execute_instruction` with an assembly entry point, `execute_instruction_hook`. One assembly file
-exists per platform and toolchain (`execute_instruction_hook.unix.S`, `.windows.S` for MinGW, and
-`.windows.asm` for MSVC), and `build.rs` compiles the appropriate file with `cc`. Linux before
-`515.1644` uses `execute_instruction_hook_edi`.
-
-- The entry passes the frame register to `handle_instruction`. On Linux it saves `ECX` and `EDX` and
-  pads the stack to 16 bytes. On Windows it saves `EAX` and `ECX`.
-- After the call, the entry moves `EAX` back into the frame register. `handle_instruction` must
-  therefore return the frame in `EAX`. It returns the frame it was given, which is
-  `*CURRENT_EXECUTION_CONTEXT` when the dispatcher calls in.
-- The entry then loads the original's trampoline address into `EAX` and jumps to it.
-
-`execute_instruction_hook` has no standard calling convention. It is installed solely as BYOND's
-dispatch target and must never be called from Rust.
-
-## Caveats
-
-- A new BYOND build with a different frame layout or register assignment requires new stubs and a
-  new assembly entry. The `0x14` and `0x10` displacement check refuses the table stubs if a build's
-  layout changes.
-- `handle_instruction` does not follow a frame switch and returns the frame it was called with.
-- The instruction handler runs without a panic guard, so any panic that escapes it aborts the world
-  process.
+The whole-function entry (`execute_instruction_hook`) has no standard calling convention and must
+never be called from Rust. After calling `handle_instruction`, it moves `EAX` back into the frame
+register, so `handle_instruction` must return the frame in `EAX`. As a deliberate limit,
+`handle_instruction` returns the frame it was called with and does not follow a frame switch. The
+instruction handler runs without a panic guard, so a panic escaping it aborts the world process.
 
 ## Applies to
 
-- `auxtools/src/instruction_hook.rs`: `take_table`, `detour`, `handle_instruction`,
+- `auxtools/src/instruction_hook.rs`: `take_table`, `writable`, `detour`, `handle_instruction`,
   `instruction_dispatched`, `about_to_run`, `FrameStart`, `MOST_OPCODES`, `table_stub!`,
   `unknown_stub!`, `execute_instruction_hook`
 - `auxtools/src/instruction_hook/`: platform assembly entry files

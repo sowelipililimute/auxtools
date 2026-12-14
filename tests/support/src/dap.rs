@@ -1,5 +1,5 @@
 use std::{
-	collections::VecDeque,
+	collections::{HashMap, VecDeque},
 	io::{BufRead, BufReader, Read, Write},
 	path::Path,
 	process::{Child, ChildStdin, Stdio},
@@ -55,6 +55,7 @@ pub struct Launcher {
 	messages: mpsc::Receiver<Value>,
 	seq: i64,
 	pub events: VecDeque<Value>,
+	pub responses: HashMap<i64, Value>,
 	pub output: String,
 	pub categories: Vec<(String, String)>,
 	pub outputs: Vec<Value>,
@@ -111,6 +112,7 @@ impl Launcher {
 			messages,
 			seq: 1,
 			events: VecDeque::new(),
+			responses: HashMap::new(),
 			output: String::new(),
 			categories: vec![],
 			outputs: vec![],
@@ -162,19 +164,56 @@ impl Launcher {
 		response["body"].clone()
 	}
 
+	fn record_message(&mut self, message: Value, ignore_output: bool) {
+		if message["type"] == "response" {
+			if let Some(seq) = message["request_seq"].as_i64() {
+				self.responses.insert(seq, message);
+			}
+		} else if message["type"] == "event" && !(ignore_output && message["event"] == "output") {
+			self.events.push_back(message);
+		}
+	}
+
+	pub fn response_within(&mut self, seq: i64, wait: Duration) -> Option<Value> {
+		if let Some(response) = self.responses.remove(&seq) {
+			return Some(response);
+		}
+		let deadline = Instant::now() + wait;
+		loop {
+			let message = self.poll_message(deadline)?;
+			if message["type"] == "response" && message["request_seq"] == seq {
+				return Some(message);
+			}
+			self.record_message(message, false);
+		}
+	}
+
+	#[track_caller]
+	pub fn response_for(&mut self, seq: i64) -> Value {
+		match self.response_within(seq, TIMEOUT) {
+			Some(response) => response,
+			None => panic!("timed out waiting for response to request {}; output:\n{}", seq, self.output)
+		}
+	}
+
+	#[track_caller]
+	pub fn collect_messages_until(&mut self, mut done: impl FnMut(&[Value]) -> bool) -> Vec<Value> {
+		let deadline = Instant::now() + TIMEOUT;
+		let mut seen = vec![];
+		while !done(&seen) {
+			let message = self.next_message(deadline);
+			if message["type"] == "event" && message["event"] == "output" {
+				continue;
+			}
+			seen.push(message);
+		}
+		seen
+	}
+
 	#[track_caller]
 	pub fn try_request(&mut self, command: &str, arguments: Value) -> Value {
 		let seq = self.send(command, arguments);
-		let deadline = Instant::now() + TIMEOUT;
-		loop {
-			let message = self.next_message(deadline);
-			if message["type"] == "response" && message["request_seq"] == seq {
-				return message;
-			}
-			if message["type"] == "event" {
-				self.events.push_back(message);
-			}
-		}
+		self.response_for(seq)
 	}
 
 	#[track_caller]
@@ -199,12 +238,10 @@ impl Launcher {
 		let deadline = Instant::now() + wait;
 		loop {
 			let message = self.poll_message(deadline)?;
-			if message["type"] == "event" {
-				if message["event"] == name {
-					return Some(message);
-				}
-				self.events.push_back(message);
+			if message["type"] == "event" && message["event"] == name {
+				return Some(message);
 			}
+			self.record_message(message, false);
 		}
 	}
 
@@ -221,11 +258,23 @@ impl Launcher {
 		}
 	}
 
+	#[track_caller]
+	pub fn problems_until(&mut self, what: &str, wanted: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+		let deadline = Instant::now() + TIMEOUT;
+		loop {
+			let Some(event) = self.event_within("auxtoolsReload", deadline.saturating_duration_since(Instant::now())) else {
+				panic!("no hot reload problems {}; output:\n{}", what, self.output)
+			};
+			let problems = event["body"]["problems"].as_array().cloned().unwrap_or_default();
+			if wanted(&problems) {
+				return problems;
+			}
+		}
+	}
+
 	pub fn has_event(&mut self, name: &str) -> bool {
 		while let Some(message) = self.poll_message(Instant::now()) {
-			if message["type"] == "event" {
-				self.events.push_back(message);
-			}
+			self.record_message(message, false);
 		}
 		self.events.iter().any(|e| e["event"] == name)
 	}
@@ -478,16 +527,16 @@ impl Launcher {
 			.map(|(command, arguments)| self.send(command, arguments.clone()))
 			.collect();
 		let deadline = Instant::now() + TIMEOUT;
-		let mut responses: Vec<Option<Value>> = vec![None; seqs.len()];
+		let mut responses: Vec<Option<Value>> = seqs.iter().map(|seq| self.responses.remove(seq)).collect();
 		while responses.iter().any(Option::is_none) {
 			let message = self.next_message(deadline);
 			if message["type"] == "response" {
 				if let Some(at) = seqs.iter().position(|seq| message["request_seq"] == *seq) {
 					responses[at] = Some(message);
+					continue;
 				}
-			} else if message["type"] == "event" {
-				self.events.push_back(message);
 			}
+			self.record_message(message, false);
 		}
 		responses.into_iter().flatten().collect()
 	}
@@ -518,9 +567,7 @@ impl Launcher {
 		let deadline = Instant::now() + TIMEOUT;
 		while self.output.matches(text).count() < count {
 			let message = self.next_message(deadline);
-			if message["type"] == "event" && message["event"] != "output" {
-				self.events.push_back(message);
-			}
+			self.record_message(message, true);
 		}
 	}
 
@@ -531,9 +578,7 @@ impl Launcher {
 			let Some(message) = self.poll_message(deadline) else {
 				panic!("timed out waiting for {}; output:\n{}", what, self.output);
 			};
-			if message["type"] == "event" && message["event"] != "output" {
-				self.events.push_back(message);
-			}
+			self.record_message(message, true);
 		}
 	}
 

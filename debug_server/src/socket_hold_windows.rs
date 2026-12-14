@@ -15,7 +15,10 @@ use winapi::um::{
 
 pub const HOLD_VAR: &str = "AUXTOOLS_HOLD_SOCKETS";
 
-const HOLD: Duration = Duration::from_secs(90);
+const HUB_TIMEOUT_SECONDS: u64 = 60;
+const HOLD_MARGIN_SECONDS: u64 = 30;
+const HOLD: Duration = Duration::from_secs(HUB_TIMEOUT_SECONDS + HOLD_MARGIN_SECONDS);
+const SD_BOTH: i32 = 2;
 
 type Close = unsafe extern "system" fn(usize) -> i32;
 type Shutdown = unsafe extern "system" fn(usize, i32) -> i32;
@@ -79,7 +82,7 @@ unsafe extern "system" fn held_close(socket: usize) -> i32 {
 	if held.iter().any(|&(_, at)| at == socket) {
 		return 0;
 	}
-	shutdown(socket, 2);
+	shutdown(socket, SD_BOTH);
 	held.push_back((now, socket));
 	while let Some(&(since, old)) = held.front() {
 		if now.duration_since(since) < HOLD {

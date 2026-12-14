@@ -13,6 +13,7 @@ fn finds_globals_and_static_locals() {
     let value = ty.get().procs.get("f").unwrap().value.last().unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty,
         name: "f",
         value,

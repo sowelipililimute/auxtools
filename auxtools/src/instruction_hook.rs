@@ -6,6 +6,7 @@ use std::{
 	}
 };
 
+use byond_scan::Module;
 use retour::RawDetour;
 
 use crate::raw_types;
@@ -19,7 +20,7 @@ extern "C" {
 	fn execute_instruction_hook_edi();
 }
 
-type Handler = fn(*mut raw_types::procs::ExecutionContext);
+type Handler = fn(crate::Byond, *mut raw_types::procs::ExecutionContext);
 
 static mut HANDLER: Option<Handler> = None;
 static mut TIMED: bool = false;
@@ -41,14 +42,14 @@ static mut DETOURED: bool = false;
 /// handler may redirect the frame to different bytecode or another offset, and
 /// BYOND executes the instruction found there.
 ///
-/// The handler runs without [`crate::guard`]. A panic that unwinds out of
+/// The handler runs without [`crate::catch_panic`]. A panic that unwinds out of
 /// `handler` aborts the world process.
 ///
 /// # Errors
 ///
 /// Returns an error if BYOND's `execute_instruction` function cannot be found
 /// or hooked on the running build.
-pub fn set_handler(handler: Handler) -> Result<(), String> {
+pub fn set_handler(_: crate::Byond, handler: Handler) -> Result<(), String> {
 	detour()?;
 	unsafe {
 		HANDLER = Some(handler);
@@ -72,7 +73,7 @@ struct Table {
 	entries: *const AtomicUsize,
 	count: usize,
 	handler_stub: usize,
-	first_stub: usize
+	first_stub: Option<usize>
 }
 
 unsafe impl Send for Table {}
@@ -143,8 +144,8 @@ pub fn hear_only(opcodes: &[u32]) -> bool {
 	for (opcode, original) in originals.iter().enumerate().take(table.count) {
 		let entry = if opcodes.contains(&(opcode as u32)) {
 			table.handler_stub
-		} else if table.first_stub != 0 {
-			table.first_stub
+		} else if let Some(first_stub) = table.first_stub {
+			first_stub
 		} else {
 			*original
 		};
@@ -172,7 +173,7 @@ unsafe fn pass_next(table: &Table, ctx: *mut raw_types::procs::ExecutionContext)
 			PASS_UNKNOWN = true;
 		} else {
 			let entry = (*table.entries.add(opcode)).load(Ordering::SeqCst);
-			if entry == table.handler_stub || (table.first_stub != 0 && entry == table.first_stub && about_to_run(ctx).1 == 0) {
+			if entry == table.handler_stub || (table.first_stub == Some(entry) && about_to_run(ctx).1 == 0) {
 				PASS = 1;
 			}
 		}
@@ -226,12 +227,19 @@ extern "C" fn instruction_unknown(ctx: *mut raw_types::procs::ExecutionContext) 
 
 macro_rules! table_stub {
 	($name:ident, $opcode:literal, $frame:literal) => {
-		table_stub!($name, $opcode, $frame, instruction_dispatched, "");
+		table_stub!($name, $opcode, $frame, instruction_dispatched, "",);
 	};
 	($name:ident, $opcode:literal, $frame:literal, first $called:ident) => {
-		table_stub!($name, $opcode, $frame, $called, concat!("cmp word ptr [", $frame, " + 0x14], 0\njne 3f"));
+		table_stub!(
+			$name,
+			$opcode,
+			$frame,
+			$called,
+			concat!("cmp word ptr [", $frame, " + {frame_offset}], 0\njne 3f"),
+			frame_offset = const std::mem::offset_of!(FrameStart, offset)
+		);
 	};
-	($name:ident, $opcode:literal, $frame:literal, $called:ident, $only:expr) => {
+	($name:ident, $opcode:literal, $frame:literal, $called:ident, $only:expr, $($operands:tt)*) => {
 		#[unsafe(naked)]
 		unsafe extern "C" fn $name() {
 			core::arch::naked_asm!(
@@ -257,7 +265,8 @@ macro_rules! table_stub {
 				pass = sym PASS,
 				dispatched = sym $called,
 				start = sym DISPATCH_START,
-				original = sym ORIGINAL_TABLE
+				original = sym ORIGINAL_TABLE,
+				$($operands)*
 			)
 		}
 	};
@@ -358,57 +367,166 @@ unsafe fn writable(start: usize, length: usize) -> bool {
 	}
 }
 
+const CMP_IMM32: u8 = 0x81;
+const CMP_IMM32_LENGTH: usize = 6;
+const JA_REL32: [u8; 2] = [0x0F, 0x87];
+const JA_REL32_LENGTH: usize = 6;
+const JA_REL8: u8 = 0x77;
+const JA_REL8_LENGTH: usize = 2;
+const JMP_INDEXED: [u8; 2] = [0xFF, 0x24];
+const JMP_INDEXED_LENGTH: usize = 3;
+const FRAME_OFFSET_DISPLACEMENT: usize = 3;
+const FRAME_BYTECODE_DISPLACEMENT: usize = 6;
+
+#[derive(Clone, Copy)]
+enum OpcodeRegister {
+	#[cfg(unix)]
+	Ebx,
+	#[cfg(unix)]
+	Ecx,
+	#[cfg(windows)]
+	Edx
+}
+
+impl OpcodeRegister {
+	const ALL: &[Self] = &[
+		#[cfg(unix)]
+		Self::Ebx,
+		#[cfg(unix)]
+		Self::Ecx,
+		#[cfg(windows)]
+		Self::Edx
+	];
+
+	const fn cmp_modrm(self) -> u8 {
+		match self {
+			#[cfg(unix)]
+			Self::Ebx => 0xFB,
+			#[cfg(unix)]
+			Self::Ecx => 0xF9,
+			#[cfg(windows)]
+			Self::Edx => 0xFA
+		}
+	}
+
+	const fn scaled_index_sib(self) -> u8 {
+		match self {
+			#[cfg(unix)]
+			Self::Ebx => 0x9D,
+			#[cfg(unix)]
+			Self::Ecx => 0x8D,
+			#[cfg(windows)]
+			Self::Edx => 0x95
+		}
+	}
+
+	fn stubs(self) -> Stubs {
+		match self {
+			#[cfg(unix)]
+			Self::Ebx => Stubs {
+				table: table_stub_ebx_esi as *const () as usize,
+				first: Some(first_stub_ebx_esi as *const () as usize),
+				unknown: unknown_stub_esi as *const () as usize
+			},
+			#[cfg(unix)]
+			Self::Ecx => Stubs {
+				table: table_stub_ecx_edi as *const () as usize,
+				first: Some(first_stub_ecx_edi as *const () as usize),
+				unknown: unknown_stub_edi as *const () as usize
+			},
+			#[cfg(windows)]
+			Self::Edx => Stubs {
+				table: table_stub_edx_edi as *const () as usize,
+				first: None,
+				unknown: unknown_stub_edi as *const () as usize
+			}
+		}
+	}
+}
+
+struct Stubs {
+	table: usize,
+	first: Option<usize>,
+	unknown: usize
+}
+
+fn auxtools_stubs() -> Vec<usize> {
+	OpcodeRegister::ALL
+		.iter()
+		.flat_map(|register| {
+			let stubs = register.stubs();
+			[Some(stubs.table), stubs.first, Some(stubs.unknown)]
+		})
+		.flatten()
+		.collect()
+}
+
+struct FoundTable {
+	entries: usize,
+	count: usize,
+	unknown: usize,
+	stubs: Stubs
+}
+
 unsafe fn take_table(execute_instruction: usize) -> Result<(), &'static str> {
 	unsafe {
 		let code = std::slice::from_raw_parts(execute_instruction as *const u8, 96);
 		let word = |at: usize| u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]]) as usize;
-		if code[3] != 0x14 || code[6] != 0x10 {
+		if code[FRAME_OFFSET_DISPLACEMENT] as usize != std::mem::offset_of!(FrameStart, offset)
+			|| code[FRAME_BYTECODE_DISPLACEMENT] as usize != std::mem::offset_of!(FrameStart, bytecode)
+		{
 			return Err("frame layout differs from the stubs'");
 		}
 		let mut found = None;
 		for at in 0..code.len() - 20 {
-			let (index, table_stub, first_stub, unknown_stub): (u8, usize, usize, usize) = match (code[at], code[at + 1]) {
-				#[cfg(unix)]
-				(0x81, 0xFB) => (
-					0x9D,
-					table_stub_ebx_esi as *const () as usize,
-					first_stub_ebx_esi as *const () as usize,
-					unknown_stub_esi as *const () as usize
-				),
-				#[cfg(unix)]
-				(0x81, 0xF9) => (
-					0x8D,
-					table_stub_ecx_edi as *const () as usize,
-					first_stub_ecx_edi as *const () as usize,
-					unknown_stub_edi as *const () as usize
-				),
-				#[cfg(windows)]
-				(0x81, 0xFA) => (0x95, table_stub_edx_edi as *const () as usize, 0, unknown_stub_edi as *const () as usize),
-				_ => continue
+			let Some(&register) = OpcodeRegister::ALL
+				.iter()
+				.find(|register| code[at] == CMP_IMM32 && code[at + 1] == register.cmp_modrm())
+			else {
+				continue;
 			};
 			let count = word(at + 2) + 1;
-			let (unknown, jump) = match (code[at + 6], code[at + 7]) {
-				(0x0F, 0x87) => ((execute_instruction + at + 12).wrapping_add(word(at + 8)), at + 12),
-				(0x77, short) => ((execute_instruction + at + 8).wrapping_add(short as i8 as usize), at + 8),
-				_ => continue
+			let ja = at + CMP_IMM32_LENGTH;
+			let (unknown, jump) = if code[ja..ja + 2] == JA_REL32 {
+				let next = ja + JA_REL32_LENGTH;
+				((execute_instruction + next).wrapping_add(word(ja + 2)), next)
+			} else if code[ja] == JA_REL8 {
+				let next = ja + JA_REL8_LENGTH;
+				((execute_instruction + next).wrapping_add(code[ja + 1] as i8 as usize), next)
+			} else {
+				continue;
 			};
-			if code[jump..jump + 3] != [0xFF, 0x24, index] {
+			if code[jump..jump + 2] != JMP_INDEXED || code[jump + 2] != register.scaled_index_sib() {
 				continue;
 			}
-			found = Some((word(jump + 3), count, unknown, table_stub, first_stub, unknown_stub));
+			found = Some(FoundTable {
+				entries: word(jump + JMP_INDEXED_LENGTH),
+				count,
+				unknown,
+				stubs: register.stubs()
+			});
 			break;
 		}
-		let (entries, count, unknown, table_stub, first_stub, unknown_stub) = found.ok_or("opcode jump table not found")?;
+		let FoundTable {
+			entries,
+			count,
+			unknown,
+			stubs
+		} = found.ok_or("opcode jump table not found")?;
 		if count > MOST_OPCODES {
 			return Err("more opcodes than expected");
 		}
 		let entries = entries as *const AtomicUsize;
-		const NEAR: usize = 0x0010_0000;
+		let byond = Module::current().map_err(|_| "cannot locate BYOND's code")?;
+		let own_stubs = auxtools_stubs();
 		let originals = &mut *std::ptr::addr_of_mut!(ORIGINAL_TABLE);
 		for (opcode, original) in originals.iter_mut().enumerate().take(count) {
 			let entry = (*entries.add(opcode)).load(Ordering::Relaxed);
-			if entry.abs_diff(execute_instruction) > NEAR {
-				return Err("jump-table entry is outside the interpreter");
+			if own_stubs.contains(&entry) {
+				return Err("jump table already leads to auxtools' stubs");
+			}
+			if !byond.is_executable(entry) {
+				return Err("jump-table entry is outside BYOND's code");
 			}
 			*original = entry;
 		}
@@ -416,7 +534,7 @@ unsafe fn take_table(execute_instruction: usize) -> Result<(), &'static str> {
 			return Err("cannot make jump table writable");
 		}
 
-		let hook = RawDetour::new(unknown as *const (), unknown_stub as *const ()).map_err(|_| "cannot create unknown-opcode detour")?;
+		let hook = RawDetour::new(unknown as *const (), stubs.unknown as *const ()).map_err(|_| "cannot create unknown-opcode detour")?;
 		DISPATCH_START = execute_instruction;
 		UNKNOWN_ORIGINAL = hook.trampoline() as *const () as usize;
 		UNKNOWN_NEXT = UNKNOWN_ORIGINAL;
@@ -426,8 +544,8 @@ unsafe fn take_table(execute_instruction: usize) -> Result<(), &'static str> {
 		let table = TABLE.get_or_init(|| Table {
 			entries,
 			count,
-			handler_stub: table_stub,
-			first_stub: if CALLS_BYPASS_DETOUR { first_stub } else { 0 }
+			handler_stub: stubs.table,
+			first_stub: if CALLS_BYPASS_DETOUR { stubs.first } else { None }
 		});
 		let _writing = LISTENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 		ALL.store(true, Ordering::SeqCst);
@@ -443,9 +561,8 @@ unsafe fn take_table(execute_instruction: usize) -> Result<(), &'static str> {
 ///
 /// Disabled by default. When enabled, the library reads the CPU's time-stamp
 /// counter before and after each handler invocation so [`ticks_since_last`] can
-/// report the interval spent inside BYOND. Must be called on BYOND's thread
-/// because the flag is unsynchronized.
-pub fn time_instructions(timed: bool) {
+/// report the interval spent inside BYOND.
+pub fn time_instructions(_: crate::Byond, timed: bool) {
 	unsafe {
 		TIMED = timed;
 	}
@@ -464,7 +581,7 @@ pub fn timestamp() -> u64 {
 ///
 /// Returns `None` if nested DM execution inside the handler overwrote the
 /// recorded timestamps.
-pub fn ticks_since_last() -> Option<u64> {
+pub fn ticks_since_last(_: crate::Byond) -> Option<u64> {
 	unsafe { ENTERED.checked_sub(LEFT) }
 }
 
@@ -521,11 +638,13 @@ extern "C" fn handle_instruction(ctx: *mut raw_types::procs::ExecutionContext) -
 		if TIMED {
 			ENTERED = timestamp();
 		}
-		if CALLS_BYPASS_DETOUR && (*(ctx as *const FrameStart)).offset == 0 {
-			crate::hooks::proc_starting(ctx);
-		}
-		if let Some(handler) = HANDLER {
-			handler(ctx);
+		if let Some(byond) = crate::Byond::entered_by_byond() {
+			if CALLS_BYPASS_DETOUR && (*(ctx as *const FrameStart)).offset == 0 {
+				crate::hooks::proc_starting(ctx);
+			}
+			if let Some(handler) = HANDLER {
+				handler(byond, ctx);
+			}
 		}
 		if TIMED {
 			LEFT = timestamp();

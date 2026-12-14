@@ -50,5 +50,5 @@ pub fn read_raw(pointer: &Value) -> Option<RawValue> {
 }
 
 pub fn read(pointer: &Value) -> Option<Value> {
-	read_raw(pointer).map(|raw| unsafe { Value::from_raw(raw) })
+	read_raw(pointer).map(|raw| unsafe { Value::from_raw_borrowed(raw) })
 }

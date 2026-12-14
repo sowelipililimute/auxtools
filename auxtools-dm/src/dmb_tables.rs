@@ -44,6 +44,30 @@ impl<'a> Reader<'a> {
 		};
 		self.take(bytes).map(|_| ())
 	}
+
+	fn skip_bytes(&mut self, _field: &str, n: usize) -> Result<(), Error> {
+		self.take(n).map(|_| ())
+	}
+
+	fn skip_ids(&mut self, fields: &[&str]) -> Result<(), Error> {
+		self.words(fields.len())
+	}
+
+	fn skip_id_count(&mut self, _field: &str, count: usize) -> Result<(), Error> {
+		self.words(count)
+	}
+
+	fn skip_u8(&mut self, _field: &str) -> Result<(), Error> {
+		self.u8().map(|_| ())
+	}
+
+	fn skip_u16(&mut self, _field: &str) -> Result<(), Error> {
+		self.u16().map(|_| ())
+	}
+
+	fn skip_u32(&mut self, _field: &str) -> Result<(), Error> {
+		self.u32().map(|_| ())
+	}
 }
 
 fn header(data: &[u8]) -> Result<(u32, u32, usize, usize), Error> {
@@ -63,79 +87,77 @@ fn header(data: &[u8]) -> Result<(u32, u32, usize, usize), Error> {
 	Ok((major, lhs, start, body))
 }
 
-pub fn resource_crcs(data: &[u8]) -> Result<Vec<u32>, Error> {
-	let (major, lhs, start, body) = header(data)?;
-	let mut r = Reader {
-		data,
-		at: body,
-		large: false
-	};
-	let flags = r.u32()?;
-	if flags & 0x8000_0000 != 0 {
-		r.u32()?;
-	}
-	r.large = flags & 0x4000_0000 != 0;
-
-	let cells = u64::from(r.u16()?) * u64::from(r.u16()?) * u64::from(r.u16()?);
-	let mut left = cells;
+fn skip_map(r: &mut Reader<'_>) -> Result<u32, Error> {
+	let x = u64::from(r.u16()?);
+	let y = u64::from(r.u16()?);
+	let z = u64::from(r.u16()?);
+	let mut left = x * y * z;
 	while left > 0 {
-		r.words(3)?;
+		r.skip_ids(&["turf", "area", "extra_turfs"])?;
 		let copies = r.u8()?;
 		if copies == 0 {
 			return Err(format!("empty map run at byte {}", r.at));
 		}
 		left = left.saturating_sub(u64::from(copies));
 	}
-	let string_bytes = r.u32()?;
+	r.u32()
+}
 
+fn skip_types(r: &mut Reader<'_>, major: u32, lhs: u32) -> Result<(), Error> {
 	for _ in 0..r.word()? {
-		r.words(6)?;
-		r.u8()?;
+		r.skip_ids(&["path", "parent", "name", "desc", "icon", "icon_state"])?;
+		r.skip_u8("dir")?;
 		if major >= 307 && r.u8()? == 0x0F {
-			r.u32()?;
+			r.skip_u32("unnamed_307_extra")?;
 		}
-		r.words(1)?;
+		r.skip_ids(&["text"])?;
 		if lhs >= 494 {
-			r.words(1)?;
-			r.take(4)?;
+			r.skip_ids(&["maptext"])?;
+			r.skip_bytes("maptext_width_height", 4)?;
 		}
 		if lhs >= 508 {
-			r.take(4)?;
+			r.skip_bytes("maptext_x_y", 4)?;
 		}
-		r.words(1)?;
+		r.skip_ids(&["suffix"])?;
 		if major >= 306 {
-			r.u32()?;
+			r.skip_u32("unnamed_306")?;
 			if lhs >= 514 {
-				r.u32()?;
+				r.skip_u32("unnamed_514")?;
 			}
 		} else {
-			r.u8()?;
+			r.skip_u8("unnamed_pre_306")?;
 		}
-		r.words(5)?;
+		r.skip_ids(&["verbs", "procs", "init_proc", "initialized_vars", "vars"])?;
 		if lhs >= 514 {
-			r.words(1)?;
+			r.skip_ids(&["unnamed_514_id"])?;
 		}
 		if major >= 267 {
-			r.u32()?;
+			r.skip_u32("layer")?;
 		}
 		if lhs >= 500 && r.u8()? != 0 {
-			r.take(6 * 4)?;
+			r.skip_bytes("transform", 6 * 4)?;
 		}
 		if lhs >= 509 && r.u8()? != 0 {
-			r.take(20 * 4)?;
+			r.skip_bytes("color_matrix", 20 * 4)?;
 		}
 		if major >= 306 {
-			r.words(1)?;
+			r.skip_ids(&["overriding_vars"])?;
 		}
 	}
+	Ok(())
+}
 
+fn skip_mobs(r: &mut Reader<'_>) -> Result<(), Error> {
 	for _ in 0..r.word()? {
-		r.words(2)?;
+		r.skip_ids(&["path", "key"])?;
 		if r.u8()? >= 0x80 {
-			r.take(6)?;
+			r.skip_bytes("sight_see_in_dark_see_invisible", 6)?;
 		}
 	}
+	Ok(())
+}
 
+fn verify_strings(r: &mut Reader<'_>, start: usize, major: u32, string_bytes: u32) -> Result<(), Error> {
 	let strings = r.word()?;
 	let mut hash = 0xFFFF_FFFFu32;
 	let mut total = 0u64;
@@ -165,61 +187,108 @@ pub fn resource_crcs(data: &[u8]) -> Result<Vec<u32>, Error> {
 	if total != u64::from(string_bytes) {
 		return Err("string-table size mismatch (unsupported .dmb layout)".to_owned());
 	}
+	Ok(())
+}
 
+fn skip_misc(r: &mut Reader<'_>) -> Result<(), Error> {
 	for _ in 0..r.word()? {
-		let n = r.u16()?;
-		r.words(usize::from(n))?;
+		let count = usize::from(r.u16()?);
+		r.skip_id_count("misc_entry", count)?;
 	}
+	Ok(())
+}
 
+fn skip_procs(r: &mut Reader<'_>, major: u32) -> Result<(), Error> {
 	for _ in 0..r.word()? {
 		if r.large || major >= 224 {
-			r.words(1)?;
+			r.skip_ids(&["path"])?;
 		}
-		r.words(3)?;
-		r.take(2)?;
+		r.skip_ids(&["name", "desc", "category"])?;
+		r.skip_bytes("verb_src", 2)?;
 		if r.u8()? & 0x80 != 0 {
-			r.take(5)?;
+			r.skip_bytes("unnamed_proc_extra", 5)?;
 		}
-		r.words(3)?;
+		r.skip_ids(&["bytecode", "locals", "parameters"])?;
 	}
+	Ok(())
+}
 
+fn skip_vars(r: &mut Reader<'_>, lhs: u32) -> Result<(), Error> {
 	for _ in 0..r.word()? {
-		r.take(5)?;
-		r.words(1)?;
+		r.skip_bytes("tag_and_value", 5)?;
+		r.skip_ids(&["name"])?;
 	}
 	if lhs >= 512 {
-		r.u32()?;
+		r.skip_u32("unnamed_vars_tail")?;
 	}
+	Ok(())
+}
 
+fn skip_world_init_procs(r: &mut Reader<'_>) -> Result<(), Error> {
 	let init_procs = r.word()? as usize;
-	r.words(init_procs)?;
+	r.skip_id_count("world_init_procs", init_procs)
+}
+
+fn skip_instances(r: &mut Reader<'_>) -> Result<(), Error> {
 	for _ in 0..r.word()? {
-		r.take(5)?;
-		r.words(1)?;
+		r.skip_bytes("tag_and_value", 5)?;
+		r.skip_ids(&["init_proc"])?;
 	}
+	Ok(())
+}
 
+fn skip_map_extra_turfs(r: &mut Reader<'_>) -> Result<(), Error> {
 	for _ in 0..r.u32()? {
-		r.u16()?;
-		r.words(1)?;
+		r.skip_u16("cells_since_last")?;
+		r.skip_ids(&["turf"])?;
 	}
+	Ok(())
+}
 
-	r.words(7)?;
-	r.u32()?;
-	r.words(2)?;
+fn skip_world_settings(r: &mut Reader<'_>, lhs: u32) -> Result<(), Error> {
+	r.skip_id_count("world_settings_head_ids", 7)?;
+	r.skip_u32("world_settings_u32")?;
+	r.skip_id_count("world_settings_mid_ids", 2)?;
 	if lhs > 514 {
-		r.take(4)?;
+		r.skip_bytes("world_settings_post_514", 4)?;
 	}
-	r.take(4)?;
-	r.u8()?;
-	r.words(1)?;
-	let n = r.u16()?;
-	r.words(usize::from(n))?;
-	r.u16()?;
-	r.words(2)?;
-	r.take(8)?;
-	r.u16()?;
-	r.words(5)?;
-	r.take(6)?;
+	r.skip_bytes("world_settings_bytes_a", 4)?;
+	r.skip_u8("world_settings_byte")?;
+	r.skip_id_count("world_settings_single_id", 1)?;
+	let list_len = usize::from(r.u16()?);
+	r.skip_id_count("world_settings_id_list", list_len)?;
+	r.skip_u16("world_settings_u16_a")?;
+	r.skip_id_count("world_settings_pair_ids", 2)?;
+	r.skip_bytes("world_settings_bytes_b", 8)?;
+	r.skip_u16("world_settings_u16_b")?;
+	r.skip_id_count("world_settings_tail_ids", 5)?;
+	r.skip_bytes("world_settings_tail_bytes", 6)
+}
+
+pub fn resource_crcs(data: &[u8]) -> Result<Vec<u32>, Error> {
+	let (major, lhs, start, body) = header(data)?;
+	let mut r = Reader {
+		data,
+		at: body,
+		large: false
+	};
+	let flags = r.u32()?;
+	if flags & 0x8000_0000 != 0 {
+		r.skip_u32("unnamed_extended_flags")?;
+	}
+	r.large = flags & 0x4000_0000 != 0;
+
+	let string_bytes = skip_map(&mut r)?;
+	skip_types(&mut r, major, lhs)?;
+	skip_mobs(&mut r)?;
+	verify_strings(&mut r, start, major, string_bytes)?;
+	skip_misc(&mut r)?;
+	skip_procs(&mut r, major)?;
+	skip_vars(&mut r, lhs)?;
+	skip_world_init_procs(&mut r)?;
+	skip_instances(&mut r)?;
+	skip_map_extra_turfs(&mut r)?;
+	skip_world_settings(&mut r, lhs)?;
 
 	let count = r.word()? as usize;
 	let table = r.take(count.checked_mul(5).ok_or("too many resources")?)?;
@@ -264,6 +333,107 @@ pub fn byond_crc(data: &[u8]) -> u32 {
 mod tests {
 	use super::*;
 
+	struct DmbFixture {
+		large: bool,
+		bytes: Vec<u8>
+	}
+
+	impl DmbFixture {
+		fn new(large: bool) -> Self {
+			Self {
+				large,
+				bytes: b"world bin v516\nmin compatibility v514 468\n".to_vec()
+			}
+		}
+
+		fn id(&mut self, value: u32) {
+			if self.large {
+				self.bytes.extend(value.to_le_bytes());
+			} else {
+				self.bytes.extend((value as u16).to_le_bytes());
+			}
+		}
+
+		fn zero_ids(&mut self, count: usize) {
+			for _ in 0..count {
+				self.id(0);
+			}
+		}
+
+		fn u32(&mut self, value: u32) {
+			self.bytes.extend(value.to_le_bytes());
+		}
+
+		fn zero_bytes(&mut self, count: usize) {
+			self.bytes.extend(std::iter::repeat_n(0, count));
+		}
+
+		fn flags(&mut self) {
+			self.u32(if self.large { 0x4000_0000 } else { 0 });
+		}
+
+		fn empty_map(&mut self) {
+			self.zero_bytes(6);
+			self.u32(0);
+		}
+
+		fn empty_types_and_mobs(&mut self) {
+			self.id(0);
+			self.id(0);
+		}
+
+		fn raw_string_length_parts(&mut self, parts: &[u16]) {
+			self.id(1);
+			for &part in parts {
+				let at = self.bytes.len() as u16;
+				self.bytes.extend((part ^ at).to_le_bytes());
+			}
+		}
+
+		fn empty_strings(&mut self) {
+			self.id(0);
+			self.u32(0xFFFF_FFFF);
+		}
+
+		fn empty_misc_procs_vars(&mut self) {
+			self.id(0);
+			self.id(0);
+			self.id(0);
+			self.u32(0);
+		}
+
+		fn world_init_procs_count(&mut self, count: u32) {
+			self.id(count);
+		}
+
+		fn empty_instances_and_extra_turfs(&mut self) {
+			self.id(0);
+			self.u32(0);
+		}
+
+		fn world_settings(&mut self) {
+			self.zero_ids(7);
+			self.u32(100);
+			self.zero_ids(2);
+			self.zero_bytes(4 + 1);
+			self.zero_ids(1);
+			self.zero_bytes(2);
+			self.zero_bytes(2);
+			self.zero_ids(2);
+			self.zero_bytes(8 + 2);
+			self.zero_ids(5);
+			self.zero_bytes(6);
+		}
+
+		fn resources(&mut self, resources: &[(u32, u8)]) {
+			self.id(resources.len() as u32);
+			for &(crc, kind) in resources {
+				self.u32(crc);
+				self.bytes.push(kind);
+			}
+		}
+	}
+
 	#[derive(Default)]
 	struct World {
 		large: bool,
@@ -274,51 +444,21 @@ mod tests {
 
 	impl World {
 		fn dmb(&self) -> Vec<u8> {
-			let mut dmb = b"world bin v516\nmin compatibility v514 468\n".to_vec();
-			let word = |dmb: &mut Vec<u8>, n: u32| {
-				if self.large {
-					dmb.extend(n.to_le_bytes());
-				} else {
-					dmb.extend((n as u16).to_le_bytes());
-				}
-			};
-			let words = |dmb: &mut Vec<u8>, n: usize| (0..n).for_each(|_| word(dmb, 0));
-			dmb.extend((if self.large { 0x4000_0000u32 } else { 0 }).to_le_bytes());
-			dmb.extend([0; 6]);
-			dmb.extend(0u32.to_le_bytes());
-			words(&mut dmb, 2);
+			let mut out = DmbFixture::new(self.large);
+			out.flags();
+			out.empty_map();
+			out.empty_types_and_mobs();
 			if !self.string_length.is_empty() {
-				word(&mut dmb, 1);
-				for part in &self.string_length {
-					let at = dmb.len() as u16;
-					dmb.extend((part ^ at).to_le_bytes());
-				}
-				return dmb;
+				out.raw_string_length_parts(&self.string_length);
+				return out.bytes;
 			}
-			word(&mut dmb, 0);
-			dmb.extend(0xFFFF_FFFFu32.to_le_bytes());
-			words(&mut dmb, 3);
-			dmb.extend(0u32.to_le_bytes());
-			word(&mut dmb, self.init_procs);
-			word(&mut dmb, 0);
-			dmb.extend(0u32.to_le_bytes());
-			words(&mut dmb, 7);
-			dmb.extend(100u32.to_le_bytes());
-			words(&mut dmb, 2);
-			dmb.extend([0; 4 + 1]);
-			words(&mut dmb, 1);
-			dmb.extend([0; 2]);
-			dmb.extend([0; 2]);
-			words(&mut dmb, 2);
-			dmb.extend([0; 8 + 2]);
-			words(&mut dmb, 5);
-			dmb.extend([0; 6]);
-			word(&mut dmb, self.resources.len() as u32);
-			for (crc, kind) in &self.resources {
-				dmb.extend(crc.to_le_bytes());
-				dmb.push(*kind);
-			}
-			dmb
+			out.empty_strings();
+			out.empty_misc_procs_vars();
+			out.world_init_procs_count(self.init_procs);
+			out.empty_instances_and_extra_turfs();
+			out.world_settings();
+			out.resources(&self.resources);
+			out.bytes
 		}
 	}
 

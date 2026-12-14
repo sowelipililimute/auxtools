@@ -2,7 +2,7 @@
 	"name": "auxtools",
 	"displayName": "auxtools Debugger",
 	"description": "Debug BYOND worlds with breakpoints, stepping, variable inspection, and hot reload.",
-	"version": "4.0.1-dev",
+	"version": "4.1.6-dev",
 	"publisher": "sohpea",
 	"license": "GPL-3.0",
 	"repository": {
@@ -144,17 +144,17 @@
 				"auxtools.debugLibrary": {
 					"type": "string",
 					"default": "",
-					"markdownDescription": "Path to a custom debug library (`debug_server.dll` on Windows or `libdebug_server.so` on Linux). Leave empty to use the bundled library."
+					"markdownDescription": "Path to a custom debug library. Leave empty to use the bundled library."
 				},
 				"auxtools.addToTerminalPath": {
 					"type": "boolean",
 					"default": true,
-					"markdownDescription": "Add the launcher directory to `PATH` in VS Code terminals so `auxtools` commands are available there."
+					"markdownDescription": "Add the launcher directory to `PATH` in VS Code terminals."
 				},
 				"auxtools.autoJoin": {
 					"type": "boolean",
 					"default": true,
-					"markdownDescription": "Automatically open DreamSeeker when launching a world on Windows. Opened clients reconnect after a reboot."
+					"markdownDescription": "Automatically open DreamSeeker when launching a world on Windows."
 				},
 				"auxtools.closeDreamSeeker": {
 					"type": "boolean",
@@ -171,7 +171,7 @@
 						},
 						"join": {
 							"type": "boolean",
-							"description": "Offer to join a world that the extension did not join automatically, or copy its address when DreamSeeker is not available."
+							"description": "Offer to join a world that the extension did not join automatically."
 						},
 						"rebuild": {
 							"type": "boolean",
@@ -209,7 +209,7 @@
 							},
 							"dme": {
 								"type": "string",
-								"description": "Path to the project's .dme file (its directory is the project directory). Defaults to the .dme beside the .dmb."
+								"description": "Path to the project's .dme file. Defaults to the .dme beside the .dmb."
 							},
 							"server": {
 								"type": "string",
@@ -233,12 +233,12 @@
 								"items": {
 									"type": "string"
 								},
-								"description": "Defines used to build the world: NAME, NAME=VALUE, or DreamMaker -D arguments. For matching build tasks, the extension adds the flags selected in SS13 Build Flags. With older versions of SS13 Build Flags, those flags are used only when defines is not set.",
+								"description": "Defines used to build the world: NAME, NAME=VALUE, or DreamMaker -D arguments. For matching build tasks, the extension adds the flags selected in SS13 Build Flags.",
 								"default": []
 							},
 							"hotReload": {
 								"type": "boolean",
-								"description": "Reload supported source changes on save, including when running without debugging.",
+								"description": "Reload source changes on save, including when running without debugging.",
 								"default": true
 							},
 							"noDebug": {
@@ -278,7 +278,7 @@
 							},
 							"debugLibrary": {
 								"type": "string",
-								"description": "Path to a custom debug library for this launch, overriding auxtools.debugLibrary. Falls back to the bundled library when neither is set."
+								"description": "Path to a custom debug library for this launch, overriding auxtools.debugLibrary."
 							}
 						}
 					},
@@ -289,7 +289,7 @@
 									"string",
 									"number"
 								],
-								"description": "Process ID of the running world. Omit to select a running world with the debug library loaded.",
+								"description": "Process ID of the running world. Omit to select a running world.",
 								"default": "${command:auxtools.pickWorld}"
 							},
 							"dme": {
@@ -301,12 +301,12 @@
 								"items": {
 									"type": "string"
 								},
-								"description": "Defines used to build the world: NAME, NAME=VALUE, or DreamMaker -D arguments. If omitted, the extension uses the flags selected in SS13 Build Flags when installed. Set to [] to disable this.",
+								"description": "Defines used to build the world: NAME, NAME=VALUE, or DreamMaker -D arguments. If omitted, the extension uses the flags selected in SS13 Build Flags. Set to [] to disable this.",
 								"default": []
 							},
 							"hotReload": {
 								"type": "boolean",
-								"description": "Reload supported source changes on save. Disabled by default when attaching so reloads do not conflict with the launching session.",
+								"description": "Reload source changes on save.",
 								"default": false
 							},
 							"sleepingThreads": {

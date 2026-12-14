@@ -1,73 +1,58 @@
 # Pause lifetime with multiple clients, watchers, and holds
 
-Several clients can connect to a world at once, such as an editor session, CLI commands, and a
-launcher that only reloads. A pause must end when no client remains to resume it (otherwise the
-world hangs), yet a short-lived CLI command must not release a pause that an editor is inspecting,
-and a CLI command that pauses the world may need the pause to outlive the command itself.
+A pause must end when no client remains to resume it, yet a short-lived CLI command must not release
+a pause an editor is inspecting, and a command that pauses may need the pause to outlive it.
 
 ## Debugging clients and watchers
 
-Every new connection starts as a debugging client. Sending `Watcher` turns the connection into a
-watcher, which does not keep a pause alive:
+Every connection starts as a debugging client, and `Watcher` turns it into a watcher that does not
+keep a pause alive:
 
-- When the last debugging client disconnects, the world resumes even if watchers remain connected.
-- A breakpoint pauses the world only while a debugging client is connected or a pause is held.
-  Otherwise, any log message on the breakpoint is written and execution continues.
-- A runtime error pauses the world whenever any connected client's runtime error filter matches it,
-  whether that client is a watcher or not.
+- When the last debugging client disconnects, the world resumes even if watchers remain.
+- A breakpoint pauses only while a debugging client is connected or a hold is active. Otherwise its
+  log message is still written and execution goes on.
+- A runtime error pauses whenever any connected client's runtime error filter matches, watcher or
+  not.
 
-Clients that never debug register as watchers so they do not interfere with pause lifetimes:
+Clients that never debug must send `Watcher`, or they keep a paused world paused until they
+disconnect: a session launched without debugging and the read-only CLI commands send it on
+connecting, and the reload and reboot waits send it within their own timeout.
 
-- A session launched without debugging only launches and reloads, so it sends `Watcher` to avoid
-  releasing pauses held by other clients when it disconnects.
-- The CLI commands `status`, `log`, `proc`, `disassemble`, `trace`, and `profile` never stop the
-  world and never need a pause to persist. They send `Watcher` immediately after connecting so a
-  paused world does not wait for them. The waits for a reload and for a reboot send `Watcher`
-  themselves within their own timeout.
+## Holds and pause ownership
 
-A command that forgets to send `Watcher` keeps a paused world paused until it disconnects.
+`HoldPause` keeps the current or next pause alive after the requesting client disconnects and is
+dropped if the client disconnects before any pause. Only one holder exists at a time: a later
+`HoldPause` from another client takes over, and the hold ends when the pause ends.
 
-## Holding a pause
+`HoldMax` limits how long a held pause lasts without a debugging client (`None`, negative, or
+non-finite means no limit). It is stored per client and copied on `HoldPause`, so `HoldMax` must be
+sent first. The timer starts at the first moment of the held pause with no debugging client and does
+not reset if one connects later. Once expired, the world resumes as soon as no debugging client is
+connected, journals `HoldEnded`, and tells every client it resumed. The CLI's pause, step, and
+pause-wait commands send `HoldMax` and then `HoldPause` so the world stays paused after they exit.
 
-`HoldPause` keeps the current pause, or the next pause, active after the requesting client
-disconnects. If the client disconnects before any pause occurs, the request is dropped. Only one
-client holds a pause at a time: a later `HoldPause` from another client takes over, and the hold
-ends when the pause ends.
+`Stop::paused_by` lists only the receiving client's own breakpoints at that instruction that asked
+for the pause, not its logpoints, so a client can tell its stop from another client's. Because any
+client's filter can pause on a runtime error, a CLI wait checks the error against its own filter
+before treating the pause as its own. A session launched without debugging gets no stop events, so
+it could neither see nor resume a pause it caused, and the adapter refuses `pause` in that mode.
 
-`HoldMax { seconds }` limits how long a held pause lasts without a debugging client:
-
-- `None`, a negative value, or a non-finite value means no time limit.
-- The limit is stored per client and copied when that client sends `HoldPause`, so `HoldMax` must
-  be sent before `HoldPause`.
-- The timer starts at the first moment during the held pause when no debugging client is connected,
-  and it does not reset if a debugging client connects later.
-- Once the limit expires, the world resumes as soon as no debugging client is connected, journals
-  `HoldEnded { seconds }`, and sends `Resumed` to every client.
-
-The CLI's pause, step, and pause-wait commands send `HoldPause` so the world stays paused after
-they exit. Right after connecting (before any `HoldPause`), they send `HoldMax` using `--hold-max`
-or `AUXTOOLS_HOLD_MAX` when the option is omitted. The CLI accepts only a finite, non-negative
-number of seconds for this limit.
-
-## Pause ownership
-
-- **Breakpoint stops:** `Stop::paused_by` lists the receiving client's own breakpoints at that
-  instruction that requested the pause, excluding its logpoints there. A client uses this field to
-  tell its own stop apart from another client's.
-- **Runtime errors:** Because the world pauses whenever any client's filter matches, a CLI command
-  checks the runtime error against its own filter before treating the pause as its own.
-- **Non-debugging sessions:** A session launched without debugging receives no stop events, so it
-  could neither observe nor resume a pause it triggered. The debug adapter refuses `pause` in that
-  mode with `"debugging is disabled"`.
+An evaluation runtime stop belongs only to the client that sent `Request::EvalInteractive` (see
+[holding and lending the debug server](../debug-server/0053-holding-and-lending-the-debug-server.md)).
+Other clients keep seeing the outer pause status from `Request::Status`, receive
+`Response::EvalBusy` for conflicting requests, and never inherit the inner pause when the owning
+client disconnects.
 
 ## Applies to
 
 - `auxtools-protocol/src/messages.rs`: `Request::HoldPause`, `Request::HoldMax`,
-  `Request::Watcher`, `Stop::paused_by`
-- `debug_server/src/server/pause.rs`: `handle_breakpoint`, `let_hold_go`
-- `debug_server/src/server/sessions.rs`: `recv_request`, `remove_client`, `has_debuggers`
+  `Request::Watcher`, `Request::EvalInteractive`, `Request::FinishEval`, `Response::EvalBusy`,
+  `Stop::paused_by`
+- `debug_server/src/server/pause.rs`: `handle_breakpoint`, `let_hold_go`, `inspect_eval_runtime`
+- `debug_server/src/server/sessions.rs`: `recv_request`, `remove_client`, `has_debuggers`,
+  `Wait::Owner`
 - `debug_server/src/server.rs`: `HoldPause`, `HoldMax`, and `Watcher` arms
-- `auxtools-cli/src/cli.rs`: `only_looks`, `watch_only`, runtime arm of the pause wait
+- `auxtools-cli/src/cli.rs`: `only_looks`, `watch_only`, `unexpected`, runtime arm of the pause wait
 - `auxtools-cli/src/cli/hold.rs`: `hold_max`
-- `auxtools-cli/src/adapter/lifecycle.rs`: `Watcher` request in the launch path
+- `auxtools-cli/src/adapter/lifecycle.rs`: `Lifecycle`
 - `auxtools-cli/src/adapter.rs`: `Adapter::pause`

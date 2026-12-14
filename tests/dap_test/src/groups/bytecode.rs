@@ -10,18 +10,18 @@ use crate::{
 	world::World
 };
 
-fn address(text: &Value) -> u64 {
+fn address(text: &Value) -> u128 {
 	let text = text.as_str().unwrap_or_else(|| panic!("{} isn't an address", text));
-	u64::from_str_radix(text.strip_prefix("0x").unwrap(), 16).unwrap()
+	u128::from_str_radix(text.strip_prefix("0x").unwrap(), 16).unwrap()
 }
 
-fn hex(address: u64) -> String {
-	format!("0x{:016X}", address)
+fn hex(address: u128) -> String {
+	format!("0x{:020X}", address)
 }
 
-const CODE: u64 = !0xFFFF;
+const CODE: u128 = !0xFFFF;
 
-fn disassemble(world: &mut World, reference: u64, shift: i64, count: i64) -> Vec<Value> {
+fn disassemble(world: &mut World, reference: u128, shift: i64, count: i64) -> Vec<Value> {
 	let answer = world.request(
 		"disassemble",
 		json!({ "memoryReference": hex(reference), "instructionOffset": shift, "instructionCount": count, "resolveSymbols": true })
@@ -33,7 +33,7 @@ fn is_code(instruction: &Value) -> bool {
 	instruction["presentationHint"] != "invalid"
 }
 
-fn listing(world: &mut World, reference: u64) -> Vec<Value> {
+fn listing(world: &mut World, reference: u128) -> Vec<Value> {
 	disassemble(world, reference & CODE, 0, 1000).into_iter().filter(is_code).collect()
 }
 
@@ -41,18 +41,18 @@ fn texts(listing: &[Value]) -> Vec<String> {
 	listing.iter().map(|i| i["instruction"].as_str().unwrap().to_owned()).collect()
 }
 
-fn break_at(world: &mut World, addresses: &[u64]) -> Vec<Value> {
+fn break_at(world: &mut World, addresses: &[u128]) -> Vec<Value> {
 	let breakpoints: Vec<Value> = addresses.iter().map(|&a| json!({ "instructionReference": hex(a) })).collect();
 	let set = world.request("setInstructionBreakpoints", json!({ "breakpoints": breakpoints }));
 	set["breakpoints"].as_array().unwrap().clone()
 }
 
-fn find(listing: &[Value], text: &str) -> u64 {
+fn find(listing: &[Value], text: &str) -> u128 {
 	let found = listing.iter().find(|i| i["instruction"] == text);
 	address(&found.unwrap_or_else(|| panic!("no {} in {:?}", text, texts(listing)))["address"])
 }
 
-fn step_by(world: &mut World, command: &str, granularity: &str) -> (String, u64) {
+fn step_by(world: &mut World, command: &str, granularity: &str) -> (String, u128) {
 	let thread = world.thread;
 	world.request(command, json!({ "threadId": thread, "granularity": granularity }));
 	let stop = world.stop();
@@ -60,7 +60,7 @@ fn step_by(world: &mut World, command: &str, granularity: &str) -> (String, u64)
 	(stop.proc, frame_address(world))
 }
 
-fn frame_address(world: &mut World) -> u64 {
+fn frame_address(world: &mut World) -> u128 {
 	let frame = world.top_frame();
 	address(&frame["instructionPointerReference"])
 }
@@ -110,7 +110,7 @@ pub fn run() {
 
 	let window = disassemble(&mut world, here, -100, 300);
 	assert_eq!(window.len(), 300);
-	let addresses: Vec<u64> = window.iter().map(|i| address(&i["address"])).collect();
+	let addresses: Vec<u128> = window.iter().map(|i| address(&i["address"])).collect();
 	assert!(
 		addresses.windows(2).all(|pair| pair[0] < pair[1]),
 		"addresses out of order: {:?}",
@@ -129,7 +129,7 @@ pub fn run() {
 	ok("padded disassembly window");
 
 	for pair in window[first..=last + 1].windows(2) {
-		let words = pair[0]["instructionBytes"].as_str().unwrap().split(' ').count() as u64;
+		let words = pair[0]["instructionBytes"].as_str().unwrap().split(' ').count() as u128;
 		assert_eq!(
 			address(&pair[0]["address"]) + words,
 			address(&pair[1]["address"]),
@@ -249,6 +249,25 @@ fn instruction_breakpoints(world: &mut World, leaf: &[Value]) {
 	world.set_breakpoints(&file, json!([]));
 	ok("logpoint on an instruction breakpoint's instruction");
 
+	world.run_to("recurse", "/recurse", "recurse_1");
+	let paused = frame_address(world);
+	let recurse = listing(world, paused);
+	let call = recurse
+		.iter()
+		.find(|i| i["instruction"].as_str().unwrap().starts_with("CallGlob") && i["instruction"].as_str().unwrap().contains("recurse"))
+		.unwrap_or_else(|| panic!("no call of /recurse in {:?}", texts(&recurse)));
+	let call = address(&call["address"]);
+	break_at(world, &[call]);
+	for depth in ["3", "2", "1"] {
+		world.resume();
+		let stop = world.stop();
+		assert_eq!((stop.reason.as_str(), stop.proc.as_str()), ("instruction breakpoint", "/recurse"));
+		assert_eq!((world.argument("depth"), frame_address(world)), (depth.to_owned(), call));
+	}
+	break_at(world, &[]);
+	world.resume_through("recurse");
+	ok("instruction breakpoint on a recursive call");
+
 	let set = world.request(
 		"setInstructionBreakpoints",
 		json!({ "breakpoints": [{ "instructionReference": hex(mul), "condition": "x == 8", "hitCondition": "2" }] })
@@ -290,7 +309,7 @@ fn old_code() {
 	let frame = world.top_frame();
 	assert_eq!(frame["name"], "/leaf (old code)");
 	let here = address(&frame["instructionPointerReference"]);
-	assert_ne!(here & 0xFFFF_0000, 0, "an old code's address is the proc's");
+	assert_ne!(here & (0xFFFF_FFFFu128 << 16), 0, "an old code's address is the proc's");
 	let old = listing(&mut world, here);
 	assert_eq!(
 		old,
@@ -308,7 +327,7 @@ fn old_code() {
 	assert!(!texts(&old).contains(&extra));
 	let one = disassemble(&mut world, here, 0, 1);
 	assert_eq!(one[0]["line"], frame["line"]);
-	let now = listing(&mut world, here & 0xFFFF_FFFF_0000_0000);
+	let now = listing(&mut world, here & (0xFFFF_FFFFu128 << 48));
 	assert!(texts(&now).contains(&extra), "{:?}", texts(&now));
 	ok("current and pre-reload disassembly");
 
@@ -591,7 +610,7 @@ fn instruction_steps(world: &mut World) {
 	assert_eq!(world.argument("x"), "3");
 	ok("instruction Step Into enters callee");
 
-	let first = listing(world, entered)[0]["instructionBytes"].as_str().unwrap().split(' ').count() as u64;
+	let first = listing(world, entered)[0]["instructionBytes"].as_str().unwrap().split(' ').count() as u128;
 	let (proc, now) = step_by(world, "stepIn", "instruction");
 	assert_eq!((proc.as_str(), now), ("/leaf", entered + first));
 	world.step_on("stepOut", "/middle", "middle_1");

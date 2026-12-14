@@ -265,7 +265,7 @@ impl Repl {
 			Why::Stepped { .. } | Why::Finished => None
 		};
 		let Some(frame) = frame else {
-			self.say(&format!("Paused in {}+0x{:x}", proc_name(&stop.at.proc), stop.at.offset));
+			self.say(&format!("Paused in {}+0x{:x}", proc_name(&stop.at.proc), stop.at.offset_words));
 			return;
 		};
 		let changed_proc = match why {
@@ -298,7 +298,7 @@ impl Repl {
 			_ => format!(
 				"{}+0x{:x} (no line information)",
 				proc_name(&frame.instruction.proc),
-				frame.instruction.offset
+				frame.instruction.offset_words
 			)
 		};
 		let text = format!("    at {}", self.paint(Tone::Place, &at));
@@ -322,12 +322,12 @@ impl Repl {
 	}
 
 	fn say_instruction(&mut self, frame: &StackFrame) {
-		let offset = frame.instruction.offset;
+		let offset = frame.instruction.offset_words;
 		let text = match self.ask(Request::Disassemble { code: frame.code }) {
 			Ok(Response::Disassemble(Ok(disassembly))) => disassembly
 				.instructions
 				.iter()
-				.find(|instruction| u32::from(instruction.offset) == offset)
+				.find(|instruction| u32::from(instruction.offset_words) == offset)
 				.map(|instruction| instruction.text.clone())
 				.unwrap_or_else(|| "(not disassembled)".to_owned()),
 			_ => "(not disassembled)".to_owned()

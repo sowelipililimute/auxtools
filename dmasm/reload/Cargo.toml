@@ -2,6 +2,7 @@
 name = "dmasm-reload"
 description = "Diffs two DM codebase parses and compiles proc, variable, type, and resource updates for a running world, flagging edits that require a reboot or rebuild"
 version = "0.1.0"
+publish = false
 authors = ["Sophie Wallace <sophie@wiox.me>"]
 edition = "2018"
 license = "GPL-3.0"

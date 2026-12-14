@@ -1,18 +1,20 @@
-use crate::operands::{DMString, GlobalVar, StaticScope, Variable};
+use crate::operands::{DMString, GlobalVar, Variable};
 
-pub const STATIC_MARKER: &[u8] = b"\0static:";
+#[derive(Debug, PartialEq, Clone)]
+pub enum Field {
+    Named(String),
+    Constant(String),
+    Static(GlobalVar),
+}
 
-fn field_var(field: DMString) -> Variable {
-    match field.0.strip_prefix(STATIC_MARKER) {
-        Some(rest) => {
-            let mut parts = rest.splitn(2, |&b| b == 0);
-            let name = parts.next().unwrap_or_default();
-            let scope = parts
-                .next()
-                .map(|s| StaticScope::of_type(&String::from_utf8_lossy(s)));
-            Variable::Global(GlobalVar::named(name, scope))
+impl Field {
+    pub fn var(self) -> Variable {
+        match self {
+            Field::Named(name) | Field::Constant(name) => {
+                Variable::Field(DMString(name.into_bytes()))
+            }
+            Field::Static(global) => Variable::Global(global),
         }
-        None => Variable::Field(field),
     }
 }
 
@@ -63,14 +65,14 @@ impl ChainBuilder {
         None
     }
 
-    pub fn append(&mut self, field: DMString) {
+    pub fn append(&mut self, field: Field) {
         if let Some(rhs) = Self::last_setcache_rhs(&mut self.var) {
-            **rhs = Variable::SetCache(Box::new(field_var(field)), Box::new(Variable::Null));
+            **rhs = Variable::SetCache(Box::new(field.var()), Box::new(Variable::Null));
             return;
         }
 
         assert!(self.var == Variable::Null);
-        self.var = Variable::SetCache(Box::new(field_var(field)), Box::new(Variable::Null));
+        self.var = Variable::SetCache(Box::new(field.var()), Box::new(Variable::Null));
     }
 
     pub fn get(mut self) -> Variable {
@@ -78,13 +80,13 @@ impl ChainBuilder {
         self.var
     }
 
-    pub fn get_field(mut self, field: DMString) -> Variable {
+    pub fn get_field(mut self, field: Field) -> Variable {
         if let Some(rhs) = Self::last_setcache_rhs(&mut self.var) {
-            **rhs = field_var(field);
+            **rhs = field.var();
             return self.var;
         }
 
-        field_var(field)
+        field.var()
     }
 
     pub fn get_leaf(mut self, leaf: Variable) -> Variable {
@@ -96,12 +98,7 @@ impl ChainBuilder {
         leaf
     }
 
-    pub fn get_initial_field(mut self, field: DMString) -> Variable {
-        if let Some(rhs) = Self::last_setcache_rhs(&mut self.var) {
-            **rhs = Variable::Initial(Box::new(Variable::Field(field)));
-            return self.var;
-        }
-
-        Variable::Initial(Box::new(Variable::Field(field)))
+    pub fn get_initial_field(self, field: Field) -> Variable {
+        self.get_leaf(Variable::Initial(Box::new(field.var())))
     }
 }

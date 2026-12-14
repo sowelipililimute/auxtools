@@ -5,7 +5,7 @@ use std::{
 
 use auxtools_protocol::{
 	BreakpointReason, BreakpointSetResult, ContinueKind, DataChange, InstructionRef, JournalEvent, JournalKind, LogPart, ProcRef, ProfileReply,
-	ProfileRequest, ProfileTotals, ProfiledCode, Request, Response, RuntimeFilter, VariablesRef, WatchPlace
+	ProfileRequest, ProfileTotals, ProfiledCode, Rendered, Request, Response, RuntimeFilter, VariablesRef, WatchPlace, EVALUATION_FRAME
 };
 use test_support::{
 	debug::{breakpoint_id, Client, World},
@@ -20,6 +20,9 @@ return turns";
 
 const BREAKPOINT_TARGET: &str = "/breakpoint_target";
 const TICK_MARKER: &str = "/tick_marker";
+const RELEASED_BREAKPOINT: &str = "/released_breakpoint";
+const BUILDS_WITH_UNREADABLE_IMAGE_VARS: std::ops::RangeInclusive<u32> = 1665..=1668;
+const IMAGE_VAR_UNREADABLE: &str = "BYOND 516.1665 to 516.1668 cannot read this variable";
 
 fn host_file(name: &str) -> PathBuf {
 	let mut path = std::env::current_dir().unwrap();
@@ -34,7 +37,7 @@ fn start_of(proc: &str) -> InstructionRef {
 			path: proc.to_owned(),
 			override_id: 0
 		},
-		offset: 0
+		offset_words: 0
 	}
 }
 
@@ -173,6 +176,121 @@ fn values_516(client: &mut Client) {
 	println!("ok: a callee shows its proc");
 }
 
+fn image_inspection(world: &World, client: &mut Client, build: u32) {
+	let first_ref = eval(client, Some(0), "make_tracked_image()");
+	let (text, fields) = eval_fields(client, 0, "tracked_image");
+	assert_eq!(text, "/image/tracked");
+	assert!(fields.contains(&"type = /image/tracked".to_owned()), "{:?}", fields);
+	assert!(fields.contains(&"alpha = 255".to_owned()), "{:?}", fields);
+	assert!(fields.contains(&"label = \"hi\"".to_owned()), "{:?}", fields);
+	let unreadable = BUILDS_WITH_UNREADABLE_IMAGE_VARS.contains(&build);
+	if unreadable {
+		assert!(fields.contains(&format!("pixloc = {}", IMAGE_VAR_UNREADABLE)), "{:?}", fields);
+	}
+
+	let (vars_text, vars_fields) = eval_fields(client, 0, "tracked_image.vars");
+	assert_eq!(vars_fields[0], "[1] = \"label\" = \"hi\"", "{:?}", vars_fields);
+	assert!(vars_fields.iter().any(|entry| entry.ends_with("\"alpha\" = 255")), "{:?}", vars_fields);
+	if unreadable {
+		assert_eq!(vars_text, "/list {len = 61}");
+		assert!(vars_fields.iter().any(|entry| entry.ends_with(IMAGE_VAR_UNREADABLE)), "{:?}", vars_fields);
+	}
+
+	assert_eq!(eval(client, Some(0), "tracked_image.alpha"), "255");
+	assert_eq!(eval(client, Some(0), "tracked_image.label"), "\"hi\"");
+	assert_eq!(eval(client, Some(0), "tracked_image.vars[\"alpha\"]"), "255");
+
+	for (expression, expected) in [
+		("tracked_image.vars[1]", "\"label\""),
+		("tracked_image.vars[tracked_image.vars[1]]", "\"hi\""),
+		("tracked_image.vars[\"alpha\"]", "255")
+	] {
+		let response = client.request(Request::Read {
+			frame_id: Some(0),
+			expression: expression.to_owned()
+		});
+		assert!(
+			matches!(&response, Response::Eval(Ok(read)) if read.value == expected),
+			"reading {} got {:?}",
+			expression,
+			response
+		);
+	}
+	let response = client.request(Request::Read {
+		frame_id: Some(0),
+		expression: "tracked_image.vars[999]".to_owned()
+	});
+	assert!(
+		matches!(&response, Response::Eval(Err(error)) if error.message == "runtime error: could not read entry 999 of the list"),
+		"reading out-of-bounds image vars got {:?}",
+		response
+	);
+
+	let rendered = client.request(Request::Render {
+		frame_id: Some(0),
+		expression: "tracked_image".to_owned(),
+		depth: 2
+	});
+	let Response::Render(Ok(Rendered::Object { kind, vars: Some(vars), .. })) = rendered else {
+		panic!("expected rendered image object, got {:?}", rendered);
+	};
+	assert_eq!(kind, "/image/tracked");
+	assert!(
+		vars.iter().any(|(name, value)| name == "alpha" && *value == Rendered::Number(255.0)),
+		"{:?}",
+		vars
+	);
+	if unreadable {
+		assert!(
+			vars.iter()
+				.any(|(name, value)| name == "pixloc" && *value == Rendered::Text(IMAGE_VAR_UNREADABLE.to_owned())),
+			"{:?}",
+			vars
+		);
+	}
+
+	let rendered_vars = client.request(Request::Render {
+		frame_id: Some(0),
+		expression: "tracked_image.vars".to_owned(),
+		depth: 1
+	});
+	let Response::Render(Ok(Rendered::List { len, entries: Some(entries) })) = rendered_vars else {
+		panic!("expected rendered image vars list, got {:?}", rendered_vars);
+	};
+	assert!(entries.len() as u32 == len && len >= 58, "len={} entries={}", len, entries.len());
+	if unreadable {
+		assert_eq!(len, 61);
+		assert!(
+			entries.iter().any(|(key, value)| {
+				*key == Rendered::Text("pixloc".to_owned()) && *value == Some(Rendered::Text(IMAGE_VAR_UNREADABLE.to_owned()))
+			}),
+			"{:?}",
+			entries
+		);
+	}
+
+	assert_eq!(eval(client, Some(0), "tracked_image = null"), "null");
+	client.resume();
+	expect_breakpoint_in(client, BREAKPOINT_TARGET);
+	assert_eq!(eval(client, Some(0), "tracked_image_dels"), "1");
+	assert_eq!(eval(client, Some(0), "next_tracked_image_ref()"), first_ref);
+	assert_eq!(eval(client, Some(0), "tracked_image_dels"), "2");
+	if build != 1665 {
+		assert_eq!(eval(client, Some(0), "log_marker(\"image_inspection_done\")"), "1");
+		let start = Instant::now();
+		let output = loop {
+			let output = world.output();
+			if output.contains("image_inspection_done") {
+				break output;
+			}
+			assert!(start.elapsed() < Duration::from_secs(5), "world log marker never arrived:\n{}", output);
+			std::thread::sleep(Duration::from_millis(10));
+		};
+		assert!(!output.contains("BUG:"), "BYOND complained:\n{}", output);
+	}
+	println!("ok: image inspection and evaluation do not leak images");
+}
+
 fn host_line(text: &str) -> u32 {
 	let source = std::fs::read_to_string(host_file("debug_test_host.dm")).unwrap();
 	source.lines().position(|line| line.starts_with(text)).expect("no such line") as u32 + 1
@@ -228,7 +346,10 @@ fn protocol(world: &World, mut client: Client) -> Client {
 		proc: start_of(BREAKPOINT_TARGET).proc,
 		line: returns
 	});
-	let Response::Offset { offset: Some(offset) } = response else {
+	let Response::Offset {
+		offset_words: Some(offset_words)
+	} = response
+	else {
 		panic!("expected the offset of breakpoint_target's line, got {:?}", response);
 	};
 	let response = client.request(Request::Offset {
@@ -236,7 +357,7 @@ fn protocol(world: &World, mut client: Client) -> Client {
 		line: returns + 100
 	});
 	assert!(
-		matches!(response, Response::Offset { offset: None }),
+		matches!(response, Response::Offset { offset_words: None }),
 		"a line the proc doesn't have got {:?}",
 		response
 	);
@@ -244,7 +365,7 @@ fn protocol(world: &World, mut client: Client) -> Client {
 
 	let expected = vec![InstructionRef {
 		proc: start_of(BREAKPOINT_TARGET).proc,
-		offset
+		offset_words
 	}];
 	for file in [
 		"debug_test_host.dm",
@@ -337,9 +458,111 @@ fn protocol(world: &World, mut client: Client) -> Client {
 		"a condition that doesn't parse got {:?}",
 		response
 	);
+	let response = client.request(Request::BreakpointSet {
+		id: breakpoint_id(&start_of(BREAKPOINT_TARGET), false),
+		instruction: start_of(BREAKPOINT_TARGET),
+		condition: Some("UNKNOWN_MACRO == 1".to_owned()),
+		hit: None,
+		log: None,
+		exact: false
+	});
+	assert!(
+		matches!(
+			&response,
+			Response::BreakpointSet { result: BreakpointSetResult::Refused { reason } }
+				if reason.contains("undefined variable: UNKNOWN_MACRO") && reason.contains("#define macro")
+		),
+		"an unknown name before Defines got {:?}",
+		response
+	);
+	let response = client.request(Request::BreakpointSet {
+		id: breakpoint_id(&start_of(BREAKPOINT_TARGET), false),
+		instruction: start_of(BREAKPOINT_TARGET),
+		condition: Some("missing_proc()".to_owned()),
+		hit: None,
+		log: None,
+		exact: false
+	});
+	assert!(
+		matches!(
+			&response,
+			Response::BreakpointSet { result: BreakpointSetResult::Refused { reason } }
+				if reason.contains("proc not found: /proc/missing_proc") && reason.contains("#define macro")
+		),
+		"an unknown proc before Defines got {:?}",
+		response
+	);
+	let response = client.request(Request::BreakpointSet {
+		id: breakpoint_id(&start_of(BREAKPOINT_TARGET), false),
+		instruction: start_of(BREAKPOINT_TARGET),
+		condition: None,
+		hit: None,
+		log: Some(vec![LogPart::Expr("UNKNOWN_MACRO".to_owned())]),
+		exact: false
+	});
+	assert!(
+		matches!(
+			&response,
+			Response::BreakpointSet { result: BreakpointSetResult::Refused { reason } }
+				if reason.contains("log message expression {UNKNOWN_MACRO} failed to compile: undefined variable: UNKNOWN_MACRO")
+					&& reason.contains("#define macro")
+		),
+		"an unknown name in a logpoint got {:?}",
+		response
+	);
 	println!("ok: an expression and a condition that don't compile are refused, with why");
 
 	pause(&mut client);
+	let valid_id = breakpoint_id(&start_of(BREAKPOINT_TARGET), false);
+	set_breakpoint(&mut client, BREAKPOINT_TARGET, Some("1 == 1"));
+	let response = client.request(Request::BreakpointTrigger {
+		id: valid_id,
+		condition: Some("UNKNOWN_MACRO == 1".to_owned()),
+		hit: None,
+		log: None
+	});
+	assert!(
+		matches!(
+			&response,
+			Response::BreakpointSet { result: BreakpointSetResult::Refused { reason } }
+				if reason.contains("undefined variable: UNKNOWN_MACRO")
+		),
+		"an invalid trigger edit got {:?}",
+		response
+	);
+	let Response::Breakpoints(placed) = client.request(Request::Breakpoints) else {
+		panic!("unexpected Breakpoints response");
+	};
+	assert!(
+		placed.iter().any(|bp| bp.id == valid_id),
+		"refused trigger edit dropped existing breakpoint: {:?}",
+		placed
+	);
+	client.request(Request::BreakpointUnset { id: valid_id });
+	client.send(Request::Defines(vec![auxtools_protocol::Macro {
+		name: "UNKNOWN_MACRO".to_owned(),
+		params: vec![],
+		text: "1".to_owned()
+	}]));
+	set_breakpoint(&mut client, BREAKPOINT_TARGET, Some("UNKNOWN_MACRO == 1"));
+	client.request(Request::BreakpointUnset { id: valid_id });
+	{
+		let mut owner = world.connect();
+		assert!(matches!(
+			owner.request(Request::Reloader { who: "owner".to_owned() }),
+			Response::Reloader(Ok(()))
+		));
+		owner.send(Request::Defines(vec![auxtools_protocol::Macro {
+			name: "OWNER_MACRO".to_owned(),
+			params: vec![],
+			text: "1".to_owned()
+		}]));
+		owner.request(Request::Uptime);
+		client.send(Request::Defines(vec![]));
+		client.request(Request::Uptime);
+		set_breakpoint(&mut client, BREAKPOINT_TARGET, Some("OWNER_MACRO == 1"));
+		client.request(Request::BreakpointUnset { id: valid_id });
+	}
 	let set = |client: &mut Client, instruction: &InstructionRef| {
 		client.request(Request::BreakpointSet {
 			id: breakpoint_id(instruction, false),
@@ -357,7 +580,7 @@ fn protocol(world: &World, mut client: Client) -> Client {
 		panic!("couldn't set a breakpoint on {}", BREAKPOINT_TARGET);
 	};
 	let inside = InstructionRef {
-		offset: at.offset + 1,
+		offset_words: at.offset_words + 1,
 		..at.clone()
 	};
 	let response = set(&mut client, &inside);
@@ -415,7 +638,7 @@ fn protocol(world: &World, mut client: Client) -> Client {
 			path: frames[0].instruction.proc.path.clone(),
 			override_id: frames[0].instruction.proc.override_id
 		},
-		offset: frames[0].instruction.offset
+		offset_words: frames[0].instruction.offset_words
 	};
 	let response = client.request(Request::BreakpointSet {
 		id: breakpoint_id(&here(), true),
@@ -667,6 +890,7 @@ fn profile(world: &World, mut client: Client) -> Client {
 	assert!(running.running && running.seconds >= 1.0, "{:?}", running);
 	let totals = profile_totals(&mut client, ProfileRequest::Stop);
 	assert!(!totals.running && totals.seconds >= running.seconds, "{:?}", totals);
+	assert!(totals.overhead_ns.is_finite() && totals.overhead_ns >= 0.0, "{:?}", totals);
 	let own: u64 = totals.codes.iter().map(|code| code.total.own_ns).sum();
 	assert!((own as f64) < totals.seconds * 1e9 / 10.0, "the world slept most of {:?}", totals);
 	let main_loop = profiled(&totals, "/main_loop");
@@ -684,7 +908,7 @@ fn profile(world: &World, mut client: Client) -> Client {
 		panic!("expected the disassembly of {:?}", looped);
 	};
 	for instruction in &instructions {
-		let text = (disassembly.instructions.iter().find(|at| at.offset == instruction.offset))
+		let text = (disassembly.instructions.iter().find(|at| at.offset_words == instruction.offset_words))
 			.unwrap_or_else(|| panic!("no instruction starts at {:?}", instruction));
 		let turns = if text.text.starts_with("AugAdd") { 1000 } else { instruction.hits };
 		assert_eq!(instruction.hits, turns, "{}", text.text);
@@ -727,16 +951,68 @@ fn profile(world: &World, mut client: Client) -> Client {
 	let only = ProfileRequest::Start {
 		procs: vec![proc("/profiled_loop")]
 	};
+	assert_eq!(profile_request(&mut client, only.clone()), Ok(ProfileReply::Started));
+	assert_eq!(eval(&mut client, None, "profiled_loop(10)"), "55");
+	let short = profile_totals(&mut client, ProfileRequest::Stop);
+	assert_eq!(short.codes.len(), 1, "{:?}", short);
+	assert!(short.overhead_ns.is_finite() && short.overhead_ns == 0.0, "{:?}", short);
+	assert_eq!(profile_totals(&mut client, ProfileRequest::Totals), short);
+	let short_loop = profiled(&short, "/profiled_loop");
+	assert_eq!(short_loop.total.calls, 1);
+	let Ok(ProfileReply::Code(short_instructions)) = profile_request(&mut client, ProfileRequest::Code { code: short_loop.code }) else {
+		panic!("expected the instructions of {:?}", short_loop);
+	};
+	assert!(
+		short_instructions.iter().all(|instruction| instruction.hits < 256),
+		"{:?}",
+		short_instructions
+	);
+	assert_eq!(
+		short_instructions.iter().map(|instruction| instruction.hits).sum::<u64>(),
+		short_loop.total.hits
+	);
+	assert_eq!(
+		short_instructions.iter().map(|instruction| instruction.own_ns).sum::<u64>(),
+		short_loop.total.own_ns
+	);
+	assert_eq!(
+		short_instructions.iter().map(|instruction| instruction.callee_ns).sum::<u64>(),
+		short_loop.total.callee_ns
+	);
+
 	assert_eq!(profile_request(&mut client, only), Ok(ProfileReply::Started));
 	assert_eq!(eval(&mut client, None, "profiled_call()"), "500500");
 	let totals = profile_totals(&mut client, ProfileRequest::Stop);
 	assert_eq!(totals.codes.len(), 1, "{:?}", totals);
-	assert_eq!(profiled(&totals, "/profiled_loop").total.calls, 1);
-	println!("ok: proc filters");
+	assert!(totals.overhead_ns.is_finite() && totals.overhead_ns >= 0.0, "{:?}", totals);
+	assert_eq!(profile_totals(&mut client, ProfileRequest::Totals), totals);
+	let filtered_loop = profiled(&totals, "/profiled_loop");
+	assert_eq!(filtered_loop.total.calls, 1);
+	let Ok(ProfileReply::Code(filtered_instructions)) = profile_request(&mut client, ProfileRequest::Code { code: filtered_loop.code }) else {
+		panic!("expected the instructions of {:?}", filtered_loop);
+	};
+	assert!(
+		filtered_instructions.iter().any(|instruction| instruction.hits >= 1000),
+		"{:?}",
+		filtered_instructions
+	);
+	assert_eq!(
+		filtered_instructions.iter().map(|instruction| instruction.hits).sum::<u64>(),
+		filtered_loop.total.hits
+	);
+	assert_eq!(
+		filtered_instructions.iter().map(|instruction| instruction.own_ns).sum::<u64>(),
+		filtered_loop.total.own_ns
+	);
+	assert_eq!(
+		filtered_instructions.iter().map(|instruction| instruction.callee_ns).sum::<u64>(),
+		filtered_loop.total.callee_ns
+	);
+	println!("ok: proc filters and overhead calibration");
 
-	let starts = [0, 2].map(|offset| InstructionRef {
+	let starts = [0, 2].map(|offset_words| InstructionRef {
 		proc: proc("/profiled_loop"),
-		offset
+		offset_words
 	});
 	for start in &starts {
 		let response = client.request(Request::BreakpointSet {
@@ -752,7 +1028,7 @@ fn profile(world: &World, mut client: Client) -> Client {
 				result: BreakpointSetResult::Success { .. }
 			}),
 			"a breakpoint at word {} of /profiled_loop got {:?}",
-			start.offset,
+			start.offset_words,
 			response
 		);
 	}
@@ -845,7 +1121,7 @@ fn loop_back_to_the_start() {
 			panic!("expected the instructions of {:?}", counted);
 		};
 		assert_eq!(
-			instructions.first().map(|first| (first.offset, first.hits)),
+			instructions.first().map(|first| (first.offset_words, first.hits)),
 			Some((0, 6)),
 			"{:?}",
 			instructions
@@ -864,7 +1140,7 @@ fn loop_back_to_the_start() {
 		.unwrap_or_else(|| panic!("no jump back in {:?}", disassembly.instructions));
 	let back_at = InstructionRef {
 		proc: counted.proc.clone(),
-		offset: back.offset as u32
+		offset_words: back.offset_words as u32
 	};
 	let break_back = |client: &mut Client, condition: Option<&str>| {
 		let response = client.request(Request::BreakpointSet {
@@ -892,7 +1168,7 @@ fn loop_back_to_the_start() {
 		eval(client, None, "spawn()\n\tprofiled_countdown(3)");
 		client.resume();
 		assert_eq!(client.expect_pause(), BreakpointReason::Breakpoint);
-		assert_eq!(paused_at(client), (counted.proc.path.clone(), back.offset as u32));
+		assert_eq!(paused_at(client), (counted.proc.path.clone(), back.offset_words as u32));
 		let response = client.request(Request::Continue {
 			kind: ContinueKind::StepOverInstruction { stack_id: 0 }
 		});
@@ -936,7 +1212,7 @@ fn loop_back_to_the_start() {
 		panic!("expected the instructions of {:?}", looped);
 	};
 	assert_eq!(
-		(looped.total.calls, instructions.first().map(|first| (first.offset, first.hits))),
+		(looped.total.calls, instructions.first().map(|first| (first.offset_words, first.hits))),
 		(1, Some((0, 6))),
 		"{:?} {:?}",
 		looped,
@@ -976,7 +1252,7 @@ fn loop_back_to_the_start() {
 		};
 		assert_eq!(client.expect_pause(), changed);
 		if old == "2" {
-			assert_eq!(paused_at(&mut client), (counted.proc.path.clone(), back.offset as u32));
+			assert_eq!(paused_at(&mut client), (counted.proc.path.clone(), back.offset_words as u32));
 			let response = client.request(Request::Continue {
 				kind: ContinueKind::StepOverInstruction { stack_id: 0 }
 			});
@@ -1074,13 +1350,13 @@ fn watches_at_the_end() {
 	};
 	let last = disassembly.instructions.last().expect("no instructions in /watched_steps");
 	let end = InstructionRef {
-		offset: last.offset as u32,
+		offset_words: last.offset_words as u32,
 		..start_of("/watched_steps")
 	};
 
 	let dot = watch_steps(&mut client, ".");
 	assert_eq!(client.expect_pause(), changed(dot, ".", "null", "2"));
-	assert_eq!(paused_at(&mut client), ("/watched_steps".to_owned(), end.offset));
+	assert_eq!(paused_at(&mut client), ("/watched_steps".to_owned(), end.offset_words));
 	client.resume();
 	expect_returned(&mut client, dot);
 	println!("ok: a frame watch stops for a change right before its proc returns");
@@ -1090,14 +1366,14 @@ fn watches_at_the_end() {
 	let steps = watch_steps(&mut client, "steps");
 	assert_eq!(client.expect_pause(), changed(steps, "steps", "null", "1"));
 	let first_change = InstructionRef {
-		offset: paused_at(&mut client).1,
+		offset_words: paused_at(&mut client).1,
 		..start_of("/watched_steps")
 	};
 	client.resume();
 	assert_eq!(client.expect_pause(), changed(steps, "steps", "1", "2"));
 	client.resume();
 	assert_eq!(client.expect_pause(), BreakpointReason::Breakpoint);
-	assert_eq!(paused_at(&mut client), ("/watched_steps".to_owned(), end.offset));
+	assert_eq!(paused_at(&mut client), ("/watched_steps".to_owned(), end.offset_words));
 	client.resume();
 	expect_returned(&mut client, steps);
 	pause(&mut client);
@@ -1133,7 +1409,7 @@ fn watches_at_the_end() {
 	expect_breakpoint_in(&mut client, "/watched_steps");
 	client.resume();
 	assert_eq!(client.expect_pause(), BreakpointReason::Breakpoint);
-	assert_eq!(paused_at(&mut client), ("/watched_steps".to_owned(), end.offset));
+	assert_eq!(paused_at(&mut client), ("/watched_steps".to_owned(), end.offset_words));
 	let response = client.request(Request::WatchSet {
 		place: WatchPlace::Expression {
 			frame_id: Some(0),
@@ -1207,7 +1483,7 @@ fn false_condition_on_a_caught_throw() {
 		.unwrap_or_else(|| panic!("no throw in {:?}", disassembly.instructions));
 	let throw_at = InstructionRef {
 		proc: throw_caught.clone(),
-		offset: throw.offset as u32
+		offset_words: throw.offset_words as u32
 	};
 	let break_throw = |client: &mut Client, condition: Option<&str>, log: Option<&str>| {
 		let response = client.request(Request::BreakpointSet {
@@ -1239,7 +1515,7 @@ fn false_condition_on_a_caught_throw() {
 	eval(&mut client, None, "spawn()\n\tthrow_caught()");
 	client.resume();
 	assert_eq!(client.expect_pause(), caught);
-	assert_eq!(paused_at(&mut client), ("/throw_caught".to_owned(), throw.offset as u32));
+	assert_eq!(paused_at(&mut client), ("/throw_caught".to_owned(), throw.offset_words as u32));
 	println!("ok: a caught throw under a breakpoint with a false condition stops for caught errors");
 
 	break_throw(&mut client, None, Some("logged"));
@@ -1259,11 +1535,11 @@ fn false_condition_on_a_caught_throw() {
 	});
 	assert!(matches!(response, Response::BreakpointUnset { success: true, .. }), "{:?}", response);
 	let before = (disassembly.instructions.iter().rev())
-		.find(|instruction| instruction.offset < throw.offset)
+		.find(|instruction| instruction.offset_words < throw.offset_words)
 		.unwrap_or_else(|| panic!("nothing before the throw in {:?}", disassembly.instructions));
 	let before_at = InstructionRef {
 		proc: throw_caught.clone(),
-		offset: before.offset as u32
+		offset_words: before.offset_words as u32
 	};
 	let response = client.request(Request::BreakpointSet {
 		id: breakpoint_id(&before_at, true),
@@ -1284,7 +1560,7 @@ fn false_condition_on_a_caught_throw() {
 	eval(&mut client, None, "spawn()\n\tthrow_caught()");
 	client.resume();
 	assert_eq!(client.expect_pause(), BreakpointReason::Breakpoint);
-	assert_eq!(paused_at(&mut client), ("/throw_caught".to_owned(), before.offset as u32));
+	assert_eq!(paused_at(&mut client), ("/throw_caught".to_owned(), before.offset_words as u32));
 	let runtimes = |client: &mut Client| match client.request(Request::Journal {
 		after: 0,
 		kinds: vec![JournalKind::Runtime],
@@ -1304,7 +1580,7 @@ fn false_condition_on_a_caught_throw() {
 		response
 	);
 	assert_eq!(client.expect_pause(), BreakpointReason::Step);
-	assert_eq!(paused_at(&mut client), ("/throw_caught".to_owned(), throw.offset as u32));
+	assert_eq!(paused_at(&mut client), ("/throw_caught".to_owned(), throw.offset_words as u32));
 	client.resume();
 	let journaled: Vec<_> = (runtimes(&mut client).into_iter().skip(seen))
 		.map(|entry| match entry.event {
@@ -1325,12 +1601,37 @@ fn paused_at(client: &mut Client) -> (String, u32) {
 	let Response::StackFrames { frames, .. } = response else {
 		panic!("expected StackFrames, got {:?}", response);
 	};
-	(frames[0].instruction.proc.path.clone(), frames[0].instruction.offset)
+	(frames[0].instruction.proc.path.clone(), frames[0].instruction.offset_words)
 }
 
 fn waiting_world_ends() {
 	let world = World::start(&host_file("debug_test_host.dmb"), &[]);
 	let mut client = world.connect_silent();
+	let response = client.request(Request::Eval {
+		frame_id: None,
+		command: "list()[1]".to_owned(),
+		ending: false
+	});
+	assert!(
+		matches!(&response, Response::Eval(Err(why)) if why.message.starts_with("runtime error: ")),
+		"the evaluation got {:?}",
+		response
+	);
+	println!("ok: an evaluation in a world waiting for its debugger reports its runtime error");
+	client.send(Request::Eval {
+		frame_id: None,
+		command: "world.Reboot()".to_owned(),
+		ending: true
+	});
+	client.wait_closed();
+	let mut client = world.connect_silent();
+	assert_eq!(eval(&mut client, None, "1 + 1"), "2");
+	assert!(
+		!world.output().contains("could not listen for debuggers"),
+		"the next world could not listen: {}",
+		world.output()
+	);
+	println!("ok: an evaluation reboots a world that waits for its debugger, and the next world waits again");
 	client.send(Request::Eval {
 		frame_id: None,
 		command: "world.Del()".to_owned(),
@@ -1341,6 +1642,49 @@ fn waiting_world_ends() {
 	let output = world.output();
 	assert!(code.is_some() && !output.contains("panic"), "ended with {:?} after {}", code, output);
 	println!("ok: an evaluation ends a world that waits for its debugger");
+}
+
+fn released_while_paused() {
+	let world = World::start(&host_file("debug_test_host.dmb"), &[]);
+	let mut client = world.connect();
+	client.send(Request::CatchRuntimes {
+		uncaught: Some(RuntimeFilter::default()),
+		caught: Some(RuntimeFilter::default())
+	});
+	set_breakpoint(&mut client, RELEASED_BREAKPOINT, None);
+	pause(&mut client);
+	eval(&mut client, None, "new /datum/released");
+	client.resume();
+	assert_eq!(eval(&mut client, None, "released_dels"), "1");
+	assert_eq!(status(&mut client), None);
+	eval(&mut client, None, "spawn()\n\treleased_breakpoint()");
+	expect_breakpoint_in(&mut client, RELEASED_BREAKPOINT);
+	println!(
+		"ok: Del() triggered when a paused world releases a value does not pause on its breakpoint or runtime error, and the breakpoint remains \
+		 active"
+	);
+}
+
+fn released_after_a_panic() {
+	let world = World::start(&host_file("debug_test_host.dmb"), &[]);
+	let mut client = world.connect();
+	client.send(Request::CatchRuntimes {
+		uncaught: Some(RuntimeFilter::default()),
+		caught: Some(RuntimeFilter::default())
+	});
+	set_breakpoint(&mut client, RELEASED_BREAKPOINT, None);
+	pause(&mut client);
+	eval(&mut client, None, "new /datum/released");
+	client.send(Request::Eval {
+		frame_id: None,
+		command: "#panic".to_owned(),
+		ending: false
+	});
+	client.wait_closed();
+	let mut client = world.connect();
+	assert_eq!(status(&mut client), None);
+	assert_eq!(eval(&mut client, None, "released_dels"), "1");
+	println!("ok: Del() triggered when panic recovery drops a paused world's values does not pause the world");
 }
 
 fn panics() {
@@ -1371,6 +1715,305 @@ fn panics() {
 	let output = world.output();
 	assert_eq!(output.matches("asked for with #panic").count(), 3, "{}", output);
 	println!("ok: a request that panics while the world runs or is paused drops the client, and the world carries on");
+}
+
+fn interactive_panic_recovery() {
+	let interactive_panic = || Request::EvalInteractive {
+		frame_id: None,
+		command: "\"__auxtools_interactive_panic__\"".to_owned(),
+		filter: RuntimeFilter::default()
+	};
+	let world = World::start(&host_file("debug_test_host.dmb"), &[]);
+	let mut client = world.connect();
+
+	client.send(interactive_panic());
+	client.wait_closed();
+	let mut client = world.connect();
+	assert_eq!(status(&mut client), None);
+	assert_eq!(eval(&mut client, None, "1 + 1"), "2");
+	let resumed = client.request(Request::EvalInteractive {
+		frame_id: None,
+		command: "2 + 2".to_owned(),
+		filter: RuntimeFilter::default()
+	});
+	assert!(
+		matches!(&resumed, Response::Eval(Ok(res)) if res.value == "4"),
+		"interactive eval after running panic got {:?}",
+		resumed
+	);
+
+	pause(&mut client);
+	client.send(interactive_panic());
+	client.wait_closed();
+	let mut client = world.connect();
+	assert_eq!(status(&mut client), None);
+	assert_eq!(eval(&mut client, None, "1 + 1"), "2");
+	let resumed = client.request(Request::EvalInteractive {
+		frame_id: None,
+		command: "3 + 3".to_owned(),
+		filter: RuntimeFilter::default()
+	});
+	assert!(
+		matches!(&resumed, Response::Eval(Ok(res)) if res.value == "6"),
+		"interactive eval after paused panic got {:?}",
+		resumed
+	);
+
+	let output = world.output();
+	assert_eq!(output.matches("asked for with interactive panic").count(), 2, "{}", output);
+	println!("ok: interactive evaluation panic recovery resets EvalInspection to Idle");
+}
+
+fn interactive_eval_stops() {
+	let world = World::start(&host_file("debug_test_host.dmb"), &[]);
+	let mut owner = world.connect_silent();
+	let pre_config = owner.request(Request::EvalInteractive {
+		frame_id: None,
+		command: "list()[1]".to_owned(),
+		filter: RuntimeFilter::default()
+	});
+	assert!(
+		matches!(&pre_config, Response::Eval(Err(why)) if why.message.starts_with("runtime error: ")),
+		"pre-configuration interactive eval got {:?}",
+		pre_config
+	);
+	assert!(matches!(owner.request(Request::Configured), Response::Ack));
+
+	let mut other = world.connect();
+	let mut watcher = world.connect_watcher();
+	owner.send(Request::CatchRuntimes {
+		uncaught: Some(RuntimeFilter::default()),
+		caught: None
+	});
+	set_breakpoint(&mut owner, BREAKPOINT_TARGET, None);
+	expect_breakpoint_in(&mut owner, BREAKPOINT_TARGET);
+	assert_eq!(other.expect_pause(), BreakpointReason::Breakpoint);
+
+	let ordinary = owner.request(Request::Eval {
+		frame_id: Some(0),
+		command: "make_runtime()".to_owned(),
+		ending: false
+	});
+	assert!(
+		matches!(&ordinary, Response::Eval(Ok(res)) if res.value == "null"),
+		"ordinary eval with runtime filters enabled got {:?}",
+		ordinary
+	);
+
+	let outer_locals = match owner.request(Request::Scopes { frame_id: 0 }) {
+		Response::Scopes { locals: Some(vars), .. } => vars,
+		other => panic!("expected outer scopes, got {:?}", other)
+	};
+
+	let paused = owner.request(Request::EvalInteractive {
+		frame_id: Some(0),
+		command: "make_runtime()".to_owned(),
+		filter: RuntimeFilter::default()
+	});
+	let Response::EvalPaused { token, stop } = paused else {
+		panic!("expected EvalPaused, got {:?}", paused);
+	};
+	assert!(
+		matches!(&stop.reason, BreakpointReason::Runtime { message, caught: false } if message == "Cannot read null.len"),
+		"unexpected eval stop: {:?}",
+		stop
+	);
+
+	assert!(matches!(
+		status(&mut owner),
+		Some(BreakpointReason::Runtime { message, caught: false }) if message == "Cannot read null.len"
+	));
+	assert_eq!(status(&mut other), Some(BreakpointReason::Breakpoint));
+	assert_eq!(status(&mut watcher), Some(BreakpointReason::Breakpoint));
+
+	for request in [
+		Request::Stacks { sleeping: None },
+		Request::Eval {
+			frame_id: Some(0),
+			command: "1 + 1".to_owned(),
+			ending: false
+		},
+		Request::Eval {
+			frame_id: None,
+			command: "1 + 1".to_owned(),
+			ending: true
+		},
+		Request::Continue {
+			kind: ContinueKind::Continue
+		},
+		Request::FinishEval { token, abandon: false }
+	] {
+		assert!(
+			matches!(other.request(request), Response::EvalBusy { .. }),
+			"other client request was not refused with EvalBusy"
+		);
+	}
+
+	let Response::Stacks { stacks, sleeping } = owner.request(Request::Stacks { sleeping: None }) else {
+		panic!("expected evaluation stacks");
+	};
+	assert_eq!((stacks.len(), sleeping), (1, 0), "{:?}", stacks);
+	assert_eq!(stacks[0].name, "/make_runtime");
+
+	let Response::StackFrames { frames, total_count } = owner.request(Request::StackFrames {
+		stack_id: stop.thread,
+		start_frame: None,
+		count: None
+	}) else {
+		panic!("expected evaluation frames");
+	};
+	assert_eq!(total_count, 2);
+	assert_eq!(frames[0].instruction.proc.path, "/make_runtime");
+	assert_eq!(frames[1].instruction.proc.path, EVALUATION_FRAME);
+	assert_eq!((&frames[1].file, frames[1].line), (&None, None));
+	let eval_frame_id = frames[0].id;
+	assert!(((1 << 29)..(1 << 30)).contains(&eval_frame_id), "frame id {}", eval_frame_id);
+
+	let eval_locals = match owner.request(Request::Scopes { frame_id: eval_frame_id }) {
+		Response::Scopes { locals: Some(vars), .. } => vars,
+		other => panic!("expected eval scopes, got {:?}", other)
+	};
+	assert!(eval_locals.0 > (1 << 28), "eval vars ref {:?}", eval_locals);
+	let Response::Variables { vars } = owner.request(Request::Variables {
+		vars: eval_locals.clone(),
+		start: None,
+		count: None
+	}) else {
+		panic!("expected eval variables");
+	};
+	assert!(
+		vars.iter().any(|var| var.name == "nothing" && var.value == "null"),
+		"eval locals: {:?}",
+		vars
+	);
+	let Response::Variables { vars: stale_outer } = owner.request(Request::Variables {
+		vars: outer_locals.clone(),
+		start: None,
+		count: None
+	}) else {
+		panic!("expected Variables");
+	};
+	assert!(stale_outer.is_empty(), "outer vars leaked into inspection: {:?}", stale_outer);
+
+	let type_read = owner.request(Request::Read {
+		frame_id: Some(eval_frame_id),
+		expression: "/datum".to_owned()
+	});
+	assert!(
+		matches!(&type_read, Response::Eval(Err(why)) if why.message.contains("type paths")),
+		"type path read during inspection got {:?}",
+		type_read
+	);
+	let var_read = owner.request(Request::Read {
+		frame_id: Some(eval_frame_id),
+		expression: "nothing".to_owned()
+	});
+	assert!(
+		matches!(&var_read, Response::Eval(Ok(res)) if res.value == "null"),
+		"variable read during inspection got {:?}",
+		var_read
+	);
+	let stub_frame_id = frames[1].id;
+	let stub_args = owner.request(Request::Read {
+		frame_id: Some(stub_frame_id),
+		expression: "args.len".to_owned()
+	});
+	assert!(
+		matches!(&stub_args, Response::Eval(Ok(res)) if res.value == "0"),
+		"stub args.len read got {:?}",
+		stub_args
+	);
+
+	assert!(matches!(
+		owner.request(Request::Continue {
+			kind: ContinueKind::StepOver { stack_id: stop.thread }
+		}),
+		Response::EvalBusy { message } if message.contains("Continue or abandon")
+	));
+	assert!(matches!(
+		owner.request(Request::FinishEval {
+			token: token + 999,
+			abandon: false
+		}),
+		Response::EvalBusy { .. }
+	));
+
+	let finished = owner.request(Request::FinishEval { token, abandon: false });
+	assert!(
+		matches!(
+			&finished,
+			Response::EvalFinished {
+				result: Ok(res),
+				outer: Some(outer_stop)
+			} if res.value == "null" && outer_stop.reason == BreakpointReason::Breakpoint
+		),
+		"expected EvalFinished with restored outer stop, got {:?}",
+		finished
+	);
+	assert!(matches!(
+		owner.request(Request::FinishEval { token, abandon: false }),
+		Response::EvalBusy { .. }
+	));
+
+	let Response::Variables { vars: stale_eval } = owner.request(Request::Variables {
+		vars: eval_locals,
+		start: None,
+		count: None
+	}) else {
+		panic!("expected Variables");
+	};
+	assert!(stale_eval.is_empty(), "stale eval vars ref survived restoration: {:?}", stale_eval);
+	assert!(matches!(owner.request(Request::Scopes { frame_id: eval_frame_id }), Response::Scopes {
+		arguments: None,
+		locals: None,
+		globals: None
+	}));
+	let Response::Variables { vars: restored_outer } = owner.request(Request::Variables {
+		vars: outer_locals,
+		start: None,
+		count: None
+	}) else {
+		panic!("expected Variables");
+	};
+	assert!(!restored_outer.is_empty(), "outer vars ref was lost after restoration");
+	println!("ok: interactive evaluation pause isolates stack, variables, other clients and tokens");
+
+	let paused = owner.request(Request::EvalInteractive {
+		frame_id: Some(0),
+		command: "make_runtime()".to_owned(),
+		filter: RuntimeFilter::default()
+	});
+	assert!(matches!(paused, Response::EvalPaused { .. }), "{:?}", paused);
+	owner.leave();
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		match other.request(Request::Eval {
+			frame_id: Some(0),
+			command: "1 + 1".to_owned(),
+			ending: false
+		}) {
+			Response::Eval(Ok(res)) if res.value == "2" => break,
+			Response::EvalBusy { .. } if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+			other_reply => panic!("unexpected reply after owner disconnect: {:?}", other_reply)
+		}
+	}
+	assert_eq!(status(&mut other), Some(BreakpointReason::Breakpoint));
+	println!("ok: owner disconnect abandons evaluation inspection and keeps outer pause for remaining debugger");
+
+	watcher.leave();
+	assert!(matches!(other.request(Request::HoldMax { seconds: Some(0.5) }), Response::Ack));
+	assert!(matches!(other.request(Request::HoldPause), Response::Ack));
+	let mut inspector = world.connect();
+	let paused = inspector.request(Request::EvalInteractive {
+		frame_id: Some(0),
+		command: "make_runtime()".to_owned(),
+		filter: RuntimeFilter::default()
+	});
+	assert!(matches!(paused, Response::EvalPaused { .. }), "{:?}", paused);
+	other.leave();
+	inspector.leave();
+	expect_carries_on(&world);
+	println!("ok: hold timeout survives evaluation inspection and resumes once no debuggers remain");
 }
 
 fn main() {
@@ -1416,6 +2059,7 @@ fn main() {
 	} else {
 		println!("(BYOND {}.{} has no alists, vectors, pixlocs or callees to show)", byond.0, byond.1);
 	}
+	image_inspection(&world, &mut client, byond.1);
 
 	assert_eq!(eval(&mut client, None, &dis_command), clean_disassembly);
 	println!("ok: disassembly doesn't show the breakpoint");
@@ -1481,13 +2125,19 @@ fn main() {
 	let mut client = world.connect();
 	pause(&mut client);
 	println!("ok: the world connects again after a reboot");
-	drop(world);
+	let output = world.stop();
+	assert!(!output.contains("BUG:"), "BYOND complained:\n{}", output);
+	println!("ok: world output contains no BUG lines");
 
 	loop_back_to_the_start();
 	watches_at_the_end();
 	false_condition_on_a_caught_throw();
 	waiting_world_ends();
+	released_while_paused();
+	released_after_a_panic();
+	interactive_eval_stops();
 	panics();
+	interactive_panic_recovery();
 
 	println!("Debug server tests succeeded");
 }

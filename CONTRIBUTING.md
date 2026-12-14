@@ -12,7 +12,7 @@ same change. See [Design notes](#design-notes) for how they are organized, forma
 | Path | License | Purpose |
 | --- | --- | --- |
 | `auxtools/` | MIT | Core Rust library for hooking DM procs and working with BYOND values |
-| `auxtools-impl/` | MIT | Procedural macros (`#[hook]`, `#[init]`, `#[shutdown]`, `#[runtime_handler]`) |
+| `auxtools-impl/` | MIT | Procedural macros (`#[hook]`, `#[init]`, `#[shutdown]`, `#[runtime_handler]`, `byond_ffi_fn!`) |
 | `auxtools-cli/` | GPL-3.0 | `auxtools` launcher, CLI commands, hot reload watcher, and DAP adapter |
 | `debug_server/` | GPL-3.0 | In-process debug library (`libdebug_server.so` / `debug_server.dll`) loaded into BYOND |
 | `auxtools-protocol/` | GPL-3.0 | IPC protocol framing and message types (`PROTOCOL_VERSION` in `auxtools-protocol/src/lib.rs`) |
@@ -39,10 +39,9 @@ Minimum supported Rust versions (verified in CI):
 - **`1.95`** for the full workspace (`Cargo.toml`)
 - **`1.88`** for `auxtools`, `auxtools-impl`, and `dmasm-bytecode`
 
-Cargo fetches three crates from two Git repositories: `dreammaker` and `dap-types` follow the
-`master` branch of [auxtools/SpacemanDMM](https://github.com/auxtools/SpacemanDMM), and `byond-scan`
-comes from Absolucy/byond-scan at a revision named in `Cargo.toml`. `Cargo.lock` records the exact
-commit of each.
+Cargo fetches `dreammaker` and `dap-types` from the `auxtools-integration` branch of
+[auxtools/SpacemanDMM](https://github.com/auxtools/SpacemanDMM), and `Cargo.lock` records the exact
+commit.
 
 ### Platform tools
 
@@ -119,10 +118,19 @@ CI checks formatting with a pinned nightly rustfmt toolchain:
 cargo +nightly-2026-10-24 fmt --all
 ```
 
-Run Clippy across the workspace with the CI script:
+CI runs Clippy on both Linux and Windows (including tests, examples, and all features) and fails on
+any warning. Lint the Linux target directly:
 
 ```sh
-ci/clippy.sh --locked --target i686-unknown-linux-gnu --workspace
+cargo clippy --locked --target i686-unknown-linux-gnu --workspace --all-targets --all-features -- -D warnings
+```
+
+To lint the Windows target on Linux, load the cross-compilation environment first (see
+[Windows (cross-compiling on Linux)](#windows-cross-compiling-on-linux)):
+
+```sh
+. ci/msvc/env.sh
+cargo clippy --locked --target i686-pc-windows-msvc --workspace --all-targets --all-features -- -D warnings
 ```
 
 ## Testing
@@ -148,6 +156,7 @@ node editors/vscode/unsaved.test.js
 node editors/vscode/buildflags.test.js
 node editors/vscode/report.test.js
 node editors/vscode/messages.test.js
+node editors/vscode/requests.test.js
 
 python3 editors/vscode/package.py --out /tmp/auxtools.vsix
 python3 -m zipfile -e /tmp/auxtools.vsix /tmp/vsix
@@ -180,17 +189,30 @@ Useful environment variables for `ci/run-tests.sh`:
 
 ### BYOND recipes and DreamMaker comparison
 
-- To check BYOND symbol recipes against a `libbyond.so` or `byondcore.dll` without running a world,
-  see [Checking a new BYOND build](docs/byond-builds.md#checking-a-new-byond-build).
-- To compare `dmasm-compiler` bytecode output against DreamMaker across the regression corpus, see
-  [Comparing with DreamMaker](docs/dmasm.md#comparing-with-dreammaker).
+Use the `check_recipes` example to verify that auxtools resolves every required BYOND symbol in a
+`libbyond.so` or `byondcore.dll` binary without running a world:
+
+```sh
+# Linux
+cargo run -p auxtools --features internals --target i686-unknown-linux-gnu --example check_recipes -- linux 516.1689 BYOND/bin/libbyond.so
+
+# Windows
+cargo run -p auxtools --features internals --target i686-pc-windows-msvc --example check_recipes -- windows 516.1689 BYOND/bin/byondcore.dll
+```
+
+`check_recipes` exits with `0` if every required symbol resolves, `1` if any lookup fails, `2` if
+auxtools refuses the build outright, and `64` if its arguments are invalid or name an unknown
+recipe. Symbol patterns live in [auxtools/src/registry](auxtools/src/registry).
+
+To compare `dmasm-compiler` bytecode output against DreamMaker across the regression corpus, see
+[Comparing with DreamMaker](docs/dmasm-compiler.md#comparing-with-dreammaker).
 
 ## Design notes
 
 [docs/design/](docs/design/README.md) holds reference notes for people changing the code. Each note
-records something auxtools does that is not obvious from its code and why: a design decision, how
-an internal mechanism works, or a fact about BYOND or DreamMaker found by experiment that the code
-depends on. User documentation belongs in `docs/*.md` and [README.md](README.md), not here.
+records what the code alone cannot say: a design decision, an invariant, a deliberate limit, or a
+fact about BYOND or DreamMaker found by experiment that the code relies on. User documentation
+belongs in `docs/*.md` and [README.md](README.md), not here.
 
 The notes are organized into subdirectories under `docs/design/`, and
 [docs/design/README.md](docs/design/README.md) indexes every note by its title under one heading
@@ -235,17 +257,25 @@ Every note follows the same structure:
   [docs/design/by-file.md](docs/design/by-file.md), which lists every note that names that file
   along with the items it covers.
 - **Updating an existing note:** Update a note in the same change as the code it describes,
-  including its `## Applies to` list when files or items are renamed or moved. Keep existing file
-  names and numbers unchanged, because other notes and the indexes link to them. If a note's title
-  no longer fits, update the title and its link text in `docs/design/README.md` rather than
-  renaming the file. After changing a title or an `## Applies to` list, run `ci/design-notes.py`
-  to regenerate `docs/design/by-file.md`.
-- **When to add a note:** Add a note when a change makes a decision that the code alone does not
-  explain, depends on BYOND or DreamMaker behavior established by experiment, or introduces a
-  mechanism that spans several files. Do not add a note for what the code already makes clear, or
-  for how to use a feature (which belongs in user documentation).
+  including its `## Applies to` list when files or items are renamed or moved. Rewrite the note to
+  match the code as it now is and cut what no longer applies, rather than appending to it. Keep
+  existing file names and numbers unchanged, because other notes and the indexes link to them. If a
+  note's title no longer fits, update the title and its link text in `docs/design/README.md` rather
+  than renaming the file. After changing a title or an `## Applies to` list, run
+  `ci/design-notes.py` to regenerate `docs/design/by-file.md`.
+- **When to add a note:** Add a note only for what the code cannot say: a decision and its reason, a
+  rejected alternative, a BYOND or DreamMaker fact found by experiment that the code relies on, an
+  invariant, or a deliberate limit. A note does not narrate what the code or the tests do, list
+  tests, tell the history of the code, or explain how to use a feature (which belongs in user
+  documentation). One fact lives in one note: link to it rather than repeat it.
+- **Shrinking, merging, and deleting notes:** Shrinking, merging, or deleting a note is as normal as
+  adding one, for example when a design changes or two notes cover the same thing. When two notes
+  merge, the surviving note keeps its file name and number. A deleted note's number is not reused
+  (new notes take the next number after the highest in the directory). Fix every link to a merged or
+  deleted note, remove a deleted note's line from `docs/design/README.md`, and run
+  `ci/design-notes.py` to regenerate `docs/design/by-file.md`.
 - **Placing and indexing a new note:** Put the file in the directory for its area using the next
-  four-digit number there, add one line at the end of that directory's list in
+  four-digit number after the highest one there, add one line at the end of that directory's list in
   `docs/design/README.md` with the note's title as the link text, and run `ci/design-notes.py` to
   regenerate `docs/design/by-file.md`. CI runs `ci/design-notes.py --check` to verify that every
   note's `## Applies to` files and items exist and that `docs/design/by-file.md` is up to date.
@@ -253,8 +283,8 @@ Every note follows the same structure:
 ## Continuous integration and artifacts
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs formatting, design note checks, Clippy,
-MSRV builds, Linux and Windows builds, binary compatibility checks, unit and extension tests, BYOND
-integration tests, and `.vsix` packaging.
+MSRV builds, crate packaging and docs.rs checks, Linux and Windows builds, binary compatibility
+checks, unit and extension tests, BYOND integration tests, and `.vsix` packaging.
 
 - **Binary compatibility checks:** `ci/check-linux.sh` enforces 32-bit x86 ELF output, glibc
   `<= 2.35`, libstdc++ (`GLIBCXX`) `<= 3.4.30`, and a fixed list of system shared libraries.
@@ -262,11 +292,12 @@ integration tests, and `.vsix` packaging.
   fixed list of Windows 10 system DLL imports.
 - **BYOND test coverage:** Pushes to `master` and pull requests from this repository run a
   representative set of BYOND builds on Linux and Wine, listed in `BUILDS` in
-  `.github/workflows/ci.yml`. Pull requests from forks run builds, unit and extension tests, and
-  packaging without the BYOND integration tests. Release runs test every build in
-  [ci/supported-builds.txt](ci/supported-builds.txt) on Linux and Wine (with the expected failures
-  listed in [ci/known-broken-builds.txt](ci/known-broken-builds.txt)) and the representative set on
-  native Windows.
+  `.github/workflows/ci.yml`, plus native Windows integration and unit tests on the latest BYOND
+  build. Pull requests from forks run builds, unit and extension tests, packaging, and the native
+  Windows test job on the latest BYOND build without the Linux and Wine cloud matrix. Release runs
+  test every build in [ci/supported-builds.txt](ci/supported-builds.txt) on Linux and Wine (with the
+  expected failures listed in [ci/known-broken-builds.txt](ci/known-broken-builds.txt)) and the
+  representative set on native Windows.
 
 | Artifact | Contents |
 | --- | --- |
@@ -278,17 +309,30 @@ integration tests, and `.vsix` packaging.
 
 ## Releasing
 
-Trigger **Actions > Release > Run workflow** on `master` and provide a `MAJOR.MINOR.PATCH` version
-number (for example, `4.0.0`). [.github/workflows/release.yml](.github/workflows/release.yml)
-handles the entire release pipeline:
+Trigger **Actions > Release > Run workflow** on `master`:
 
-1. Validates that the workflow is running on `master` and that `VERSION` is valid and newer than
-   existing tags and `master`'s current version.
+- **`version`** (optional): A plain `MAJOR.MINOR.PATCH` version number. Leave it blank to use
+  `master`'s current version without its `-dev` suffix.
+- **`prerelease`** (off by default): Marks the GitHub release as a prerelease, publishes the VS Code
+  extension as a pre-release on the Visual Studio Marketplace while skipping Open VSX, and publishes
+  the crates as `VERSION-pre`.
+
+[.github/workflows/release.yml](.github/workflows/release.yml) handles the release pipeline:
+
+1. Validates that the workflow is running on `master` and that `VERSION` is plain
+   `MAJOR.MINOR.PATCH`, not older than `master`'s version or the latest release, and not already
+   tagged.
 2. Uses `ci/set-version.py` to commit `VERSION`, creates an annotated `vVERSION` tag, and commits
    the next patch version with a `-dev` suffix.
 3. Calls [.github/workflows/ci.yml](.github/workflows/ci.yml) against `vVERSION` to build, test all
-   supported BYOND builds, and package all artifacts.
-4. From the `release` environment, pushes `vVERSION` and the updated `master` branch, creates the
-   GitHub Release with the packaged artifacts, and publishes `auxtools-VERSION.vsix`
-   (`sohpea.auxtools`) to the Visual Studio Marketplace (`vsce --oidc`) and Open VSX
-   (`ovsx --trusted-publishing`).
+   supported BYOND builds, and package all artifacts (marking the `.vsix` manifest as a pre-release
+   when `prerelease` is checked).
+4. From the `release` environment, pushes `vVERSION` and the updated `master` branch, then creates
+   the GitHub release with the packaged artifacts, publishes `auxtools-VERSION.vsix`
+   (`sohpea.auxtools`) to the Visual Studio Marketplace (`vsce --oidc`), publishes it to Open VSX
+   (`ovsx --trusted-publishing`, except on prereleases), and finally publishes `auxtools-impl` then
+   `auxtools` to crates.io with trusted publishing.
+
+See [Release workflow setup, checks, and step order](docs/design/reload/0021-build-and-release-the-release-workflow.md)
+and [Publishing `auxtools` and `auxtools-impl` to crates.io](docs/design/reload/0031-build-and-release-publishing-the-crates.md)
+for external setup, retry behavior, and crate publishing details.

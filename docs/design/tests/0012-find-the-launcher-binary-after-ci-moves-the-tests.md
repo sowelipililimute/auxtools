@@ -2,12 +2,9 @@
 
 Cargo passes the launcher binary's path to tests in the launcher's package through
 `CARGO_BIN_EXE_auxtools`, but CI builds the test binaries in one job and copies them elsewhere to
-run, leaving that recorded path nonexistent.
-
-`use_launcher` therefore accepts `CARGO_BIN_EXE_auxtools` only when the file exists at that path.
-Otherwise, `launcher_path` looks for `auxtools` (`auxtools.exe` on Windows) one and three
-directories above the test binary, and panics with `"build it first"` if the binary is in neither
-location.
+run ([how CI runs the tests](../reload/0025-build-and-release-how-ci-runs-the-tests.md)), so that
+path may not exist. `use_launcher` therefore accepts `CARGO_BIN_EXE_auxtools` only if the file
+exists, and otherwise `launcher_path` searches near the test binary.
 
 ## Applies to
 

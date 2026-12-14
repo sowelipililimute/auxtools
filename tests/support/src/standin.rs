@@ -18,7 +18,7 @@ use crate::temp::TempDir;
 
 pub const PROCESS_VAR: &str = "AUXTOOLS_STANDIN";
 
-pub const PROCESS_TEST: &str = "world_process";
+pub const PROCESS_TEST: &str = "world_process_entry";
 
 pub const PATIENCE: Duration = Duration::from_secs(15);
 
@@ -254,7 +254,7 @@ impl World {
 			stream,
 			closed: AtomicBool::new(false)
 		});
-		connection.write(&auxtools_protocol::frame(&hello)?)?;
+		connection.write(&auxtools_protocol::frame_hello(&hello)?)?;
 		let log = Arc::new(Mutex::new(vec![]));
 		let (sender, waiting) = mpsc::channel();
 		let (reading, logged) = (connection.clone(), log.clone());
@@ -376,11 +376,11 @@ pub fn relay(as_pid: u32, world_pid: u32, log: impl Write + Send + 'static) {
 			}
 		});
 		std::thread::spawn(move || {
-			let Ok(hello) = auxtools_protocol::read::<Hello>(&mut &*world) else {
+			let Ok(hello) = auxtools_protocol::read_hello(&mut &*world) else {
 				return;
 			};
 			let _ = writeln!(from_world.lock().unwrap(), "{} << {:?}", number, hello);
-			if auxtools_protocol::write(&mut &*launcher, &hello).is_err() {
+			if auxtools_protocol::write_hello(&mut &*launcher, &hello).is_err() {
 				return;
 			}
 			while let Ok(message) = auxtools_protocol::read::<ServerMessage>(&mut &*world) {

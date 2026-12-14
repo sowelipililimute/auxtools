@@ -70,6 +70,13 @@ impl World {
 		self.output.lock().unwrap().clone()
 	}
 
+	pub fn stop(self) -> String {
+		let output = self.output.clone();
+		drop(self);
+		let text = output.lock().unwrap().clone();
+		text
+	}
+
 	#[track_caller]
 	pub fn connect(&self) -> Client {
 		self.connect_as(false)
@@ -78,6 +85,28 @@ impl World {
 	#[track_caller]
 	pub fn connect_watcher(&self) -> Client {
 		self.connect_as(true)
+	}
+
+	#[track_caller]
+	pub fn connect_watcher_before_start(&self) -> Client {
+		let start = Instant::now();
+		loop {
+			assert!(start.elapsed() < START_TIMEOUT, "timed out connecting to debug server");
+			let Ok(stream) = local::connect(self.game.pid()) else {
+				std::thread::sleep(Duration::from_millis(100));
+				continue;
+			};
+			let mut client = Client::new(Shared::new(stream), true);
+			if client.try_send(&Request::Watcher).is_err() {
+				std::thread::sleep(Duration::from_millis(100));
+				continue;
+			}
+			match client.answer_unless_hung_up() {
+				Some(Response::Ack) => return client,
+				None => std::thread::sleep(Duration::from_millis(100)),
+				Some(other) => panic!("expected Ack for Watcher, got {:?}", other)
+			}
+		}
 	}
 
 	#[track_caller]
@@ -217,7 +246,7 @@ impl Client {
 				Sorted::Late(..) => self.late += 1,
 				Sorted::Event(Response::Notification { message }) => println!("  [debug server] {}", message),
 				Sorted::Event(Response::ShuttingDown) => println!("  [debug server] {}", WORLD_SHUTTING_DOWN),
-				Sorted::Event(Response::Resumed | Response::CodeChanged | Response::StepEnded) => {}
+				Sorted::Event(Response::Resumed | Response::CodeChanged | Response::StepEnded | Response::Heartbeat) => {}
 				Sorted::Event(Response::BreakpointHit { .. }) if self.watcher => {}
 				Sorted::Event(response) => return Some(response)
 			}
@@ -257,8 +286,13 @@ impl Client {
 
 	#[track_caller]
 	pub fn wait_closed(self) {
+		let until = Instant::now() + TIMEOUT;
 		loop {
-			match self.messages.recv_timeout(TIMEOUT).map(|message| message.response) {
+			match self
+				.messages
+				.recv_timeout(until.saturating_duration_since(Instant::now()))
+				.map(|message| message.response)
+			{
 				Ok(Response::Disconnect) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
 				Ok(_) => {}
 				Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out waiting for debug server disconnect")

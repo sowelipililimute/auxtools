@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use dmasm_bytecode::{Instruction, Node};
 use dmasm_compiler::diagnostic::{Diagnostic, Id};
 use dmasm_reload::reload::{
-    diff, Changes, ClientScript, ConstValue, InList, NewVar, ParseOptions, ProcKey, ProcSettings,
-    Refusal, Snapshot, Until,
+    diff, Changes, ClientScript, ConstValue, InList, InputType, NewVar, ParseOptions, ProcKey,
+    ProcSettings, Refusal, Snapshot, Until,
 };
 
 struct World {
@@ -680,7 +680,7 @@ fn new_procs_are_compiled() {
         .iter()
         .find(|p| p.name == "h")
         .unwrap();
-    let params: Vec<(String, u32)> = h
+    let params: Vec<(String, InputType)> = h
         .code
         .params
         .iter()
@@ -689,9 +689,9 @@ fn new_procs_are_compiled() {
     assert_eq!(
         params,
         [
-            ("a".to_owned(), 0),
-            ("b".to_owned(), 2),
-            ("c".to_owned(), 8)
+            ("a".to_owned(), InputType::empty()),
+            ("b".to_owned(), InputType::OBJ),
+            ("c".to_owned(), InputType::NUM)
         ]
     );
 }
@@ -1041,12 +1041,18 @@ fn parameters_and_waitfor_can_change() {
     let changes = changes("signature", before, after);
     assert_eq!(reloaded(&changes), [key("/f", 0)]);
     let reload = &changes.plan.reloads[0];
-    let params: Vec<(String, u32)> = reload
+    let params: Vec<(String, InputType)> = reload
         .params
         .iter()
         .map(|p| (p.name.clone(), p.input))
         .collect();
-    assert_eq!(params, [("a".to_owned(), 0), ("b".to_owned(), 1)]);
+    assert_eq!(
+        params,
+        [
+            ("a".to_owned(), InputType::empty()),
+            ("b".to_owned(), InputType::MOB)
+        ]
+    );
     assert_eq!(
         reload.settings,
         Some(ProcSettings {
@@ -1161,7 +1167,7 @@ fn removing_an_override_goes_back_to_the_inherited_default() {
 #[test]
 fn static_locals_come_with_their_initial_values() {
     let before = "/datum/a/proc/f()\n\treturn 1\n";
-    let after = "/datum/a/proc/f()\n\tvar/static/n = 3\n\tvar/static/list/l = list()\n\tif (n)\n\t\tvar/static/n = \"x\"\n\t\treturn n\n\treturn l\n";
+    let after = "/datum/a/proc/f()\n\tif (1)\n\t\tvar/static/n = 3\n\t\t. = n\n\tvar/static/list/l = list()\n\tif (l)\n\t\tvar/static/n = \"x\"\n\t\treturn n\n\treturn l\n";
     let changes = changes("statics", before, after);
     let in_f = |nth| dmasm_bytecode::StaticScope::Proc {
         path: "/datum/a/proc/f".to_owned(),
@@ -2812,45 +2818,55 @@ fn a_type_scope_default_moved_to_another_file_is_compiled_again() {
     assert_eq!(reloaded(&changes), [key("/f", 0)]);
 }
 
+fn reload_as_a_full_read(world: &World, old: &mut Snapshot) -> Changes {
+    let file = std::path::Path::new("code/code.dm");
+    let reload = old.reload_file(&world.dir, file).unwrap();
+    let edited: HashSet<PathBuf> = vec![PathBuf::from(file)].into_iter().collect();
+    let full = diff(old, &world.parse(), Some(&edited));
+    assert_eq!(
+        format!("{:#?}", reload.changes.plan),
+        format!("{:#?}", full.plan)
+    );
+    reload.changes
+}
+
+fn line_moves(changes: &Changes) -> Vec<String> {
+    changes
+        .plan
+        .line_moves
+        .iter()
+        .map(|moved| format!("{} {:?}", moved.proc, moved.lines))
+        .collect()
+}
+
 #[test]
-fn a_moved_default_read_with_scope_needs_the_full_read() {
+fn a_moved_default_read_with_scope_reloads_without_the_full_read() {
     let world = World::new(
         "moved-default-one-file",
         "/proc/g()\n\treturn 1\n/datum/u\n\tvar/x = 3\n/datum/w\n\tvar/name = \"w\"\n/proc/f()\n\treturn /datum/u::x\n",
     );
-    let file = std::path::Path::new("code/code.dm");
     let mut old = world.parse();
     world.write("/proc/g()\n\tworld.log << 0\n\treturn 1\n/datum/u\n\tvar/x = 3\n/datum/w\n\tvar/name = \"w\"\n/proc/f()\n\treturn /datum/u::x\n");
-    match old.reload_file(&world.dir, file) {
-        Ok(_) => panic!("reloaded on its own"),
-        Err(e) => assert!(
-            e.contains("/f reads a moved variable default via `::`"),
-            "{}",
-            e
-        ),
-    }
+    let changes = reload_as_a_full_read(&world, &mut old);
+    assert_eq!(reloaded(&changes), [key("/g", 0)]);
+    assert_eq!(line_moves(&changes), ["/f [(4, 5), (8, 9)]"]);
     let world = World::new(
         "moved-default-macro",
         "#define DEFAULT_OF(T, V) T::V\n/proc/g()\n\treturn 1\n/datum/u\n\tvar/x = 3\n/proc/f()\n\treturn DEFAULT_OF(/datum/u, x)\n",
     );
     let mut old = world.parse();
     world.write("#define DEFAULT_OF(T, V) T::V\n/proc/g()\n\tworld.log << 0\n\treturn 1\n/datum/u\n\tvar/x = 3\n/proc/f()\n\treturn DEFAULT_OF(/datum/u, x)\n");
-    match old.reload_file(&world.dir, file) {
-        Ok(_) => panic!("reloaded on its own"),
-        Err(e) => assert!(
-            e.contains("/f reads a moved variable default via `::`"),
-            "{}",
-            e
-        ),
-    }
+    let changes = reload_as_a_full_read(&world, &mut old);
+    assert_eq!(reloaded(&changes), [key("/g", 0)]);
+    assert_eq!(line_moves(&changes), ["/f [(5, 6), (7, 8)]"]);
     let world = World::new(
         "moved-unread-default",
         "/proc/g()\n\treturn 1\n/datum/w\n\tvar/name = \"w\"\n/proc/f(obj/o)\n\treturn o::name\n",
     );
     let mut old = world.parse();
     world.write("/proc/g()\n\tworld.log << 0\n\treturn 1\n/datum/w\n\tvar/name = \"w\"\n/proc/f(obj/o)\n\treturn o::name\n");
-    let reload = old.reload_file(&world.dir, file).unwrap();
-    assert_eq!(reloaded(&reload.changes), [key("/g", 0)]);
+    let changes = reload_as_a_full_read(&world, &mut old);
+    assert_eq!(reloaded(&changes), [key("/g", 0)]);
 }
 
 #[test]
@@ -2920,7 +2936,7 @@ fn what_dreammaker_refuses_to_build_is_refused() {
             changes
                 .refused
                 .iter()
-                .any(|r| r.to_string().contains("v: duplicate declaration")),
+                .any(|r| r.to_string().contains("duplicate definition of var/v")),
             "{:?}",
             changes.refused
         );
@@ -2933,9 +2949,9 @@ fn what_dreammaker_refuses_to_build_is_refused() {
     )
     .refused;
     assert!(
-        refused.iter().any(|r| r
-            .to_string()
-            .contains("foo: duplicate declaration (also declared on `/obj/item`)")),
+        refused
+            .iter()
+            .any(|r| r.to_string().contains("duplicate definition of var/foo")),
         "{:?}",
         refused
     );
@@ -3275,20 +3291,76 @@ fn a_built_in_a_type_stops_setting_comes_from_its_parent() {
 }
 
 #[test]
-fn a_built_in_a_built_in_type_stops_setting_needs_a_rebuild() {
+fn a_built_in_a_built_in_type_stops_setting_gets_its_original_default() {
     let own = changes(
         "builtin-inherited-builtin-type",
-        "/mob\n\tlayer = 9\n/mob/m\n",
-        "/mob\n/mob/m\n",
+        "/mob\n\tlayer = 9\n\tsee_in_dark = 5\n/mob/m\n/mob/m/own\n\tlayer = 6\n",
+        "/mob\n/mob/m\n/mob/m/own\n\tlayer = 6\n",
     );
-    assert_eq!(
-        shown(&own.refused),
-        ["code/code.dm:1: /mob: layer: cannot restore this built-in type's original default"]
-    );
+    assert!(own.refused.is_empty(), "{:?}", own.refused);
     assert!(
         own.plan.builtin_inherited.is_empty(),
         "{:?}",
         own.plan.builtin_inherited
+    );
+    let mut defaults: Vec<(&str, &ConstValue, Vec<String>)> = own
+        .plan
+        .builtin_defaults
+        .iter()
+        .map(|d| {
+            let mut types = d.types.clone();
+            types.sort();
+            (d.var.as_str(), &d.value, types)
+        })
+        .collect();
+    defaults.sort_by_key(|d| d.0);
+    let types = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        defaults,
+        [
+            (
+                "layer",
+                &ConstValue::Number(4.0),
+                types(&["/mob", "/mob/m"])
+            ),
+            (
+                "see_in_dark",
+                &ConstValue::Number(2.0),
+                types(&["/mob", "/mob/m", "/mob/m/own"])
+            ),
+        ]
+    );
+    let inherited = changes(
+        "builtin-inherited-builtin-type-without-own",
+        "/atom\n\tdensity = 1\n/obj\n\tdensity = 0\n/obj/o\n",
+        "/atom\n\tdensity = 1\n/obj\n/obj/o\n",
+    );
+    assert!(inherited.refused.is_empty(), "{:?}", inherited.refused);
+    assert!(
+        inherited.plan.builtin_defaults.is_empty(),
+        "{:?}",
+        inherited.plan.builtin_defaults
+    );
+    let mut copied: Vec<(String, Vec<String>)> = inherited
+        .plan
+        .builtin_inherited
+        .iter()
+        .map(|i| {
+            let mut types = i.types.clone();
+            types.sort();
+            (i.var.clone(), types)
+        })
+        .collect();
+    copied.sort();
+    assert_eq!(copied, [("density".to_owned(), types(&["/obj", "/obj/o"]))]);
+    let client = changes(
+        "builtin-inherited-client",
+        "/client\n\tview = 7\n",
+        "/client\n",
+    );
+    assert_eq!(
+        shown(&client.refused),
+        ["code/code.dm:1: /client: view: cannot restore this built-in type's original default"]
     );
     let table = changes(
         "builtin-inherited-var-table",
@@ -3339,6 +3411,28 @@ fn deferred(changes: &Changes) -> Vec<String> {
 }
 
 #[test]
+fn a_static_or_const_local_used_before_its_declaration_is_unsupported() {
+    let before = "/datum/w\n\tvar/x\n/proc/f()\n\treturn 1\n";
+    for (name, after) in [
+        (
+            "later-static-default",
+            "/datum/w\n\tvar/x\n/proc/f(a = S)\n\tvar/static/S = 1\n\treturn a\n",
+        ),
+        (
+            "later-static-initializer",
+            "/datum/w\n\tvar/x\n/proc/f()\n\tvar/static/A = S\n\tvar/static/S\n\treturn A\n",
+        ),
+        (
+            "later-static-body",
+            "/datum/w\n\tvar/x\n/proc/f()\n\t. = S:x\n\tvar/static/datum/w/S\n",
+        ),
+    ] {
+        let refused = refusal(name, before, after);
+        assert!(refused.contains("unsupported: "), "{}: {}", name, refused);
+    }
+}
+
+#[test]
 fn world_and_client_settings_apply_after_a_restart() {
     let before = "/world\n\tfps = 10\n\tname = \"a\"\n/client\n\tcontrol_freak = 0\n\tdir = 1\n";
     let after = "/world\n\tfps = 20\n\tname = \"b\"\n\ticon_size = 64\n/client\n\tcontrol_freak = 1\n\tdir = 4\n";
@@ -3375,6 +3469,35 @@ fn world_and_client_settings_apply_after_a_restart() {
         "{:?}",
         changes.warnings
     );
+}
+
+#[test]
+fn builtin_const_settings_and_defaults_reload_as_settings_and_defaults() {
+    let procs = "/proc/f()\n\treturn /client::bound_x\n/proc/g()\n\treturn world.view\n";
+    let before = format!("/world\n\tview = 7\n/client\n\tbound_x = 1\n{procs}");
+    let after = format!("/world\n\tview = 9\n/client\n\tbound_x = 4\n{procs}");
+    let changes = changes("builtin-consts", &before, &after);
+    assert!(changes.refused.is_empty(), "{:?}", changes.refused);
+    assert!(changes.consts.is_empty(), "{:?}", changes.consts);
+    assert_eq!(
+        deferred(&changes),
+        ["/world: view: changed setting (rebuild)"]
+    );
+    let defaults: Vec<(String, ConstValue, Vec<String>)> = changes
+        .plan
+        .builtin_defaults
+        .iter()
+        .map(|d| (d.var.clone(), d.value.clone(), d.types.clone()))
+        .collect();
+    assert_eq!(
+        defaults,
+        [(
+            "bound_x".to_owned(),
+            ConstValue::Number(4.0),
+            vec!["/client".to_owned()]
+        )]
+    );
+    assert_eq!(reloaded(&changes), [key("/f", 0)]);
 }
 
 #[test]
@@ -3430,11 +3553,8 @@ fn a_parent_change_comes_with_its_subtree() {
         .replace("parent_type = /obj/a", "parent_type = /obj/b");
     let changes = changes("reparent", before, &after);
     assert!(changes.refused.is_empty(), "{:?}", changes.refused);
-    let shown: Vec<(
-        String,
-        String,
-        Vec<(String, Vec<String>, Vec<String>, Vec<String>, ConstValue)>,
-    )> = changes
+    type Moved = (String, Vec<String>, Vec<String>, Vec<String>, ConstValue);
+    let shown: Vec<(String, String, Vec<Moved>)> = changes
         .plan
         .reparented
         .iter()
@@ -3514,7 +3634,7 @@ fn parent_changes_a_reload_refuses() {
                 "/datum/u\n\tparent_type = /datum/a",
                 "/datum/u\n\tparent_type = /datum/b",
             ),
-            "declares variable `y`",
+            "duplicate definition of var/y",
         ),
         (
             "kind",
@@ -4020,23 +4140,6 @@ fn global_init_without_some_vars() {
 }
 
 #[test]
-fn global_init_counts_a_procs_statics_of_a_name() {
-    let before = "/proc/f()\n\tif (prob(50))\n\t\tvar/static/z = rand(1, 2)\n\t\treturn z\n\telse\n\t\tvar/static/z = rand(3, 4)\n\t\treturn z\n\
-                  /proc/g()\n\tvar/static/y = rand(1, 2)\n\tvar/static/w = 1\n\treturn y + w\n";
-    let changes = changes_of(
-        "global_init_counts",
-        before,
-        &before.replace("rand(1, 2)", "rand(5, 6)"),
-    );
-    assert!(changes.refused.is_empty(), "{:?}", changes.refused);
-    let counts = &changes.global_init.as_ref().unwrap().proc_statics;
-    assert_eq!(
-        format!("{:?}", counts),
-        r#"{"/proc/f": {"z": 2}, "/proc/g": {"y": 1}}"#
-    );
-}
-
-#[test]
 fn global_init_reads_a_procs_earlier_statics() {
     let before = "var/list/base = list(1)\n/proc/f()\n\tvar/static/list/d = base\n\tvar/static/list/w = list(d)\n\treturn w\n\
                   /proc/g()\n\tvar/static/list/d = list(base)\n\treturn d\n/datum/t\n\tvar/static/flag = list(1)\n";
@@ -4383,6 +4486,188 @@ fn global_init_after_a_reload_is_in_dmasms_order() {
 }
 
 #[test]
+fn global_init_uses_parsed_declaration_syntax_without_rereading_source() {
+    let source = concat!(
+        "#define ABS_GLOBAL(name) /var/global/list/name = list(1)\n",
+        "var/global { list/a = list(1); b = list(2); list/c = list(3) }\n",
+        "ABS_GLOBAL(m)\n",
+        "/var\n",
+        "\tlist/d = list(4)\n",
+        "\te = list(5)\n",
+        "\tlist/f = list(6)\n",
+    );
+    let world = World::new("global_init_parsed_syntax", source);
+    let snapshot = world.parse();
+    world.write("var/unrelated = 0\n");
+    let nodes = snapshot.global_init_proc().unwrap().code.nodes;
+    let set: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| match node {
+            Node::Instruction(Instruction::SetVar(dmasm_bytecode::Variable::Global(var)), ()) => {
+                Some(String::from_utf8_lossy(&var.name.0).into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(set, ["m", "a", "c", "b", "d", "f", "e"]);
+}
+
+#[test]
+fn global_init_bare_slash_var_blocks_are_not_absolute() {
+    let sets = |name: &str, source: &str| -> Vec<String> {
+        let world = World::new(name, source);
+        let nodes = world.parse().global_init_proc().unwrap().code.nodes;
+        nodes
+            .iter()
+            .filter_map(|node| match node {
+                Node::Instruction(
+                    Instruction::SetVar(dmasm_bytecode::Variable::Global(var)),
+                    (),
+                ) => Some(String::from_utf8_lossy(&var.name.0).into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        sets(
+            "global_init_bare_slash_var_indented",
+            "var/a = list(1)\n/var/h = list(2)\n/var\n\td = list(3)\n",
+        ),
+        ["h", "a", "d"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_bare_slash_var_brace",
+            "var/a = list(1)\n/var/h = list(2)\n/var { d = list(3) }\n",
+        ),
+        ["h", "a", "d"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_bare_slash_var_nested_global",
+            "var/a = list(1)\n/var\n\tglobal\n\t\tx = list(2)\n",
+        ),
+        ["a", "x"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_slash_var_global_indented",
+            "var/a = list(1)\n/var/global\n\tx = list(2)\n",
+        ),
+        ["x", "a"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_slash_var_global_brace",
+            "var/a = list(1)\n/var/global { x = list(2) }\n",
+        ),
+        ["x", "a"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_slash_var_global_list_indented",
+            "var/a = list(1)\n/var/global/list\n\tx = list(2)\n",
+        ),
+        ["x", "a"]
+    );
+}
+
+#[test]
+fn global_init_preserves_declaration_order_within_a_macro_expansion() {
+    let sets = |name: &str, source: &str| -> Vec<String> {
+        let world = World::new(name, source);
+        let nodes = world.parse().global_init_proc().unwrap().code.nodes;
+        nodes
+            .iter()
+            .filter_map(|node| match node {
+                Node::Instruction(
+                    Instruction::SetVar(dmasm_bytecode::Variable::Global(var)),
+                    (),
+                ) => Some(String::from_utf8_lossy(&var.name.0).into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        sets(
+            "global_init_macro_absolute_pair",
+            "#define PAIR /var/z = list(1); /var/a = list(2)\nPAIR\n",
+        ),
+        ["z", "a"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_macro_block_list_first",
+            "#define TWO_VARS list/a = list(1); b = list(2)\nvar/global\n\tTWO_VARS\n\tlist/c = list(3)\n",
+        ),
+        ["a", "c", "b"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_macro_block_plain_first",
+            "#define TWO_VARS b = list(2); list/a = list(1)\nvar/global\n\tTWO_VARS\n\tlist/c = list(3)\n",
+        ),
+        ["b", "a", "c"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_macro_separate_blocks",
+            "#define TWO_BLOCKS var/global { list/a = list(1); b = list(2) }; var/global { list/c = list(3); d = list(4); list/e = list(5) }\nTWO_BLOCKS\n",
+        ),
+        ["a", "b", "c", "e", "d"]
+    );
+    assert_eq!(
+        sets(
+            "global_init_macro_mixed_standalone_and_block",
+            "#define MIX var/a = list(1); var/b = list(2); var { c = list(3) }\nMIX\n",
+        ),
+        ["a", "b", "c"]
+    );
+}
+
+#[test]
+fn incremental_reload_detects_declaration_syntax_changes() {
+    let file = std::path::Path::new("code/code.dm");
+
+    let world = World::new(
+        "incremental_leading_slash",
+        "var/a = list(1)\nvar/b = list(2)\n/proc/f()\n\treturn 1\n",
+    );
+    let mut old = world.parse();
+    let after = "var/a = list(1)\n/var/b = list(2)\n/proc/f()\n\treturn 1\n";
+    world.write(after);
+    let err = match old.reload_file(&world.dir, file) {
+        Ok(_) => panic!("leading-slash change reloaded on its own"),
+        Err(e) => e,
+    };
+    assert!(err.contains("file variables changed"), "{}", err);
+    let full = diff(&old, &world.parse(), None);
+    assert_eq!(global_init_sets(&full), [":b @2", ":a @1"]);
+
+    let world = World::new(
+        "incremental_var_block_regroup",
+        "/proc/f()\n\treturn 1\nvar/list/a = list(1)\nvar/b = list(2)\nvar/list/c = list(3)\n",
+    );
+    let mut old = world.parse();
+    let shifted =
+        "/proc/f()\n\tvar/x = 1\n\treturn x\nvar/list/a = list(1)\nvar/b = list(2)\nvar/list/c = list(3)\n";
+    world.write(shifted);
+    assert!(old.reload_file(&world.dir, file).is_ok());
+    let regrouped =
+        "/proc/f()\n\treturn 1\nvar\n\tlist/a = list(1)\n\tb = list(2)\n\tlist/c = list(3)\n";
+    world.write(regrouped);
+    let err = match old.reload_file(&world.dir, file) {
+        Ok(_) => panic!("var-block regrouping reloaded on its own"),
+        Err(e) => e,
+    };
+    assert!(err.contains("file variables changed"), "{}", err);
+    let full = diff(&old, &world.parse(), None);
+    assert_eq!(global_init_sets(&full), [":a @4", ":c @6", ":b @5"]);
+}
+
+#[test]
 fn changed_initializers_are_deferred_to_a_reboot() {
     let before = "var/a = 1\nvar/b = list()\n/datum/s\n\tvar/static/x = 2\n\tvar/y = 3\n\
                   /proc/f()\n\tvar/static/z = 4\n\treturn z\n";
@@ -4587,6 +4872,43 @@ fn unchanged_code_naming_a_types_last_definition_follows_it() {
 }
 
 #[test]
+fn a_default_read_from_a_later_override_reference_is_refused_with_it() {
+    let before =
+        "/datum/t/proc/f()\n\treturn 0\n\n/datum/t/f()\n\treturn 1\n\n/datum/t/f()\n\treturn 2\n\n\
+                  /datum/names\n\tvar/said = /datum/t::f()\n\n\
+                  /datum/copies\n\tvar/copied = /datum/names::said\n";
+    let removed = before.replace("/datum/t/f()\n\treturn 2\n\n", "");
+    let changes = changes_of("later-override-read", &removed, before);
+    let refused: Vec<String> = changes.refused.iter().map(|r| format!("{r:#}")).collect();
+    assert_eq!(
+        refused,
+        [
+            "/datum/names: failed to compile initializer: line 11: unsupported: `type::proc()` \
+          targeting a type's second or later override",
+            "/datum/copies: failed to compile initializer: line 14: unsupported: `type::proc()` \
+          targeting a type's second or later override"
+        ]
+    );
+}
+
+#[test]
+fn a_later_override_reference_in_a_list_is_refused() {
+    let before =
+        "/datum/t/proc/f()\n\treturn 0\n\n/datum/t/f()\n\treturn 1\n\n/datum/t/f()\n\treturn 2\n\n\
+                  /datum/names\n\tvar/said = list(/datum/t::f())\n";
+    let removed = before.replace("/datum/t/f()\n\treturn 2\n\n", "");
+    let changes = changes_of("later-override-list", &removed, before);
+    let refused: Vec<String> = changes.refused.iter().map(|r| format!("{r:#}")).collect();
+    assert_eq!(
+        refused,
+        [
+            "/datum/names: failed to compile initializer: line 11: unsupported: `type::proc()` \
+          targeting a type's second or later override"
+        ]
+    );
+}
+
+#[test]
 fn uncompiled_code_naming_a_declaration_that_stays_is_not_refused() {
     let before = "/datum/t/proc/f()\n\treturn 0\n\n/datum/t/f()\n\treturn 1\n\n/datum/t/f()\n\treturn 2\n\n\
                   /proc/declared(x)\n\tswitch(x)\n\t\tif(x)\n\t\t\treturn call(new /datum/t, /datum/t/proc/f)()\n";
@@ -4739,6 +5061,17 @@ fn a_global_initializer_naming_a_retargeted_path_is_given_to_a_reboot() {
 }
 
 #[test]
+fn a_static_declared_by_a_catch_takes_its_place_in_the_numbering_of_its_procs_statics() {
+    let before = "/datum/t/proc/f()\n\treturn 0\n\n/datum/t/f()\n\treturn 1\n\n/datum/t/f()\n\treturn 2\n\n\
+                  /proc/caught(a)\n\tif (a)\n\t\ttry\n\t\t\tthrow 1\n\t\tcatch(var/static/s)\n\t\treturn s\n\
+                  \tvar/static/list/s = list(/datum/t/f)\n\treturn s\n";
+    let removed = before.replace("/datum/t/f()\n\treturn 1\n\n", "");
+    let changes = changes("global-init-catch-static", before, &removed);
+    assert!(changes.refused.is_empty(), "{:?}", changes.refused);
+    assert_eq!(global_init_sets(&changes), ["/proc/caught#1:s @13"]);
+}
+
+#[test]
 fn an_implicit_new_follows_the_vars_declared_type() {
     let before = "/datum/a\n/datum/b\n\n\
                   /datum/holder\n\tvar/datum/a/item = new\n\n\
@@ -4758,7 +5091,7 @@ fn an_implicit_new_follows_the_vars_declared_type() {
 }
 
 #[test]
-fn a_member_var_added_takes_bare_names_in_new_and_loop_targets() {
+fn a_member_var_added_takes_bare_names_in_new_loop_and_catch_targets() {
     let before = "/datum/a\n/datum/b\n\nvar/item_type = /datum/a\nvar/count = 100\nvar/other = 0\n\n\
                   /datum/t\n\n\
                   /datum/t/proc/make()\n\treturn new item_type()\n\n\
@@ -4766,6 +5099,9 @@ fn a_member_var_added_takes_bare_names_in_new_and_loop_targets() {
                   /datum/t/proc/range()\n\tfor(count in 1 to 3)\n\t\tbreak\n\n\
                   /datum/t/proc/stepped()\n\tfor(count = 1 to 3 step 2)\n\t\tbreak\n\n\
                   /datum/t/proc/pairs()\n\tfor(other, count in list(1, 2))\n\t\tbreak\n\n\
+                  /datum/t/proc/caught()\n\ttry\n\t\tthrow 7\n\tcatch(count)\n\n\
+                  /datum/t/proc/caught_paren()\n\ttry\n\t\tthrow 7\n\tcatch((count))\n\n\
+                  /datum/t/proc/declared()\n\ttry\n\t\tthrow 7\n\tcatch(var/count)\n\t\treturn count\n\n\
                   /datum/t/proc/unrelated()\n\tfor(other in list(7))\n\t\tbreak\n\treturn new /datum/a()\n";
     let added = before.replace(
         "/datum/t\n\n",
@@ -4779,6 +5115,8 @@ fn a_member_var_added_takes_bare_names_in_new_and_loop_targets() {
         assert_eq!(
             sorted_reloads(&changes),
             [
+                "/datum/t/caught",
+                "/datum/t/caught_paren",
                 "/datum/t/each",
                 "/datum/t/make",
                 "/datum/t/pairs",
@@ -4789,6 +5127,25 @@ fn a_member_var_added_takes_bare_names_in_new_and_loop_targets() {
             name
         );
     }
+}
+
+#[test]
+fn a_member_var_added_takes_global_catch_places_but_not_local_ones() {
+    let places = ["(count)", "((count))", "*count"];
+    let mut before = "var/count = 100\n\n/datum/t\n\n".to_owned();
+    for (i, place) in places.iter().enumerate() {
+        before += &format!(
+            "/datum/t/proc/local_{i}()\n\tvar/count = 0\n\ttry\n\t\tthrow 7\n\tcatch({place})\n\treturn count\n\n"
+        );
+        if !place.starts_with('*') {
+            before +=
+                &format!("/datum/t/proc/global_{i}()\n\ttry\n\t\tthrow 7\n\tcatch({place})\n\n");
+        }
+    }
+    let added = before.replace("/datum/t\n\n", "/datum/t\n\tvar/count = 0\n\n");
+    let changes = changes_of("member-var-catch-places", &before, &added);
+    let expected: Vec<String> = (0..2).map(|i| format!("/datum/t/global_{i}")).collect();
+    assert_eq!(sorted_reloads(&changes), expected);
 }
 
 #[test]
@@ -4908,10 +5265,12 @@ fn a_new_static_reads_a_static_s_value_at_run_time() {
     let code = dmasm_bytecode::format(&init.nodes);
     assert!(code.contains("handler"), "{}", code);
     let plain_copy = added("plain_copy");
-    assert_eq!(
-        (&plain_copy.value, plain_copy.init.is_none()),
-        (&ConstValue::Path("/datum/t/f".to_owned()), true)
-    );
+    let init = plain_copy
+        .init
+        .as_ref()
+        .expect("plain_copy has no code to run");
+    let code = dmasm_bytecode::format(&init.nodes);
+    assert!(code.contains("PushVal /datum/t/f\n"), "{}", code);
 }
 
 #[test]
@@ -5199,7 +5558,7 @@ fn uncompiled_code_folding_a_changed_const_is_refused() {
          /datum/c\n\tvar/const/CAP = 3\n\n\
          /datum/c/proc/capped(x)\n{uncompiled}\treturn CAP * 2\n\n\
          /proc/scoped(x)\n{uncompiled}\treturn /datum/c::CAP * 2\n\n\
-         /proc/compiled()\n\treturn LIMIT + CAP\n"
+         /proc/compiled()\n\treturn LIMIT + /datum/c::CAP\n"
     );
     for (name, after, refused) in [
         (
@@ -5792,5 +6151,463 @@ fn a_read_through_a_static_takes_the_statics_type() {
         at("/proc/f#0:count") < at(":later"),
         "later, which calls the proc, before the proc's static: {:?}",
         sets
+    );
+}
+
+#[test]
+fn a_multiline_macro_call_gets_its_closing_line_without_a_byond_version() {
+    let before = "#define CALL(a, b) world.log << list(a, b)\n/proc/f()\n\treturn 1\n";
+    let after = "#define CALL(a, b) world.log << list(a, b)\n/proc/f()\n\tCALL(1,\n\t\t2)\n";
+    let changes = changes("macro-closing-line", before, after);
+    let code = dmasm_bytecode::format(&changes.plan.reloads[0].nodes);
+    assert!(code.contains("DbgLine 3\nDbgLine 4\n"), "{}", code);
+}
+
+#[test]
+fn a_safe_assignment_into_an_undefined_field_is_refused() {
+    let types = "/datum/w\n\tvar/x\n";
+    let changes = changes_of(
+        "safe-into-undefined",
+        &format!("{types}/proc/f(datum/w/a)\n\treturn 1\n"),
+        &format!("{types}/proc/f(datum/w/a)\n\ta?.nonexistent := 1\n"),
+    );
+    assert_eq!(changes.refused.len(), 1, "{:?}", changes.refused);
+}
+
+#[test]
+fn colon_readers_reload_when_the_type_order_changes() {
+    let reader = "/proc/p(x)\n\treturn x:v\n";
+    let before = format!("/obj/zo/var/static/v = 1\n/mob/zm/var/v = 2\n{reader}");
+    let named_earlier = format!("/mob/zq\n{before}");
+    let changes = changes_of("order-named-earlier", &before, &named_earlier);
+    assert_eq!(reloaded(&changes), [key("/p", 0)]);
+    let code = dmasm_bytecode::format(&changes.plan.reloads[0].nodes);
+    assert!(code.contains("cache[\"v\"]"), "{}", code);
+
+    let before = format!("/za/var/static/v = 1\n/zb/var/v = 2\n{reader}");
+    let swapped = format!("/zb/var/v = 2\n/za/var/static/v = 1\n{reader}");
+    let changes = changes_of("order-roots-swapped", &before, &swapped);
+    assert_eq!(reloaded(&changes), [key("/p", 0)]);
+    let code = dmasm_bytecode::format(&changes.plan.reloads[0].nodes);
+    assert!(code.contains("cache[\"v\"]"), "{}", code);
+}
+
+#[test]
+fn loose_field_chain_readers_and_initializers_reload_when_type_order_changes() {
+    let support = "/datum/w\n\tvar/p\n\tproc/g()\n\t\treturn src\n";
+    let procs = concat!(
+        "/proc/p_index(list/l)\n\treturn l[1].v\n",
+        "/proc/p_index_chain(list/l)\n\treturn l[1].p.v\n",
+        "/proc/p_computed(a, b)\n\treturn (a || b).v\n",
+        "/proc/p_computed_chain(a, b)\n\treturn (a || b).p.v\n",
+        "/proc/p_call_chain(datum/w/a)\n\treturn a.g().p.v\n",
+        "/proc/p_new_chain()\n\treturn new /datum/w().p.v\n",
+    );
+    let before = format!("{support}/za/var/static/v = 1\n/zb/var/v = 2\n{procs}");
+    let swapped = format!("{support}/zb/var/v = 2\n/za/var/static/v = 1\n{procs}");
+    let changes = changes_of("loose-chain-procs", &before, &swapped);
+    let mut got = reloaded(&changes);
+    got.sort();
+    let mut expected = vec![
+        key("/p_call_chain", 0),
+        key("/p_computed", 0),
+        key("/p_computed_chain", 0),
+        key("/p_index", 0),
+        key("/p_index_chain", 0),
+        key("/p_new_chain", 0),
+    ];
+    expected.sort();
+    assert_eq!(got, expected);
+    for reload in &changes.plan.reloads {
+        let code = dmasm_bytecode::format(&reload.nodes);
+        assert!(
+            code.contains("cache[\"v\"]"),
+            "{}:\n{}",
+            reload.proc.path,
+            code
+        );
+    }
+
+    let global_init_body = "var/ga\nvar/gb\nvar/g = (ga || gb).p.v\n";
+    let before = format!("{support}/za/var/static/v = 1\n/zb/var/v = 2\n{global_init_body}");
+    let swapped = format!("{support}/zb/var/v = 2\n/za/var/static/v = 1\n{global_init_body}");
+    let changes = changes_of("loose-chain-global-init", &before, &swapped);
+    let init = changes
+        .global_init
+        .as_ref()
+        .expect("global_init should rebuild for loose computed receiver");
+    let code = dmasm_bytecode::format(&init.code.nodes);
+    assert!(code.contains("cache[\"v\"]"), "{}", code);
+
+    let proc_static_body =
+        "var/list/gl = list()\n/proc/holder()\n\tvar/static/s = gl[1].p.v\n\treturn s\n";
+    let before = format!("{support}/za/var/static/v = 1\n/zb/var/v = 2\n{proc_static_body}");
+    let swapped = format!("{support}/zb/var/v = 2\n/za/var/static/v = 1\n{proc_static_body}");
+    let changes = changes_of("loose-chain-proc-static-init", &before, &swapped);
+    let init = changes
+        .global_init
+        .as_ref()
+        .expect("global_init should rebuild for loose proc-static initializer");
+    let code = dmasm_bytecode::format(&init.code.nodes);
+    assert!(code.contains("cache[\"v\"]"), "{}", code);
+}
+
+#[test]
+fn colon_readers_reload_when_a_type_is_reparented() {
+    let types = "/datum/a1\n/datum/a2\n/datum/a3\n/datum/a2/c/var/v = 2\n";
+    let reader = "/proc/p(datum/a2/x)\n\treturn x:v\n";
+    let under = |parent: &str| {
+        format!("{types}/datum/b\n\tparent_type = {parent}\n\tvar/static/v = 1\n{reader}")
+    };
+    let changes = changes_of(
+        "reparented-reader",
+        &under("/datum/a2"),
+        &under("/datum/a3"),
+    );
+    let reloads: Vec<_> = changes
+        .plan
+        .reloads
+        .iter()
+        .filter(|r| r.proc == key("/p", 0))
+        .collect();
+    assert_eq!(reloads.len(), 1, "{:?}", changes.refused);
+    let code = dmasm_bytecode::format(&reloads[0].nodes);
+    assert!(code.contains("cache[\"v\"]"), "{}", code);
+}
+
+fn reloads_with_locals(changes: &Changes) -> Vec<String> {
+    let mut reloads: Vec<String> = changes
+        .plan
+        .reloads
+        .iter()
+        .map(|r| format!("{} {}", r.proc.path, r.locals.join(",")))
+        .collect();
+    reloads.sort();
+    reloads
+}
+
+const LOOP_PLACES: &str = "/datum/a\n\tvar/y\n\tvar/datum/a/n\nvar/datum/a/count\nvar/datum/a/item\nvar/other = 0\nvar/const/LIMIT = 2\n/datum/t\n\n\
+/datum/t/proc/range()\n\tfor(count.y in 1 to 3)\n\t\tbreak\n\n\
+/datum/t/proc/range_set()\n\tfor(count.n.y = 1 to 3)\n\t\tbreak\n\n\
+/datum/t/proc/key(list/l)\n\tvar/b\n\tfor(count.y, b in l)\n\t\tbreak\n\n\
+/datum/t/proc/value(list/l)\n\tvar/b\n\tfor(b, count.y in l)\n\t\tbreak\n\n\
+/datum/t/proc/value_index(list/l)\n\tvar/b\n\tfor(b, l[count] in l)\n\t\tbreak\n\n\
+/datum/t/proc/safe(list/l)\n\tfor(count?.y in l)\n\t\tbreak\n\n\
+/datum/t/proc/const_value(list/l)\n\tvar/b\n\tfor(b, l[LIMIT + 1] in l)\n\t\tbreak\n\n\
+/datum/t/proc/const_key(list/l)\n\tvar/b\n\tfor(l[LIMIT + 1], b in l)\n\t\tbreak\n\n\
+/datum/t/proc/const_range(list/l)\n\tfor(l[LIMIT + 1] = 1 to 3)\n\t\tbreak\n\n\
+/datum/t/proc/typed_range()\n\tfor(item.n = 1 to 3)\n\t\tbreak\n\n\
+/datum/t/proc/typed_value(list/l)\n\tvar/b\n\tfor(b, item.n in l)\n\t\tbreak\n\n\
+/datum/t/proc/typed_key(list/l)\n\tvar/b\n\tfor(item.n, b in l)\n\t\tbreak\n\n\
+/datum/t/proc/unrelated()\n\tfor(other in list(7))\n\t\tbreak\n";
+
+#[test]
+fn a_member_named_by_a_loop_place_recompiles_the_loop() {
+    let member = LOOP_PLACES.replace("/datum/t\n\n", "/datum/t\n\tvar/datum/a/count\n\n");
+    let compiled = [
+        "/datum/t/key b",
+        "/datum/t/range ",
+        "/datum/t/range_set ",
+        "/datum/t/safe ",
+        "/datum/t/value b",
+        "/datum/t/value_index b",
+    ];
+    let changes = changes("loop-place-member-added", LOOP_PLACES, &member);
+    assert_eq!(reloads_with_locals(&changes), compiled);
+    let changes = changes_of("loop-place-member-removed", &member, LOOP_PLACES);
+    assert_eq!(reloads_with_locals(&changes), compiled);
+}
+
+#[test]
+fn a_changed_const_in_a_loop_place_recompiles_the_loop() {
+    let changed = LOOP_PLACES.replace("LIMIT = 2", "LIMIT = 3");
+    let changes = changes("loop-place-const", LOOP_PLACES, &changed);
+    assert_eq!(
+        reloads_with_locals(&changes),
+        ["/datum/t/const_key b", "/datum/t/const_value b"]
+    );
+}
+
+#[test]
+fn a_retyped_field_recompiles_the_loops_it_types() {
+    let retyped = LOOP_PLACES.replace("\tvar/datum/a/n\n", "\tvar/obj/n\n");
+    let changes = changes("loop-place-retyped", LOOP_PLACES, &retyped);
+    assert_eq!(
+        reloads_with_locals(&changes),
+        ["/datum/t/typed_key b", "/datum/t/typed_range "]
+    );
+}
+
+#[test]
+fn a_loop_variable_turned_into_a_place_declares_no_local() {
+    let proc = |body: &str| format!("{LOOP_PLACES}/datum/t/proc/f()\n\t{body}\n");
+    for (name, body, place, locals) in [
+        (
+            "range",
+            "for(var/i = 1 to 3)\n\t\tworld << i",
+            "for(item.y = 1 to 3)\n\t\tworld << item.y",
+            "i",
+        ),
+        (
+            "key-value",
+            "for(var/k, v in list(1, 2))\n\t\tworld << k\n\t\tworld << v",
+            "for(item.y, item.n in list(1, 2))\n\t\tworld << item.y",
+            "k,v",
+        ),
+    ] {
+        let changes = changes_of(&format!("loop-to-place-{name}"), &proc(body), &proc(place));
+        assert_eq!(reloads_with_locals(&changes), ["/datum/t/f "], "{name}");
+        let changes = changes_of(&format!("loop-to-name-{name}"), &proc(place), &proc(body));
+        assert_eq!(
+            reloads_with_locals(&changes),
+            [format!("/datum/t/f {locals}")],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_parent_type_cycle_is_a_parse_error() {
+    let world = World::new(
+        "parent-cycle",
+        "/datum/a\n\tparent_type = /datum/b\n\tvar/v = 1\n/datum/b\n\tparent_type = /datum/a\n",
+    );
+    let errors: Vec<String> = world
+        .parse()
+        .parse_errors()
+        .iter()
+        .map(|e| e.to_string())
+        .collect();
+    assert_eq!(errors.len(), 1, "{:?}", errors);
+    assert!(errors[0].starts_with("code/code.dm:2: "), "{:?}", errors);
+}
+
+#[test]
+fn a_default_reading_a_subtype_is_refused_from_516_1685() {
+    let world = World::new(
+        "subtype-default",
+        "/datum/a\n\tvar/v = /datum/a/b::w\n/datum/a/b\n\tvar/w = 1\n",
+    );
+    let errors = |build| {
+        let options = ParseOptions {
+            byond: Some((516, build)),
+            ..ParseOptions::default()
+        };
+        Snapshot::parse(&world.dir.join("world.dme"), &options)
+            .unwrap()
+            .parse_errors()
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(errors(1684), Vec::<String>::new());
+    let refused = errors(1685);
+    assert_eq!(refused.len(), 1, "{:?}", refused);
+    assert!(refused[0].starts_with("code/code.dm:2: "), "{:?}", refused);
+}
+
+#[test]
+fn a_missing_else_arm_at_the_end_of_a_statement_is_refused() {
+    let refused = refusal(
+        "missing-else-at-statement-end",
+        "/proc/f(a)\n\treturn a\n",
+        "/proc/f(a)\n\tvar/x = a ? 1 :\n\tworld << x\n",
+    );
+    assert!(refused.contains("end of a statement"), "{}", refused);
+}
+
+#[test]
+fn retyping_a_var_recompiles_implied_type_users_and_static_initializers() {
+    let before = "/datum/a\n/datum/b\n/datum/holder\n\tvar/datum/a/x\n\
+                  /datum/holder/proc/make()\n\tx = new __IMPLIED_TYPE__\n\treturn x\n\
+                  /datum/holder/proc/check()\n\treturn istype(x, __IMPLIED_TYPE__)\n\
+                  /datum/holder/proc/cast()\n\treturn astype(x, __IMPLIED_TYPE__)\n\
+                  /datum/holder/proc/other()\n\treturn 1\n";
+    let after = before.replace("var/datum/a/x", "var/datum/b/x");
+    let changes = changes("retyped-implied-type", before, &after);
+    assert!(changes.refused.is_empty(), "{:?}", changes.refused);
+    assert_eq!(
+        reloaded(&changes),
+        [
+            key("/datum/holder/cast", 0),
+            key("/datum/holder/check", 0),
+            key("/datum/holder/make", 0),
+        ]
+    );
+
+    let static_before = "/datum/a\n/datum/b\n\n/proc/item()\n\
+                         \tvar/static/datum/a/item = new __IMPLIED_TYPE__\n\treturn item\n";
+    let static_after = static_before.replace("datum/a/item", "datum/b/item");
+    let world = World::new("static-new-implied-retyped", static_before);
+    let old = world.parse();
+    world.write(&static_after);
+    let edited: HashSet<PathBuf> = vec![PathBuf::from("code/code.dm")].into_iter().collect();
+    let full = diff(&old, &world.parse(), Some(&edited));
+    let shown: Vec<String> = full.deferred.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        shown,
+        ["code/code.dm:5: /proc/item: item: changed initializer"]
+    );
+    let init = full.global_init.as_ref().expect("global init proc");
+    assert!(
+        init.code.nodes.iter().any(|node| matches!(
+            node,
+            Node::Instruction(
+                Instruction::PushVal(dmasm_bytecode::Value::Path(path)),
+                ()
+            ) if path == "/datum/b"
+        )),
+        "{:?}",
+        init.code.nodes
+    );
+}
+
+#[test]
+fn pre_516_user_alist_and_vector_are_not_treated_as_builtins() {
+    let before = "/datum/base\n/alist\n\tvar/v = 1\n/vector\n\tvar/w = 2\n";
+    let after = "/datum/base\n/alist\n\tparent_type = /datum/base\n\tvar/v = 1\n/vector\n\tparent_type = /datum/base\n\tvar/w = 2\n";
+    let world = World::new("pre-516-reparent-alist-vector", before);
+    let options_515 = ParseOptions {
+        byond: Some((515, 1647)),
+        ..Default::default()
+    };
+    let old = Snapshot::parse(&world.dir.join("world.dme"), &options_515).unwrap();
+    world.write(after);
+    let new = Snapshot::parse(&world.dir.join("world.dme"), &options_515).unwrap();
+    let edited: HashSet<PathBuf> = vec![PathBuf::from("code/code.dm")].into_iter().collect();
+    let result = diff(&old, &new, Some(&edited));
+    assert!(result.refused.is_empty(), "{:?}", result.refused);
+    assert_eq!(result.plan.reparented.len(), 2);
+}
+
+#[test]
+fn removed_builtin_override_restores_per_build_defaults() {
+    let world = World::new(
+        "restore-per-build-builtin-defaults",
+        "/image\n\tbound_width = 16\n/mutable_appearance\n\tlayer = 9\n",
+    );
+    let options_1637 = ParseOptions {
+        byond: Some((515, 1637)),
+        ..Default::default()
+    };
+    let old = Snapshot::parse(&world.dir.join("world.dme"), &options_1637).unwrap();
+    world.write("/image\n/mutable_appearance\n");
+    let new = Snapshot::parse(&world.dir.join("world.dme"), &options_1637).unwrap();
+    let edited: HashSet<PathBuf> = vec![PathBuf::from("code/code.dm")].into_iter().collect();
+    let result = diff(&old, &new, Some(&edited));
+    assert!(result.refused.is_empty(), "{:?}", result.refused);
+    assert!(
+        result
+            .plan
+            .builtin_defaults
+            .iter()
+            .any(|d| d.var == "bound_width"
+                && d.value == ConstValue::Number(32.0)
+                && d.types.iter().any(|t| t == "/image")),
+        "{:?}",
+        result.plan.builtin_defaults
+    );
+
+    let world_516 = World::new(
+        "restore-516-ma-vis-flags",
+        "/mutable_appearance\n\tvis_flags = 4\n",
+    );
+    let options_516 = ParseOptions {
+        byond: Some((516, 1689)),
+        ..Default::default()
+    };
+    let old_516 = Snapshot::parse(&world_516.dir.join("world.dme"), &options_516).unwrap();
+    world_516.write("/mutable_appearance\n");
+    let new_516 = Snapshot::parse(&world_516.dir.join("world.dme"), &options_516).unwrap();
+    let result_516 = diff(&old_516, &new_516, Some(&edited));
+    assert!(result_516.refused.is_empty(), "{:?}", result_516.refused);
+    assert!(
+        result_516
+            .plan
+            .builtin_defaults
+            .iter()
+            .any(|d| d.var == "vis_flags"
+                && d.value == ConstValue::Number(0.0)
+                && d.types.iter().any(|t| t == "/mutable_appearance")),
+        "{:?}",
+        result_516.plan.builtin_defaults
+    );
+}
+
+#[test]
+fn hidden_image_builtin_overrides_do_not_bleed_into_mutable_appearance() {
+    let options_516 = ParseOptions {
+        byond: Some((516, 1689)),
+        ..Default::default()
+    };
+    let edited: HashSet<PathBuf> = vec![PathBuf::from("code/code.dm")].into_iter().collect();
+
+    let world = World::new(
+        "hidden-image-x-new-var",
+        "/image\n\tx = 5\n/mutable_appearance\n/mutable_appearance/sub\n",
+    );
+    let old = Snapshot::parse(&world.dir.join("world.dme"), &options_516).unwrap();
+    world.write("/image\n\tx = 5\n/mutable_appearance\n\tvar/x = 5\n/mutable_appearance/sub\n");
+    let new = Snapshot::parse(&world.dir.join("world.dme"), &options_516).unwrap();
+    let result = diff(&old, &new, Some(&edited));
+    assert!(result.refused.is_empty(), "{:?}", result.refused);
+    assert!(
+        result
+            .plan
+            .new_vars
+            .iter()
+            .any(|v| v.type_path == "/mutable_appearance" && v.var == "x"),
+        "{:?}",
+        result.plan.new_vars
+    );
+    assert!(
+        result.plan.var_defaults.iter().any(|d| d.var == "x"
+            && d.value == ConstValue::Number(5.0)
+            && d.types.iter().any(|t| t == "/mutable_appearance/sub")),
+        "{:?}",
+        result.plan.var_defaults
+    );
+
+    let world_decl = World::new(
+        "hidden-image-x-user-redeclare",
+        "/image\n\tx = 5\n/mutable_appearance\n\tvar/static/x = 7\n/mutable_appearance/sub\n",
+    );
+    let old_decl = Snapshot::parse(&world_decl.dir.join("world.dme"), &options_516).unwrap();
+    world_decl
+        .write("/image\n\tx = 5\n/mutable_appearance\n\tvar/x = 7\n/mutable_appearance/sub\n");
+    let new_decl = Snapshot::parse(&world_decl.dir.join("world.dme"), &options_516).unwrap();
+    let result_decl = diff(&old_decl, &new_decl, Some(&edited));
+    assert!(result_decl.refused.is_empty(), "{:?}", result_decl.refused);
+    assert!(
+        result_decl.plan.var_defaults.iter().any(|d| d.var == "x"
+            && d.value == ConstValue::Number(7.0)
+            && d.types.iter().any(|t| t == "/mutable_appearance/sub")),
+        "{:?}",
+        result_decl.plan.var_defaults
+    );
+
+    let world_shadow = World::new(
+        "image-static-vis-flags-shadows-ma-builtin",
+        "/image\n/mutable_appearance\n",
+    );
+    let old_shadow = Snapshot::parse(&world_shadow.dir.join("world.dme"), &options_516).unwrap();
+    world_shadow.write("/image\n\tvar/static/vis_flags = 9\n/mutable_appearance\n");
+    let new_shadow = Snapshot::parse(&world_shadow.dir.join("world.dme"), &options_516).unwrap();
+    let result_shadow = diff(&old_shadow, &new_shadow, Some(&edited));
+    assert!(
+        result_shadow.refused.is_empty(),
+        "{:?}",
+        result_shadow.refused
+    );
+    assert!(
+        result_shadow
+            .plan
+            .new_vars
+            .iter()
+            .any(|v| v.type_path == "/image"
+                && v.var == "vis_flags"
+                && v.value == ConstValue::Number(9.0)),
+        "{:?}",
+        result_shadow.plan.new_vars
     );
 }

@@ -1,9 +1,10 @@
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 
 use dreammaker::ast::{Expression, Field, Follow, Term};
 
 use crate::{
     compiler::{args, builtin_procs, follow, operands, strings, CompileError, Compiler, EvalKind},
+    encodings::{ChoiceSource, InClause},
     operands::{DMString, GlobalVar, Label, PickProbParams, StaticScope, Value, Variable},
     ByondVersion, Instruction,
 };
@@ -18,14 +19,21 @@ pub(super) fn emit(compiler: &mut Compiler<'_>, term: Term) -> Result<EvalKind, 
         Term::ParentCall(_) => RelativeCall::Parent,
         _ => RelativeCall::Itself,
     };
+    let value_discarded = std::mem::take(&mut compiler.value_discarded);
     match term {
         Term::Expr(expr) => {
             compiler.regroup_root = true;
-            let kind = compiler.emit_expr(*expr)?;
-            compiler.emit_move_to_stack(kind)
+            compiler.value_discarded = value_discarded;
+            let kind = compiler.emit_expr_or_flag(*expr)?;
+            compiler.emit_move_to_stack_or_flag(kind)
         }
 
         Term::Null => Ok(EvalKind::Var(Variable::Null)),
+        Term::CatchVar(var) => emit(compiler, Term::Ident(var.name)),
+        Term::Omitted => {
+            compiler.emit_ins(Instruction::PushVal(Value::Null));
+            Ok(EvalKind::Stack)
+        }
         Term::Int(i) => {
             compiler.emit_number(i as f32);
             Ok(EvalKind::Stack)
@@ -115,15 +123,19 @@ pub(super) fn emit(compiler: &mut Compiler<'_>, term: Term) -> Result<EvalKind, 
                 Some(kind) => Ok(kind),
 
                 None => {
-                    if let Some(kind) =
-                        super::procs::emit_bare_call(compiler, &ident, args_vec.clone())?
-                    {
+                    if let Some(kind) = super::procs::emit_bare_call(
+                        compiler,
+                        &ident,
+                        args_vec.clone(),
+                        value_discarded,
+                    )? {
                         return Ok(kind);
                     }
                     if compiler
                         .expr_scope
                         .is_some_and(|scope| (scope.has_src_proc)(ident.as_str()))
                     {
+                        compiler.value_discarded = value_discarded;
                         return compiler.emit_expr(super::src_member(Follow::Call(
                             dreammaker::ast::PropertyAccessKind::Dot,
                             ident.clone(),
@@ -259,6 +271,18 @@ pub(super) fn emit(compiler: &mut Compiler<'_>, term: Term) -> Result<EvalKind, 
             emit_new(compiler, args)
         }
         Term::NewImplicit { .. } => Err(CompileError::UnsupportedImplicitNew),
+        Term::NewMiniExpr { expr, args } if expr.ident.as_str() == "__IMPLIED_TYPE__" => {
+            if !expr.fields.is_empty() {
+                return Err(CompileError::UnsupportedCompilerMacro {
+                    name: "__IMPLIED_TYPE__".to_string(),
+                });
+            }
+            let Some(path) = compiler.implied_type()? else {
+                return Err(CompileError::UnsupportedImplicitNew);
+            };
+            compiler.emit_ins(Instruction::PushVal(Value::Path(path)));
+            emit_new(compiler, args)
+        }
         Term::NewMiniExpr { expr, args } => {
             if expr.ident.as_str() == "src" && !expr.fields.is_empty() {
                 compiler.explicit_src = true;
@@ -276,6 +300,18 @@ pub(super) fn emit(compiler: &mut Compiler<'_>, term: Term) -> Result<EvalKind, 
 
             emit_new(compiler, args)
         }
+        Term::SizedList(sizes) => match <[Expression; 1]>::try_from(sizes.into_vec()) {
+            Ok([size]) => {
+                let kind = compiler.emit_expr(size)?;
+                compiler.emit_move_to_stack(kind)?;
+                compiler.emit_ins(Instruction::EmptyList);
+                Ok(EvalKind::Stack)
+            }
+            Err(sizes) => {
+                compiler.emit_ins(Instruction::PushVal(Value::Path("/list".to_owned())));
+                emit_new(compiler, Some(Vec::into_boxed_slice(sizes)))
+            }
+        },
         Term::NewPrefab { prefab, args } => {
             let typeval = if prefab.vars.is_empty() {
                 operands::Value::Path(prefab.path.to_string())
@@ -559,7 +595,18 @@ pub(super) fn emit(compiler: &mut Compiler<'_>, term: Term) -> Result<EvalKind, 
             args,
             input_type,
             in_list,
-        } => emit_input(compiler, args.into_vec(), input_type, in_list.map(|l| *l)),
+        } => {
+            if matches!(
+                in_list.as_deref(),
+                Some(Expression::BinaryOp {
+                    op: dreammaker::ast::BinaryOp::In,
+                    ..
+                })
+            ) {
+                return Err(CompileError::UnsupportedStatement(INPUT_IN_TWICE));
+            }
+            emit_input(compiler, args.into_vec(), input_type, in_list.map(|l| *l))
+        }
         Term::__TYPE__ if compiler.proc_macros_known() && !compiler.proc.ty.is_root() => {
             let path = compiler.proc.ty.get().path.clone();
             compiler.emit_ins(Instruction::PushVal(Value::Path(path)));
@@ -601,13 +648,13 @@ fn emit_input(
     in_list: Option<Expression>,
 ) -> Result<EvalKind, CompileError> {
     use dreammaker::ast::InputType;
-    if args.is_empty() || args.len() > 4 {
+    if (args.is_empty() && input_type.is_none() && in_list.is_none()) || args.len() > 4 {
         return Err(CompileError::IncorrectArgCount("input".to_owned()));
     }
     let builtin = in_list.as_ref().and_then(|l| input_source(compiler, l));
     let mut types = input_type.unwrap_or_default().bits();
-    match (input_type, builtin) {
-        (None, Some((_, 8))) => types = InputType::OBJ.bits(),
+    match (input_type, builtin.map(|clause| clause.source)) {
+        (None, Some(ChoiceSource::Usr)) => types = InputType::OBJ.bits(),
         (None, Some(_)) => types = InputType::ATOM.bits(),
         _ => {}
     }
@@ -615,67 +662,80 @@ fn emit_input(
     if wide {
         compiler.emit_ins(Instruction::PushVal(Value::Number(types as f32)));
     }
-    let (distance, source) = match (builtin, in_list) {
-        (Some(b), _) => b,
+    let clause = match (builtin, in_list) {
+        (Some(clause), _) => clause,
         (None, Some(list)) => {
             let one_arg_view = matches!(&list, Expression::Base { term, follow } if follow.is_empty()
                 && matches!(&term.elem, Term::Call(name, args) if args.len() == 1
                     && matches!(name.as_str(), "view" | "oview" | "range" | "orange")));
             let kind = compiler.emit_expr(list)?;
             compiler.emit_move_to_stack(kind)?;
-            (if one_arg_view { 125 } else { 0 }, 64)
+            InClause {
+                source: ChoiceSource::List,
+                range: if one_arg_view { InClause::NO_RANGE } else { 0 },
+            }
         }
-        (None, None) => (0, 0),
+        (None, None) => InClause {
+            source: ChoiceSource::None,
+            range: 0,
+        },
     };
     let n = args.len();
     args::emit_normal(compiler, args::ArgsContext::Proc, args)?;
     for _ in n..4 {
         compiler.emit_ins(Instruction::PushVal(Value::Null));
     }
+    let (range, source) = (clause.range, clause.source.word());
     if wide {
-        compiler.emit_ins(Instruction::InputColor(0, distance, source));
+        compiler.emit_ins(Instruction::InputColor(0, range, source));
     } else {
-        compiler.emit_ins(Instruction::Input(types, distance, source));
+        compiler.emit_ins(Instruction::Input(types, range, source));
     }
     compiler.emit_ins(Instruction::PromptCheck);
     Ok(EvalKind::Stack)
 }
 
-fn input_source(compiler: &Compiler, list: &Expression) -> Option<(u32, u32)> {
+fn input_source(compiler: &Compiler, list: &Expression) -> Option<InClause> {
     let Expression::Base { term, follow } = list else {
         return None;
     };
+    let unranged = |source| InClause {
+        source,
+        range: InClause::NOT_RANGED,
+    };
     match &term.elem {
-        Term::Ident(name) if name.as_str() == "world" && follow.is_empty() => Some((127, 16)),
+        Term::Ident(name) if name.as_str() == "world" && follow.is_empty() => {
+            Some(unranged(ChoiceSource::World))
+        }
         Term::Ident(name) if name.as_str() == "usr" => {
             let contents = match &follow[..] {
                 [] => true,
                 [f] => matches!(&f.elem, Follow::Field(_, field) if field.as_str() == "contents"),
                 _ => false,
             };
-            contents.then_some((127, 8))
+            contents.then_some(unranged(ChoiceSource::Usr))
         }
         Term::Call(name, args) if follow.is_empty() => {
             let source = match name.as_str() {
-                "view" => 1,
-                "oview" => 2,
-                "range" => 5,
-                "orange" => 6,
+                "view" => ChoiceSource::View,
+                "oview" => ChoiceSource::OView,
+                "range" => ChoiceSource::Range,
+                "orange" => ChoiceSource::ORange,
                 _ => return None,
             };
-            let distance = match &args[..] {
-                [] => 125,
-                [arg] if is_usr(arg) => 125,
+            let range = match &args[..] {
+                [] => InClause::NO_RANGE,
+                [arg] if is_usr(arg) => InClause::NO_RANGE,
                 [arg] => {
                     let n = super::fold::number(compiler, arg)?;
-                    if n < 0.0 || n.fract() != 0.0 || n >= 125.0 {
+                    if n < 0.0 || n.fract() != 0.0 || n >= InClause::NO_RANGE as f32 {
                         return None;
                     }
                     n as u32
                 }
                 _ => return None,
             };
-            Some((distance, source))
+            Some(InClause { source, range })
         }
         _ => None,
     }
@@ -787,7 +847,7 @@ fn emit_prefab_var(
     let kind = compiler.emit_expr(value.clone())?;
     compiler.emit_move_to_stack(kind)?;
     let var = super::chain_builder::ChainBuilder::begin(Variable::Src)
-        .get_field(crate::operands::DMString(name.as_bytes().to_vec()));
+        .get_field(super::chain_builder::Field::Named(name.to_owned()));
     compiler.cache = None;
     compiler.emit_ins(Instruction::SetVar(var));
     Ok(())
@@ -836,3 +896,5 @@ fn value_line(expr: &Expression) -> u32 {
         Expression::TernaryOp { cond, .. } => value_line(cond),
     }
 }
+
+const INPUT_IN_TWICE: &str = "`input()` followed by two `in` lists (such as `input(\"x\") in L in M`): DreamMaker tests the result of `input()` against the second list";

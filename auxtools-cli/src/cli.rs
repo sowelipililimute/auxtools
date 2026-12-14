@@ -30,7 +30,7 @@ use std::{
 
 use auxtools_cli::{
 	client::{
-		ops::{Asks, Operations, Placed, Trigger},
+		ops::{Asks, Operations, Placed, Trigger, Unplaced},
 		Client, Heard, Lost
 	},
 	local
@@ -39,6 +39,7 @@ use auxtools_protocol::*;
 use serde_json::{json, Map, Value};
 
 use self::args::{Command, WaitFor};
+use crate::adapter::files::WorldFiles;
 
 pub struct Failure(pub i32, pub String);
 
@@ -124,15 +125,12 @@ fn execute(raw: &[String]) -> Result<()> {
 		return help::show(&[]);
 	};
 	if cli.pid.is_some() && !command.selects_world() {
-		return Err(format!("--pid cannot be used with '{}': it does not select an existing world", command.name()).into());
+		return Err(format!("--pid cannot be used with '{}'", command.name()).into());
 	}
 	if cli.response_timeout.is_some() && !command.awaits_responses() {
 		return Err(match command {
 			Command::Stop(_) => "--response-timeout cannot be used with 'stop'. Use --timeout to set the shutdown timeout.".to_owned(),
-			_ => format!(
-				"--response-timeout cannot be used with '{}': it does not select an existing world",
-				command.name()
-			)
+			_ => format!("--response-timeout cannot be used with '{}'", command.name())
 		}
 		.into());
 	}
@@ -603,7 +601,7 @@ impl World {
 		Failure(
 			TIMED_OUT,
 			format!(
-				"timed out after {} waiting for the world to {} (it may be busy or hung). Pass --response-timeout to wait longer.",
+				"timed out after {} waiting for the world to {}. Pass --response-timeout to wait longer.",
 				seconds_text(self.patience),
 				act
 			)
@@ -624,6 +622,10 @@ impl World {
 		}
 	}
 
+	fn answered_until_now(&mut self) -> Result<()> {
+		self.paused().map(drop)
+	}
+
 	fn paused(&mut self) -> Result<Option<BreakpointReason>> {
 		match self.request(Request::Status)? {
 			Response::Status { paused } => Ok(paused.map(|stop| stop.reason)),
@@ -634,26 +636,26 @@ impl World {
 	fn status(&mut self) -> Result<()> {
 		let reason = self.paused()?;
 		let (mut document, mut lines) = self.execution(reason.as_ref())?;
-		let (loaded, up, world_time, loads, last_reload) = match self.request(Request::Uptime)? {
+		let (loaded, up, world_time_ds, loads, last_reload) = match self.request(Request::Uptime)? {
 			Response::Uptime {
 				loaded,
 				up,
-				world_time,
+				world_time_ds,
 				loads,
 				last_reload,
 				..
-			} => (loaded, up, world_time, loads, last_reload),
+			} => (loaded, up, world_time_ds, loads, last_reload),
 			other => return Err(unexpected(&other))
 		};
 		document.insert("uptime_ms".to_owned(), json!((up * 1000.0).round() as u64));
-		document.insert("world_time".to_owned(), json!(world_time));
+		document.insert("world_time".to_owned(), json!(world_time_ds));
 		document.insert("loads".to_owned(), json!(loads));
 		document.insert("last_reload".to_owned(), last_reload.as_ref().map_or(Value::Null, log::to_json));
 		lines.push(format!(
 			"uptime: {} (loaded at {}), world.time {}, world loads: {}",
 			log::duration(up),
 			log::clock(loaded),
-			log::number(world_time),
+			log::number(world_time_ds),
 			loads
 		));
 		lines.push(match &last_reload {
@@ -726,12 +728,12 @@ impl World {
 	}
 
 	fn instruction_of(&mut self, frame: &StackFrame) -> Result<(u32, String)> {
-		let offset = frame.instruction.offset;
+		let offset = frame.instruction.offset_words;
 		let disassembly = self.instructions(frame.code)?;
 		let text = disassembly
 			.instructions
 			.iter()
-			.find(|instruction| u32::from(instruction.offset) == offset)
+			.find(|instruction| u32::from(instruction.offset_words) == offset)
 			.map(|instruction| instruction.text.clone())
 			.filter(|text| !text.is_empty())
 			.unwrap_or_else(|| "(not disassembled)".to_owned());
@@ -960,8 +962,9 @@ impl World {
 				JournalEvent::Runtime {
 					message,
 					caught: false,
-					stack
-				} if stack.len() > 1 && stack.last().is_some_and(|frame| frame.proc == "/auxtools_spawn_stub") => {
+					stack,
+					spawn: Some(spawn)
+				} if spawn == number && stack.first().is_some_and(|frame| frame.proc != "/auxtools_spawn_stub") => {
 					eprintln!("{}", log::callee_runtime(&message, &stack));
 				}
 				_ => {}
@@ -1030,7 +1033,7 @@ impl World {
 			let instructions: Vec<_> = disassembly
 				.instructions
 				.iter()
-				.map(|instruction| json!({ "offset": instruction.offset, "text": text(instruction), "line": instruction.line }))
+				.map(|instruction| json!({ "offset": instruction.offset_words, "text": text(instruction), "line": instruction.line }))
 				.collect();
 			let document = json!({
 				"proc": proc_name(&disassembly.proc),
@@ -1050,7 +1053,7 @@ impl World {
 				line = instruction.line;
 				say!("line {}:", line.unwrap());
 			}
-			say!("{:>6}  {}", instruction.offset, text(instruction));
+			say!("{:>6}  {}", instruction.offset_words, text(instruction));
 		}
 		Ok(())
 	}
@@ -1078,6 +1081,13 @@ impl World {
 		}
 	}
 
+	fn ack(&mut self, request: Request) -> Result<()> {
+		match self.request(request)? {
+			Response::Ack => Ok(()),
+			other => Err(unexpected(&other))
+		}
+	}
+
 	fn await_pause(&mut self, until: Option<Instant>, hold: bool) -> Result<Option<BreakpointReason>> {
 		self.await_pause_for(until, hold, |_| true)
 	}
@@ -1100,17 +1110,17 @@ impl World {
 			}
 		};
 		if hold {
-			self.request(Request::HoldPause)?;
+			self.ack(Request::HoldPause)?;
 		}
 		Ok(Some(reason))
 	}
 
 	fn pause(&mut self) -> Result<()> {
 		if let Some(reason) = self.paused()? {
-			self.request(Request::HoldPause)?;
+			self.ack(Request::HoldPause)?;
 			return self.report(Some(&reason));
 		}
-		self.request(Request::Pause)?;
+		self.ack(Request::Pause)?;
 		let until = Instant::now() + self.patience;
 		match self.await_pause(Some(until), true)? {
 			Some(reason) => self.report(Some(&reason)),
@@ -1122,7 +1132,7 @@ impl World {
 		if self.paused()?.is_none() {
 			return Err("the world is not paused".into());
 		}
-		self.request(Request::Continue {
+		self.ack(Request::Continue {
 			kind: ContinueKind::Continue
 		})?;
 		let document = json!({ "pid": self.pid, "resumed": true });
@@ -1144,7 +1154,8 @@ impl World {
 			if let JournalEvent::Runtime {
 				message,
 				caught: false,
-				stack
+				stack,
+				..
 			} = entry.event
 			{
 				if let Some(at) = stack.iter().position(|frame| frame.proc == from) {
@@ -1175,7 +1186,7 @@ impl World {
 			other => return Err(unexpected(&other))
 		};
 		self.events.clear();
-		self.request(Request::Continue { kind })?;
+		self.ack(Request::Continue { kind })?;
 		let until = timeout.map(|timeout| Instant::now() + timeout);
 		let stepped = loop {
 			if let Some(i) = self
@@ -1201,7 +1212,7 @@ impl World {
 		}
 		match stepped {
 			Stepped::Paused(reason) => {
-				self.request(Request::HoldPause)?;
+				self.ack(Request::HoldPause)?;
 				self.report(Some(&reason))
 			}
 			Stepped::Ended => {
@@ -1215,7 +1226,7 @@ impl World {
 				Err(Failure(
 					TIMED_OUT,
 					format!(
-						"timed out after {} waiting for the step to complete. The timeout did not pause or resume the world.",
+						"timed out after {} waiting for the step to complete",
 						seconds_text(timeout.unwrap_or_default())
 					)
 				))
@@ -1249,7 +1260,7 @@ impl World {
 		}
 		if let (Some(reason), true) = (&paused, wait.changes.is_empty()) {
 			if wait.hold {
-				self.request(Request::HoldPause)?;
+				self.ack(Request::HoldPause)?;
 			}
 			self.say_waited("already", Value::Bool(true), Some("already paused"));
 			return self.report(Some(reason));
@@ -1278,7 +1289,7 @@ impl World {
 		}
 		if paused.is_some() {
 			self.events.clear();
-			self.request(Request::Continue {
+			self.ack(Request::Continue {
 				kind: ContinueKind::Continue
 			})?;
 		}
@@ -1288,6 +1299,8 @@ impl World {
 				caught: wait.caught.then(|| wait.runtime_filter.clone())
 			};
 			self.tell(&catch)?;
+			self.answered_until_now()?;
+			eprintln!("catching runtime errors");
 		}
 		let until = wait.timeout.map(|t| Instant::now() + t);
 		let triggered = !wait.breaks.is_empty() || !wait.changes.is_empty() || wait.runtimes;
@@ -1318,10 +1331,16 @@ impl World {
 				let proc = self
 					.find_proc(&proc)
 					.map_err(|Failure(code, why)| Failure(code, format!("cannot set breakpoint at {}: {}", place, why)))?;
-				(vec![InstructionRef { proc: proc.proc, offset: 0 }], None)
+				(
+					vec![InstructionRef {
+						proc: proc.proc,
+						offset_words: 0
+					}],
+					None
+				)
 			}
 			Place::Line(file, line) => {
-				let named = self.name_in_world(file)?;
+				let named = self.name_in_world(file, place)?;
 				let instructions = self.locate(&named, line)?;
 				if instructions.is_empty() {
 					return Err(self.nowhere(file, &named, line)?);
@@ -1354,30 +1373,40 @@ impl World {
 		self.remove_breakpoint(bound.id)
 	}
 
-	fn name_in_world(&mut self, file: &str) -> Result<String> {
-		if !Path::new(file).is_absolute() {
-			return Ok(file.to_owned());
-		}
-		let directory = match self.request(Request::WorldInfo)? {
-			Response::WorldInfo { args, cwd, .. } => local::world_dmb(&args, &cwd).and_then(|dmb| dmb.parent().map(Path::to_owned)),
+	fn name_in_world(&mut self, file: &str, place: &str) -> Result<String> {
+		let dme = match self.request(Request::WorldInfo)? {
+			Response::WorldInfo { args, cwd, .. } => {
+				local::world_dmb(&args, &cwd).and_then(|dmb| std::path::absolute(dmb.with_extension("dme")).ok())
+			}
 			_ => None
 		};
-		Ok(directory
-			.and_then(|directory| crate::adapter::files::relative_to(&directory, Path::new(file)))
-			.map_or_else(|| file.to_owned(), |relative| relative.to_string_lossy().replace('\\', "/")))
+		WorldFiles::new(dme)
+			.name(file)
+			.map_err(|shared| format!("cannot set breakpoint at {}: {}. {}", place, shared, crate::adapter::SHARED_REMEDY).into())
 	}
 
 	fn nowhere(&mut self, file: &str, named: &str, line: u32) -> Result<Failure> {
-		let lines = match self.request(Request::LinesWithCode {
-			file: named.to_owned(),
-			start: 0,
-			end: u32::MAX
-		})? {
-			Response::LinesWithCode { lines } => lines,
-			other => return Err(unexpected(&other))
+		let lines = match self.unplaced(named) {
+			Unplaced::NoLines => return Ok(format!("cannot set breakpoint at {}:{}: {}.", file, line, crate::adapter::NO_LINES).into()),
+			Unplaced::Ambiguous(files) => {
+				return Ok(format!(
+					"cannot set breakpoint at {}:{}: {}. Specify one of those file names instead.",
+					file,
+					line,
+					crate::adapter::ambiguous_text(named, &files)
+				)
+				.into())
+			}
+			Unplaced::NoCode => match self.request(Request::LinesWithCode {
+				file: named.to_owned(),
+				start: 0,
+				end: u32::MAX
+			})? {
+				Response::LinesWithCode { lines } => lines,
+				other => return Err(unexpected(&other))
+			}
 		};
 		Ok(match lines.last() {
-			None if !self.has_lines() => format!("cannot set breakpoint at {}:{}: {}.", file, line, crate::adapter::NO_LINES),
 			None => format!("cannot set breakpoint at {}:{}: the world has no code from {}", file, line, file),
 			Some(last) => format!("cannot set breakpoint at {}:{}: {} has no code after line {}", file, line, file, last)
 		}
@@ -1416,7 +1445,7 @@ impl Bound {
 		let mut text = format!("breakpoint set at {}", self.spot());
 		if let (Some(asked), Some(line)) = (self.asked_line, self.line) {
 			if asked != line {
-				text += &format!(" (moved from line {}, which has no code)", asked);
+				text += &format!(" (moved from line {})", asked);
 			}
 		}
 		if self.at.proc.path == GLOBAL_INIT {
@@ -1445,14 +1474,14 @@ fn spot(proc: &ProcRef, old_code: bool, file: Option<&str>, line: Option<u32>) -
 }
 
 fn hung_up() -> Failure {
-	Failure(
-		HUNG_UP,
-		"world connection ended before the operation completed. The world exited or rebooted.".to_owned()
-	)
+	Failure(HUNG_UP, "world connection ended before the operation completed".to_owned())
 }
 
 fn unexpected(response: &Response) -> Failure {
-	Failure(1, format!("unexpected response from the world: {:?}", response))
+	match response {
+		Response::EvalBusy { message } => Failure(1, message.clone()),
+		_ => Failure(1, format!("unexpected response from the world: {:?}", response))
+	}
 }
 
 const SHORT_VALUE: usize = 200;
@@ -1571,5 +1600,14 @@ mod tests {
 		assert_eq!(seconds_text(Duration::from_secs(1)), "1 second");
 		assert_eq!(seconds_text(Duration::from_millis(500)), "0.5 seconds");
 		assert_eq!(seconds_text(Duration::ZERO), "0 seconds");
+	}
+
+	#[test]
+	fn eval_busy_translates_to_a_plain_cli_error() {
+		let failure = super::unexpected(&auxtools_protocol::Response::EvalBusy {
+			message: "another client is inspecting an evaluation runtime error".to_owned()
+		});
+		assert_eq!(failure.0, 1);
+		assert_eq!(failure.1, "another client is inspecting an evaluation runtime error");
 	}
 }

@@ -113,11 +113,17 @@ fn completions(world: &mut World) {
 		(&targets["targets"][0]["start"], &targets["targets"][0]["length"]),
 		(&json!(6), &json!(2))
 	);
-	let targets = world.request("completions", json!({ "frameId": frame, "text": "\"\u{1F600}\" + src.na", "column": 14 }));
+	let prefix = "\"\u{1F600}\" + src.";
+	let token = "na";
+	let text = format!("{}{}", prefix, token);
+	let start = prefix.encode_utf16().count() + 1;
+	let column = text.encode_utf16().count() + 1;
+	let length = token.encode_utf16().count();
+	let targets = world.request("completions", json!({ "frameId": frame, "text": text, "column": column }));
 	assert_eq!(targets["targets"][0]["label"], "name");
 	assert_eq!(
 		(&targets["targets"][0]["start"], &targets["targets"][0]["length"]),
-		(&json!(12), &json!(2))
+		(&json!(start), &json!(length))
 	);
 	for text in ["src.na\nloc", "src.na\r\nloc"] {
 		let targets = world.request("completions", json!({ "frameId": frame, "text": text, "line": 2, "column": 4 }));
@@ -288,6 +294,14 @@ pub fn run() {
 		("usr", "null")
 	]);
 	ok("frame variable evaluation");
+
+	let line = world.marks.line("inside_stop");
+	gives(&mut world, &[
+		("__LINE__", &line.to_string()),
+		("__FILE__", "\"values.dm\""),
+		("\"[__FILE__]:[__LINE__]\"", &format!("\"values.dm:{}\"", line))
+	]);
+	ok("__FILE__ and __LINE__ from the paused frame");
 
 	gives(&mut world, &[
 		("src.n", "1"),
@@ -594,6 +608,14 @@ pub fn run() {
 	assert_eq!(world.eval_global("global_number = 8"), "8");
 	assert_eq!(world.eval_global("global_number"), "8");
 	assert_eq!(world.eval_global("leaf(2)"), "6");
+	for location in ["__FILE__", "__LINE__"] {
+		let unavailable = "Requires a paused stack frame with debug information (build with #define DEBUG)";
+		let why = world.refused("evaluate", json!({ "expression": location, "context": "repl" }));
+		assert_eq!(why, format!("undefined variable: {location}. {unavailable}"));
+		let body = format!("var/x = {location}\nx");
+		let why = world.refused("evaluate", json!({ "expression": body, "context": "repl" }));
+		assert_eq!(why, format!("undefined variable: {location}. {unavailable}"));
+	}
 	assert!(!world.has_event("stopped"));
 	world.run_through("plain");
 	ok("evaluation while running");
@@ -616,5 +638,44 @@ pub fn run() {
 		world.output
 	);
 	ok("evaluation error isolation");
+
+	world.exception_filters(&["runtimes", "evalRuntimes"], &[]);
+	world.run_to("middle", "/leaf", "leaf_1");
+	let frame = world.frame_id();
+	for (context, expr) in [
+		(Some("watch"), "list()[1]"),
+		(Some("hover"), "local_list[99]"),
+		(Some("clipboard"), "list()[1]"),
+		(Some("variables"), "list()[1]"),
+		(None, "list()[1]"),
+		(Some("repl"), "not_a_name_anywhere"),
+		(Some("repl"), "1 +")
+	] {
+		let mut args = json!({ "expression": expr, "frameId": frame });
+		if let Some(context) = context {
+			args["context"] = json!(context);
+		}
+		assert!(!world.refused("evaluate", args).is_empty());
+		assert!(
+			!world.has_event("stopped"),
+			"non-interactive or failed evaluate ({:?}, {}) stopped",
+			context,
+			expr
+		);
+	}
+	let arguments = world.scope(&frame, "Arguments");
+	assert!(!world
+		.refused(
+			"setVariable",
+			json!({ "variablesReference": arguments, "name": "x", "value": "list()[1]" })
+		)
+		.is_empty());
+	assert!(!world
+		.refused("setExpression", json!({ "expression": "x", "value": "list()[1]", "frameId": frame }))
+		.is_empty());
+	assert!(!world.has_event("stopped"), "setVariable or setExpression stopped on evalRuntimes");
+	world.exception_filters(&["runtimes"], &[]);
+	world.resume_through("middle");
+	ok("non-repl evaluations never pause on evalRuntimes");
 	world.end();
 }

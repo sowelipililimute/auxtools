@@ -1,9 +1,11 @@
 use std::{
+	cell::Cell,
 	ffi::{c_void, CStr},
 	os::raw::c_char
 };
 
-use auxtools::{byond_scan::find_export, *};
+use auxtools::*;
+use byond_scan::find_export;
 
 #[cfg(windows)]
 const STDDEF_FN_SYMBOL: &CStr = c"?StdDefDM@DungBuilder@@QAEPADXZ";
@@ -11,10 +13,10 @@ const STDDEF_FN_SYMBOL: &CStr = c"?StdDefDM@DungBuilder@@QAEPADXZ";
 #[cfg(unix)]
 const STDDEF_FN_SYMBOL: &CStr = c"_ZN11DungBuilder8StdDefDMEv";
 
-static mut STDDEF: Option<&'static str> = None;
+static STDDEF: ByondCell<Cell<Option<&'static str>>> = ByondCell::new(|| Cell::new(None));
 
-#[init(full)]
-fn stddef_init() -> Result<(), String> {
+#[init(library)]
+fn stddef_init(byond: Byond) -> Result<(), String> {
 	let symbol = find_export(STDDEF_FN_SYMBOL);
 	if symbol.is_null() {
 		return Err("could not find built-in definitions export in BYOND's core library".into());
@@ -24,7 +26,9 @@ fn stddef_init() -> Result<(), String> {
 	unsafe {
 		match CStr::from_ptr(stddef_fn(std::ptr::null())).to_str() {
 			Ok(str) => {
-				STDDEF = Some(str);
+				if let Ok(stddef) = STDDEF.get(byond) {
+					stddef.set(Some(str));
+				}
 				crate::macros::set_builtin(crate::macros::builtin_macros(str));
 			}
 			Err(e) => {
@@ -36,6 +40,6 @@ fn stddef_init() -> Result<(), String> {
 	Ok(())
 }
 
-pub fn get_stddef() -> Option<&'static str> {
-	unsafe { STDDEF }
+pub fn get_stddef(byond: Byond) -> Option<&'static str> {
+	STDDEF.get(byond).ok()?.get()
 }

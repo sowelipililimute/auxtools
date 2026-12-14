@@ -9,6 +9,95 @@ use crate::operands::Operand;
 
 use bitflags::bitflags;
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum IteratorKind {
+    List,
+    Block,
+    View,
+    OView,
+    Range,
+    ORange,
+    Viewers,
+    OViewers,
+    Hearers,
+    OHearers,
+    BlockCoordinates,
+    KeyValue,
+    Unknown(u32),
+}
+
+impl IteratorKind {
+    pub const fn from_word(word: u32) -> Self {
+        match word {
+            5 => Self::List,
+            6 => Self::Block,
+            7 => Self::View,
+            8 => Self::OView,
+            13 => Self::Range,
+            14 => Self::ORange,
+            15 => Self::Viewers,
+            16 => Self::OViewers,
+            17 => Self::Hearers,
+            18 => Self::OHearers,
+            19 => Self::BlockCoordinates,
+            20 => Self::KeyValue,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub const fn word(self) -> u32 {
+        match self {
+            Self::List => 5,
+            Self::Block => 6,
+            Self::View => 7,
+            Self::OView => 8,
+            Self::Range => 13,
+            Self::ORange => 14,
+            Self::Viewers => 15,
+            Self::OViewers => 16,
+            Self::Hearers => 17,
+            Self::OHearers => 18,
+            Self::BlockCoordinates => 19,
+            Self::KeyValue => 20,
+            Self::Unknown(word) => word,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for IteratorKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.word())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for IteratorKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <u32 as serde::Deserialize>::deserialize(deserializer).map(Self::from_word)
+    }
+}
+
+impl Operand for IteratorKind {
+    fn assemble<'a, E: AssembleEnv>(
+        &'a self,
+        asm: &mut Assembler<'a, E>,
+    ) -> Result<(), AssembleError> {
+        asm.emit(self.word());
+        Ok(())
+    }
+
+    fn disassemble<E: DisassembleEnv>(
+        dism: &mut Disassembler<E>,
+    ) -> Result<Self, DisassembleError> {
+        Ok(Self::from_word(dism.read_u32()?))
+    }
+
+    fn serialize(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.word())
+    }
+}
+
 bitflags! {
     #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
     pub struct TypeFilter: u32 {

@@ -1,21 +1,37 @@
-pub static mut BYOND_VERSION_MAJOR: u32 = 0;
-pub static mut BYOND_VERSION_MINOR: u32 = 0;
+use std::sync::{
+	atomic::{AtomicU32, Ordering},
+	Once
+};
 
-pub fn init() -> Result<(), String> {
+static BYOND_VERSION_MAJOR: AtomicU32 = AtomicU32::new(0);
+static BYOND_VERSION_MINOR: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct VersionedInit(pub(crate) fn());
+
+inventory::collect!(VersionedInit);
+
+pub(crate) fn init() -> Result<(), String> {
 	let (major, minor) = byond_scan::version().map_err(|err| format!("could not read the BYOND version ({err})"))?;
+	crate::registry::check_supported(major, minor)?;
 
-	unsafe {
-		BYOND_VERSION_MAJOR = major;
-		BYOND_VERSION_MINOR = minor;
-	}
+	BYOND_VERSION_MAJOR.store(major, Ordering::Relaxed);
+	BYOND_VERSION_MINOR.store(minor, Ordering::Relaxed);
 
 	Ok(())
 }
 
+pub(crate) fn select_layouts() {
+	static SELECTED: Once = Once::new();
+	SELECTED.call_once(|| {
+		for versioned in inventory::iter::<VersionedInit> {
+			versioned.0();
+		}
+	});
+}
+
 /// Returns the running BYOND `(version, build)` pair, such as `(516, 1689)`.
 ///
-/// Returns `(0, 0)` until the library's first initialization has read them. Use
-/// `registry::byond_build` to query the build before initialization.
+/// Returns `(0, 0)` until the library's first initialization has read them.
 pub fn get() -> (u32, u32) {
-	unsafe { (BYOND_VERSION_MAJOR, BYOND_VERSION_MINOR) }
+	(BYOND_VERSION_MAJOR.load(Ordering::Relaxed), BYOND_VERSION_MINOR.load(Ordering::Relaxed))
 }

@@ -1,17 +1,19 @@
-use std::collections::BTreeMap;
-
 use dmasm::{
 	diagnostic::{Diagnostic, Id},
 	reload::{
-		BuiltinInherited, ConstValue, GlobalInit, InList, InitProc, LineMove, NewProc, NewType, NewVar, Param, Plan, ProcKey, ProcReload,
+		BuiltinInherited, ConstValue, GlobalInit, InList, InitProc, InputType, LineMove, NewProc, NewType, NewVar, Param, Plan, ProcKey, ProcReload,
 		ProcSettings, Redeclared, RemovedProc, RemovedVar, Reparented, ReparentedType, SettingsChange, StaticOwner, StaticVar, VarDefault
 	},
 	DMString, GlobalVar, Instruction, Label, Node, StaticScope, Value, Variable
 };
 
-use crate::{HotReloadRequest, HotReloadResource, LocalReads, ParsedReads, ShadowingProc, PROTOCOL_VERSION};
+use crate::{
+	BuiltLocalReads, BuiltProcStatics, BuiltStaticInit, BuiltStaticKind, BuiltStaticLocal, BuiltStaticName, BuiltStaticSlot, BuiltStaticValue,
+	BuiltStatics, HotReloadRequest, HotReloadResource, LocalBlock, LocalDeclaration, LocalReads, LocalStatement, ParsedRead, ProcLocalScopes, ReadOf,
+	ShadowingProc, SourceGlobals, PROTOCOL_VERSION
+};
 
-const RECORDED: (u32, u64) = (15, 0x2B06_B6DD_39CF_528B);
+const RECORDED: (u32, u64) = (27, 0x192A_EC3C_14C0_5313);
 
 fn key(path: &str, override_id: u32) -> ProcKey {
 	ProcKey {
@@ -68,8 +70,7 @@ fn code(path: &str) -> ProcReload {
 	};
 	let param = |name: &str, in_list| Param {
 		name: name.to_owned(),
-		input: 4,
-		input_extra: 1,
+		input: InputType::TEXT | InputType::COMMAND_TEXT,
 		in_list
 	};
 	ProcReload {
@@ -116,7 +117,7 @@ fn code(path: &str) -> ProcReload {
 				constant: false
 			},
 		],
-		warnings: vec![Diagnostic::warning(Id::Text, "a warning")]
+		warnings: vec![Diagnostic::warning(Id::FoldedAngle, "a warning")]
 	}
 }
 
@@ -214,20 +215,201 @@ fn sample() -> HotReloadRequest {
 		global_init: Some(GlobalInit {
 			code: code("(global init)"),
 			table: 1,
-			proc_statics: BTreeMap::from([("/datum/a/proc/f".to_owned(), BTreeMap::from([("seen".to_owned(), 2)]))]),
-			owners: vec![None, Some(StaticOwner { proc: key("/datum/a/f", 1) })]
+			owners: vec![
+				None,
+				Some(StaticOwner {
+					proc: key("/datum/a/f", 1),
+					new: false
+				}),
+				Some(StaticOwner {
+					proc: key("/datum/a/f", 2),
+					new: true
+				}),
+			]
 		}),
 		shadowing_procs: vec![ShadowingProc {
 			global: "total".to_owned(),
 			proc: key("/datum/a/f", 1),
-			reads: vec![None, Some(0)]
+			reads: vec![None, Some(0)],
+			parsed: vec![ParsedRead {
+				first_line: 7,
+				last_line: 8,
+				of: ReadOf::Global
+			}]
 		}],
 		local_reads: vec![LocalReads {
 			proc: key("/datum/a/f", 1),
 			name: "seen".to_owned(),
 			reads: vec![Some(1), None],
-			parsed: Some(ParsedReads::Only(2)),
+			parsed: vec![
+				ParsedRead {
+					first_line: 4,
+					last_line: 5,
+					of: ReadOf::Local(2)
+				},
+				ParsedRead {
+					first_line: 5,
+					last_line: 5,
+					of: ReadOf::Global
+				},
+				ParsedRead {
+					first_line: 0,
+					last_line: 0,
+					of: ReadOf::Either
+				},
+			],
 			kept: vec![(0, 1)]
+		}],
+		source_globals: SourceGlobals {
+			names: vec!["seen".to_owned()],
+			shadowing_procs: vec![ShadowingProc {
+				global: "seen".to_owned(),
+				proc: key("/datum/a/f", 1),
+				reads: vec![Some(0)],
+				parsed: vec![]
+			}],
+			local_scopes: vec![ProcLocalScopes {
+				proc: key("/datum/a/f", 1),
+				files: vec!["code/a.dm".to_owned()],
+				declarations: vec![
+					LocalDeclaration {
+						name: "x".to_owned(),
+						block: 1,
+						statement: 1,
+						line: 10
+					},
+					LocalDeclaration {
+						name: "x".to_owned(),
+						block: 2,
+						statement: 3,
+						line: 13
+					},
+				],
+				blocks: vec![
+					LocalBlock {
+						parent: None,
+						first_statement: 0,
+						end_statement: 4
+					},
+					LocalBlock {
+						parent: Some(0),
+						first_statement: 1,
+						end_statement: 2
+					},
+					LocalBlock {
+						parent: Some(0),
+						first_statement: 3,
+						end_statement: 4
+					},
+				],
+				statements: vec![
+					LocalStatement {
+						block: 0,
+						file: Some(0),
+						first_line: 9,
+						last_line: 9
+					},
+					LocalStatement {
+						block: 1,
+						file: Some(0),
+						first_line: 10,
+						last_line: 11
+					},
+					LocalStatement {
+						block: 0,
+						file: Some(0),
+						first_line: 12,
+						last_line: 12
+					},
+					LocalStatement {
+						block: 2,
+						file: Some(0),
+						first_line: 13,
+						last_line: 14
+					},
+				]
+			}]
+		}
+	}
+}
+
+fn sample_built_statics() -> BuiltStatics {
+	BuiltStatics {
+		procs: vec![BuiltProcStatics {
+			proc: key("/datum/a/f", 1),
+			locals: vec![
+				BuiltStaticLocal {
+					name: "seen".to_owned(),
+					nth: 0,
+					constant: false
+				},
+				BuiltStaticLocal {
+					name: "limit".to_owned(),
+					nth: 0,
+					constant: true
+				},
+			],
+			reads: vec![BuiltLocalReads {
+				name: "seen".to_owned(),
+				reads: vec![Some(0), None],
+				parsed: vec![ParsedRead {
+					first_line: 4,
+					last_line: 5,
+					of: ReadOf::Local(0)
+				}]
+			}]
+		}],
+		names: vec![BuiltStaticName {
+			name: "seen".to_owned(),
+			slots: vec![
+				BuiltStaticSlot {
+					kind: BuiltStaticKind::Proc {
+						proc: key("/datum/a/f", 1),
+						nth: 0
+					},
+					constant: false,
+					computed: true,
+					literal: None
+				},
+				BuiltStaticSlot {
+					kind: BuiltStaticKind::Global,
+					constant: false,
+					computed: false,
+					literal: Some(BuiltStaticValue::Null)
+				},
+				BuiltStaticSlot {
+					kind: BuiltStaticKind::Type("/datum/a".to_owned()),
+					constant: true,
+					computed: false,
+					literal: Some(BuiltStaticValue::Number(1.0f32.to_bits()))
+				},
+				BuiltStaticSlot {
+					kind: BuiltStaticKind::Type("/datum/b".to_owned()),
+					constant: true,
+					computed: false,
+					literal: Some(BuiltStaticValue::String("hi".to_owned()))
+				},
+				BuiltStaticSlot {
+					kind: BuiltStaticKind::Type("/datum/c".to_owned()),
+					constant: true,
+					computed: false,
+					literal: Some(BuiltStaticValue::Path("/datum/a".to_owned()))
+				},
+				BuiltStaticSlot {
+					kind: BuiltStaticKind::Type("/datum/d".to_owned()),
+					constant: true,
+					computed: false,
+					literal: Some(BuiltStaticValue::Resource("icons/a.dmi".to_owned()))
+				},
+			],
+			inits: vec![BuiltStaticInit {
+				kind: BuiltStaticKind::Proc {
+					proc: key("/datum/a/f", 1),
+					nth: 0
+				},
+				code_hash: Some(0x1234_5678_9ABC_DEF0),
+				reads: vec![("seen".to_owned(), Some(0)), ("total".to_owned(), None)]
+			}]
 		}]
 	}
 }
@@ -239,11 +421,12 @@ fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
 }
 
 fn shape() -> u64 {
-	let sent = bincode::serialize(&sample()).expect("the sample serializes");
+	let sent = crate::framing::encode_payload(&sample()).expect("the sample serializes");
+	let built = crate::framing::encode_payload(&sample_built_statics()).expect("built statics serialize");
 	let instructions = Instruction::SHAPES
 		.iter()
 		.flat_map(|(name, operands)| format!("{}({});", name, operands.join(",")).into_bytes());
-	hash(sent.into_iter().chain(instructions))
+	hash(sent.into_iter().chain(built).chain(instructions))
 }
 
 #[test]
@@ -265,9 +448,14 @@ fn a_plan_of_another_shape_is_another_protocol_version() {
 
 #[test]
 fn the_sample_comes_back_as_it_went() {
-	let sent = bincode::serialize(&sample()).unwrap();
-	let read: HotReloadRequest = bincode::deserialize(&sent).unwrap();
-	assert_eq!(bincode::serialize(&read).unwrap(), sent);
-	assert_eq!(read.plan.reloads, sample().plan.reloads);
+	let sent = crate::framing::encode_payload(&sample()).unwrap();
+	let read: HotReloadRequest = crate::framing::decode_payload(&sent).unwrap();
+	assert_eq!(crate::framing::encode_payload(&read).unwrap(), sent);
+	let mut unwarned = sample().plan.reloads;
+	unwarned.iter_mut().for_each(|reload| reload.warnings.clear());
+	assert_eq!(read.plan.reloads, unwarned);
 	assert_eq!(read.len(), 16);
+	let built = crate::framing::encode_payload(&sample_built_statics()).unwrap();
+	let read_built: BuiltStatics = crate::framing::decode_payload(&built).unwrap();
+	assert_eq!(read_built, sample_built_statics());
 }

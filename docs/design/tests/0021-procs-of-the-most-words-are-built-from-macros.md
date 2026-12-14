@@ -1,21 +1,18 @@
 # Building maximum-size 65,535-word test procs from macros
 
-A BYOND proc can hold at most 65,535 bytecode words, and both the debugger and the reload compiler
-must handle a proc of exactly that size. The host worlds construct such procs from nested macros:
-`BIG1` is `big_count += 1;`, and each of `BIG4`, `BIG16`, `BIG64`, `BIG256`, `BIG1K`, and `BIG4K`
-expands to four copies of the preceding macro. A proc body consisting of
-`BIG4K BIG4K BIG4K BIG256 BIG256 BIG256 BIG16 BIG16 BIG16 BIG1 BIG1` compiles to 65,535 words.
+A BYOND proc holds at most 65,535 bytecode words, and the host worlds build procs of exactly that
+size from nested macros (`BIG_MAX` in the `auxtest` host, `BIG_PROC` in the hot reload host). In the
+`auxtest` host, `BIG_TWINS` defines both procs on one line so they share code (see
+[shared code entries for identical procs](0022-dreammaker-gives-procs-with-the-same-code-one-entry.md)).
 
-- In the `auxtest` host, `BIG_TWINS` defines two such procs, `auxtest_big_a` and `auxtest_big_b`, on
-  one line. Because line numbers are part of the bytecode, placing both on one line gives them
-  identical code (see
-  [shared code entries for identical procs](0022-dreammaker-gives-procs-with-the-same-code-one-entry.md)).
-- In the hot reload host, `BIG_PROC(name, param)` defines one such proc, and nothing in the host
-  uses it. The test that needs it adds a use during a reload so the other reloads do not parse the
-  proc.
+The macro sums are tuned to 65,535 words, so changing `BIG1` or the sums breaks the tests. A larger
+proc does not compile. Any other size fails `auxtest`'s exact-size check, and `hot_reload_test`'s
+line-move check gets its refusal ("cannot update a 65535-word proc whose local or parameter names
+differ") only at exactly 65,535 words.
 
-Changing `BIG1` or the macro sums changes the compiled size, and a proc one word larger does not
-compile.
+Nothing in the hot reload host uses `BIG_PROC`. The test that needs it adds a use during a reload so
+the other reloads do not parse a proc that large, and adding a use directly to the host slows every
+reload test.
 
 ## Applies to
 

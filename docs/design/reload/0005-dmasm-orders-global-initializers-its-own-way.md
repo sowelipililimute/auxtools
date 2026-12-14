@@ -1,47 +1,43 @@
 # How dmasm orders global and static initializers
 
 [The global init proc](0004-a-reboot-after-a-reload-runs-dmasms-global-init-proc.md) must run
-global and static variable initializers in an order where any variable, type, or proc an
-initializer reads is ready first. Because BYOND's own ordering is complicated, dmasm computes its
-own order from the source declarations rather than porting BYOND's algorithm or reading the build's
-order.
+initializers so that whatever an initializer reads is ready first. Because BYOND's ordering is
+complicated, dmasm computes its own order from source declarations rather than porting BYOND's
+algorithm or reading the build's order. The aim is an order that matches on checked codebases rather
+than an exact copy, so it may differ from a real build in cases not yet checked.
 
-The goal is a reasonable order that matches on checked codebases rather than an exact copy of
-BYOND, so dmasm's order may differ from a real build in cases not yet checked.
+Declarations in the block of one `var` line form a DreamMaker path tree where entries starting with
+the same path share a node (for example, `list/a`, `b`, and `list/c` under `var/global` are visited
+as `a`, `c`, `b`), whereas declarations on separate `var` lines stay in source order. Root variables
+declared with a leading `/` and a component after `var` in the same path entry (`/var/...` or inside
+a `/var/<component>` block such as `/var/global`) come before all other declarations, in path-tree
+order, while bare `/var` blocks stay in source order. Both come from `VarDeclaration::syntax` on
+SpacemanDMM's parsed object tree. Files are ordered outermost first by the chain of `#include` lines
+that first reaches them (each include resolves against the including file, then the `.dme`), with
+unreached files last in first-read order, except that without a project directory or when
+initializers are collected without proc statics every file stays in first-read order. Because
+SpacemanDMM's parsed tree drops include order, dmasm rereads `#include` lines to recover it.
 
-## Source ordering rules
+During the type-tree walk, an initializer runs in place when what it reads is ready and otherwise
+waits. Afterward, waiting absolute root variables run first, then the built-in types DreamMaker
+visits after user source (`LATE_TYPES`, `visited_late`), then passes over the rest. When a pass
+makes no progress, one final pass runs, and if that also makes no progress, the remaining
+initializers run in the order found, which settles any cycle.
 
-DreamMaker reads variables declared in the block of a single `var` line as a tree where entries
-starting with the same path share a node. For example, `list/a`, `b`, and `list/c` under
-`var/global` are visited as `a`, `c`, `b`, whereas declarations on separate `var` lines are visited
-in source order. dmasm builds its initializer order as follows:
+Three BYOND build predicates apply only to this walk:
 
-- **Include chains:** Each file's position is the chain of include lines that first reaches it,
-  from outermost to innermost. An include resolves against the including file first and then
-  against the `.dme`, which has an empty chain. Files with no located include come after all
-  others, in first-read order. Every file is placed in first-read order when the snapshot has no
-  project directory or when the order is built without proc statics (`initializers` with `procs`
-  set to `false`).
-- **`var` blocks:** Within a `var` block, each declaration is sorted by the line of the `var`, then
-  the first line of each tree node along the path to it, then its own line. Because the parsed tree
-  does not keep block structure, dmasm recovers it by rereading the source lines.
-- **Absolute root variables:** Root variables declared on a line starting with `/var/` come before
-  all other declarations, in path-tree order. This is also determined from the source line because
-  the parsed tree does not record the leading slash.
-
-## Dependency walk and late passes
-
-1. As the type tree is walked, each initializer runs in place if the procs, types, and values it
-   reads are ready, and otherwise waits.
-2. At the end of the walk, waiting initializers of absolute root variables get the first pass.
-3. Next come the built-in types visited after user source, in this order: `/sound`, `/icon`,
-   `/matrix`, `/database`, `/exception`, `/regex`, `/mutable_appearance`, `/dm_filter`,
-   `/generator`, and `/particles`.
-4. The remaining waiting entries then get passes.
-5. When a pass makes no progress, one final pass runs. If that pass also makes no progress, the
-   remaining initializers run in the order found, which settles any cycle.
+- From build 515.1643 (`visits_mutable_appearance_at_root`), `/mutable_appearance` is visited right
+  after `/image`. Earlier builds visit it with the late built-in types (`visited_late`).
+- From build 516.1648 (`defers_list_proc_initializers`), an initializer calling one of the list
+  procs (`LIST_PROCS`) on a variable whose declared type is a list, or on a variable with no
+  declared type, waits until the passes after the walk.
+- From build 516.1685 (`runs_scoped_reads_last`), an initializer that has to wait and reads
+  `/type::var`, where an ancestor of that type is never named in the source, waits for the final
+  pass (`scoped_late`).
 
 ## Applies to
 
-- `dmasm/reload/src/reload/global_init.rs`: `Walk`, `Walk::finish`, `Walk::absolute`,
-  `Walk::absolute_order`, `include_chains`, `var_blocks`, `LATE_TYPES`, `visited_late`
+- `dmasm/reload/src/reload/global_init.rs`: `Walk`, `Walk::finish`, `Walk::block_prefixes`,
+  `Walk::absolute_order`, `include_chains`, `LATE_TYPES`, `visited_late`, `LIST_PROCS`
+- `dmasm/compiler/src/target.rs`: `visits_mutable_appearance_at_root`, `runs_scoped_reads_last`,
+  `defers_list_proc_initializers`

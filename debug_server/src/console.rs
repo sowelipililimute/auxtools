@@ -17,6 +17,10 @@ pub enum Command<'a> {
 	#[cfg(feature = "test-commands")]
 	DeclaredReferences(&'a str),
 	#[cfg(feature = "test-commands")]
+	ProcEntry(&'a str),
+	#[cfg(feature = "test-commands")]
+	BoundsBlock(&'a str),
+	#[cfg(feature = "test-commands")]
 	NextSpawn(u64),
 	#[cfg(feature = "test-commands")]
 	InList {
@@ -72,6 +76,12 @@ const LOCALS_REFS_USAGE: &str = "locals-refs <proc>";
 
 #[cfg(feature = "test-commands")]
 const DECLARED_REFS_USAGE: &str = "declared-refs <type>";
+
+#[cfg(feature = "test-commands")]
+const PROC_ENTRY_USAGE: &str = "proc-entry <proc>";
+
+#[cfg(feature = "test-commands")]
+const BOUNDS_BLOCK_USAGE: &str = "bounds-block <type>";
 
 #[cfg(feature = "test-commands")]
 const FAIL_RELOAD_USAGE: &str = "fail-reload <append|change|copy>";
@@ -158,6 +168,22 @@ pub fn parse(command: &str) -> Result<Command<'_>, String> {
 			}
 		}
 		#[cfg(feature = "test-commands")]
+		"proc-entry" => {
+			at_most(&args, 1, PROC_ENTRY_USAGE)?;
+			match args.first() {
+				Some(proc) => Ok(Command::ProcEntry(proc)),
+				None => Err(format!("error: a proc is required\n\nUsage: {}\n", PROC_ENTRY_USAGE))
+			}
+		}
+		#[cfg(feature = "test-commands")]
+		"bounds-block" => {
+			at_most(&args, 1, BOUNDS_BLOCK_USAGE)?;
+			match args.first() {
+				Some(path) => Ok(Command::BoundsBlock(path)),
+				None => Err(format!("error: a type is required\n\nUsage: {}\n", BOUNDS_BLOCK_USAGE))
+			}
+		}
+		#[cfg(feature = "test-commands")]
 		"next-spawn" => {
 			at_most(&args, 1, NEXT_SPAWN_USAGE)?;
 			match args.first().map(|number| number.parse()) {
@@ -229,6 +255,10 @@ mod tests {
 		#[cfg(feature = "test-commands")]
 		assert_eq!(parse("declared-refs /datum/a"), Ok(Command::DeclaredReferences("/datum/a")));
 		#[cfg(feature = "test-commands")]
+		assert_eq!(parse("proc-entry /proc/leaf"), Ok(Command::ProcEntry("/proc/leaf")));
+		#[cfg(feature = "test-commands")]
+		assert_eq!(parse("bounds-block /obj/crate"), Ok(Command::BoundsBlock("/obj/crate")));
+		#[cfg(feature = "test-commands")]
 		assert_eq!(parse("next-spawn 16777217"), Ok(Command::NextSpawn(16777217)));
 		#[cfg(feature = "test-commands")]
 		assert_eq!(
@@ -239,7 +269,13 @@ mod tests {
 			})
 		);
 		#[cfg(not(feature = "test-commands"))]
-		assert!(parse("skin").is_err() && parse("script").is_err() && parse("help skin").is_err() && parse("fail-reload append").is_err());
+		assert!(
+			parse("skin").is_err()
+				&& parse("script").is_err()
+				&& parse("help skin").is_err()
+				&& parse("fail-reload append").is_err()
+				&& parse("bounds-block /obj/crate").is_err()
+		);
 	}
 
 	#[test]
@@ -275,6 +311,16 @@ mod tests {
 		assert_eq!(
 			parse("fail-reload").unwrap_err(),
 			"error: a step to fail is required: append, change, or copy\n\nUsage: fail-reload <append|change|copy>\n"
+		);
+		#[cfg(feature = "test-commands")]
+		assert_eq!(
+			parse("bounds-block").unwrap_err(),
+			"error: a type is required\n\nUsage: bounds-block <type>\n"
+		);
+		#[cfg(feature = "test-commands")]
+		assert_eq!(
+			parse("bounds-block /obj/a /obj/b").unwrap_err(),
+			"error: unexpected argument '/obj/b'\n\nUsage: bounds-block <type>\n"
 		);
 	}
 }

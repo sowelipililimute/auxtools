@@ -1,24 +1,19 @@
 # Linux BYOND overruns its stack and clobbers saved registers
 
-On Linux, BYOND's `call_proc_by_id` omits `PushCacheKey` from its stack count. Code such as
-`L[k] ||= f(args.Copy())` then overruns a buffer in BYOND's own frame and clobbers the saved `ebx`,
-`esi`, `edi`, and `ebp` registers, causing BYOND to lose its caller's registers. This alone crashes
-DreamDaemon without auxtools. On Windows, BYOND checks its stack after the proc and terminates the
-world itself with exception `c0000409`.
+On Linux, BYOND's `call_proc_by_id` can overrun its stack and clobber saved registers, crashing
+DreamDaemon even without auxtools (see
+[how the `call_proc_by_id` detour calls BYOND's original](../auxtools/0003-how-the-call-proc-by-id-detour-calls-byonds-original.md)
+for the cause and how auxtools saves the registers).
 
-On Linux, auxtools saves those registers around the call: `call_keeping_registers` in `hooks.cpp`
-calls BYOND's original `call_proc_by_id`, and `call_proc_by_id_entry` in `hooks.rs` does the same
-in the instruction-hook path.
+The debug host reproduces this overrun: `overrun()` calls `/datum/overrun/proc/calls`, which calls
+`stored()`, where `src.items["b"] ||= overrun_args((args.Copy() + null), ...)` triggers it. Do not
+simplify `stored()` or `calls`, because a simpler form can stop overrunning and let the check pass
+without checking anything.
 
-The debug test host reproduces the overrun: `overrun()` calls `/datum/overrun/proc/calls`, which
-calls `stored()`, where `src.items["b"] ||= overrun_args((args.Copy() + null), ...)` overruns.
-`debug_test` evaluates `overrun()` and expects 7 with the world still running. This check runs only
-on Unix, because on Windows BYOND terminates the world itself. Avoid simplifying `stored()`, as
-doing so can stop it from reproducing the overrun and let the test pass without checking anything.
+The check runs only on Unix, because on Windows BYOND checks its stack after the proc and terminates
+the world itself with exception `c0000409`.
 
 ## Applies to
 
-- `auxtools/src/hooks.cpp`: `call_keeping_registers`, `call_original`
-- `auxtools/src/hooks.rs`: `call_proc_by_id_entry`
 - `tests/debug_test_host/debug_test_host.dm`: `/datum/overrun`, `overrun`
 - `tests/debug_test/src/main.rs`: `overrun()` check

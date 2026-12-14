@@ -23,6 +23,10 @@ impl Server {
 		}
 	}
 
+	pub const fn passes_on_output(self) -> bool {
+		!cfg!(windows) || matches!(self, Self::DreamDaemon)
+	}
+
 	pub const fn default_for_platform() -> Self {
 		Self::DreamDaemon
 	}

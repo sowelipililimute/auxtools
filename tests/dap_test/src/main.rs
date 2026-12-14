@@ -12,6 +12,10 @@ pub fn ok(what: &str) {
 	println!("ok: {}", what);
 }
 
+pub fn without_macros(error: &str, name: &str) -> String {
+	format!("{error}. If {name} is a #define macro, it is available only after auxtools has read the project source")
+}
+
 const GROUPS: &[(&str, fn())] = &[
 	("basics", groups::basics::run),
 	("breakpoints", groups::breakpoints::run),

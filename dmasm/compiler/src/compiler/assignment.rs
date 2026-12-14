@@ -1,12 +1,15 @@
 use dreammaker::ast::{AssignOp, Expression, Follow, PropertyAccessKind};
 
 use crate::{
-    compiler::{is_writable, CompileError, Compiler, EvalKind},
-    operands::{DMString, Label, Variable},
+    compiler::{CompileError, Compiler, EvalKind},
+    operands::{Label, Variable},
     Instruction,
 };
 
 fn peek_is_conditional(expr: &Expression) -> bool {
+    if super::statements::safe_place(expr).is_some() || super::unary::is_deref_unary_safe(expr) {
+        return true;
+    }
     match expr {
         Expression::Base { term: _, follow } => {
             for follow in follow {
@@ -55,11 +58,12 @@ fn emit_conditional(
     compiler.safe_place = compiler.debugger;
     let var = match compiler.emit_inner_expr(lhs)? {
         EvalKind::Field(builder, field) => {
+            let field = compiler.refuse_constant(field)?;
             let holder = builder.get();
             compiler.emit_ins(Instruction::GetVar(holder));
             compiler.emit_ins(Instruction::SetVar(Variable::Cache));
 
-            Variable::Field(DMString(field.into()))
+            field.var()
         }
 
         EvalKind::ListRef => {
@@ -205,6 +209,12 @@ fn emit_assignment(
             _ => break,
         }
     }
+    if op == AssignOp::AssignInto
+        && peek_is_conditional(&lhs)
+        && super::statements::emit_safe_assign_into(compiler, &lhs, &rhs, true)?
+    {
+        return Ok(EvalKind::Stack);
+    }
     if peek_is_conditional(&lhs) && !matches!(op, AssignOp::AndAssign | AssignOp::OrAssign) {
         use super::statements::SafeWrite;
         let to_field = move |var: Variable| {
@@ -248,9 +258,14 @@ fn emit_assignment(
         }
     }
     if peek_is_conditional(&lhs) {
+        if super::unary::is_deref_unary_safe(&lhs) {
+            return Err(CompileError::UnsupportedStatement(ASSIGN_DEREF_UNARY_SAFE));
+        }
         return emit_conditional(compiler, op, lhs, rhs);
     }
     super::statements::warn_pointer_index(compiler, &lhs);
+    super::statements::warn_dereferenced_proc_call(compiler, &lhs);
+    super::statements::warn_type_scope_write(compiler, &lhs);
 
     if let Some(kind) = emit_value_assignment(compiler, op, &lhs, &rhs)? {
         return Ok(kind);
@@ -258,9 +273,9 @@ fn emit_assignment(
 
     let rhs = compiler.emit_expr(rhs)?;
     compiler.emit_move_to_stack(rhs)?;
-    let var = match compiler.emit_place(op, lhs)? {
-        EvalKind::Var(var) if is_writable(&var) => var,
-        EvalKind::Field(builder, field) => builder.get_field(DMString(field.into())),
+    let var = match compiler.emit_place(op, lhs)?.kind {
+        EvalKind::Var(var) if compiler.is_writable(&var) => var,
+        EvalKind::Field(builder, field) => compiler.written_field(builder, field)?,
         EvalKind::ListRef => {
             compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
             compiler.emit_ins(Instruction::SetVar(Variable::Cache));
@@ -268,6 +283,7 @@ fn emit_assignment(
         }
         _ => return Err(CompileError::ExpectedLValue),
     };
+    super::unary::warn_deref_update_receiver(compiler, &var);
     compiler.emit_ins(Instruction::AssignInto(var));
     compiler.emit_ins(Instruction::PushEval);
     Ok(EvalKind::Stack)
@@ -288,37 +304,32 @@ fn emit_value_assignment(
     let store = |compiler: &mut Compiler<'_>| -> Result<(), CompileError> {
         if list {
             compiler.emit_ins(Instruction::PushTop);
-            let kind = compiler.emit_place(op, lhs.clone())?;
+            let kind = compiler.emit_place(op, lhs.clone())?.kind;
             if kind != EvalKind::ListRef {
                 return Err(CompileError::ExpectedLValue);
             }
             compiler.emit_ins(Instruction::ListSet);
             return Ok(());
         }
-        let start = compiler.nodes.len();
-        let var = match compiler.emit_place(op, lhs.clone())? {
-            EvalKind::Var(var) if is_writable(&var) => var,
-            EvalKind::Field(builder, field) => builder.get_field(DMString(field.into())),
+        let keeps_value = compiler.speculate(|compiler, _| {
+            compiler
+                .emit_place(op, lhs.clone())
+                .map(|place| place.computed || place.kind == EvalKind::ListRef)
+        })?;
+        if keeps_value {
+            compiler.emit_ins(Instruction::PushTop);
+        }
+        let place = compiler.emit_place(op, lhs.clone())?;
+        let var = match place.kind {
+            EvalKind::Var(var) if compiler.is_writable(&var) => var,
+            EvalKind::Field(builder, field) => compiler.written_field(builder, field)?,
             EvalKind::ListRef => {
-                compiler
-                    .nodes
-                    .insert(start, crate::Node::Instruction(Instruction::PushTop, ()));
                 compiler.emit_ins(Instruction::ListSet);
                 return Ok(());
             }
             _ => return Err(CompileError::ExpectedLValue),
         };
-        let computed = matches!(var, Variable::PtrDeref(_))
-            || compiler.nodes[start..].iter().any(|n| {
-                matches!(
-                    n,
-                    crate::Node::Instruction(Instruction::SetVar(Variable::Cache), _)
-                )
-            });
-        if computed {
-            compiler
-                .nodes
-                .insert(start, crate::Node::Instruction(Instruction::PushTop, ()));
+        if place.computed {
             compiler.emit_ins(Instruction::SetVar(var));
         } else {
             compiler.emit_ins(Instruction::SetVarExpr(var));
@@ -333,19 +344,27 @@ fn emit_value_assignment(
         }
         AssignOp::AndAssign | AssignOp::OrAssign => {
             let end = compiler.new_label();
-            let (var, cached) = match compiler.emit_place(op, lhs.clone())? {
+            let (var, cached) = match compiler.emit_place(op, lhs.clone())?.kind {
                 EvalKind::ListRef => {
                     compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
                     compiler.emit_ins(Instruction::SetVar(Variable::Cache));
                     (Variable::CacheIndex, true)
                 }
-                EvalKind::Field(builder, field) => {
-                    (builder.get_field(DMString(field.into())), true)
+                EvalKind::Field(builder, field) => (compiler.written_field(builder, field)?, true),
+                EvalKind::Var(var) if compiler.is_writable(&var) => {
+                    let held = super::follow::holds_scoped_static(compiler, lhs)
+                        || matches!(var, Variable::SetCache(..))
+                            && super::unary::is_dereference(&var);
+                    (var, held)
                 }
-                EvalKind::Var(var) if is_writable(&var) => (var, false),
                 _ => return Err(CompileError::ExpectedLValue),
             };
+            super::unary::warn_deref_update_receiver(compiler, &var);
+            let before = compiler.cache.clone();
             compiler.emit_ins(Instruction::GetVar(var.clone()));
+            if super::unary::is_dereference(&var) {
+                compiler.cache = before;
+            }
             compiler.emit_ins(if op == AssignOp::OrAssign {
                 Instruction::JmpOr(Label::Named(end.clone()))
             } else {
@@ -378,16 +397,17 @@ fn emit_value_assignment(
         | AssignOp::RShiftAssign => {
             let kind = compiler.emit_expr(rhs.clone())?;
             compiler.emit_move_to_stack(kind)?;
-            let var = match compiler.emit_place(op, lhs.clone())? {
+            let var = match compiler.emit_place(op, lhs.clone())?.kind {
                 EvalKind::ListRef => {
                     compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
                     compiler.emit_ins(Instruction::SetVar(Variable::Cache));
                     Variable::CacheIndex
                 }
-                EvalKind::Field(builder, field) => builder.get_field(DMString(field.into())),
-                EvalKind::Var(var) if is_writable(&var) => var,
+                EvalKind::Field(builder, field) => compiler.written_field(builder, field)?,
+                EvalKind::Var(var) if compiler.is_writable(&var) => var,
                 _ => return Err(CompileError::ExpectedLValue),
             };
+            super::unary::warn_deref_update_receiver(compiler, &var);
             compiler.emit_ins(super::statements::aug_instruction(op, var));
             compiler.emit_ins(Instruction::PushEval);
         }
@@ -395,3 +415,5 @@ fn emit_value_assignment(
     }
     Ok(Some(EvalKind::Stack))
 }
+
+const ASSIGN_DEREF_UNARY_SAFE: &str = "value-used assignment to a dereferenced unary expression over a safe chain (such as `(*-a?.v = 2)` or `(*-a?.v ||= 2)`): before 516.1668 DreamMaker drops the operator and `null` test (or refuses `||=`), and from 516.1668 it dereferences the negated or inverted result through `cache_key`";

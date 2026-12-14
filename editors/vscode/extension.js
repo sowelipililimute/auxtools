@@ -10,6 +10,7 @@ const { UnsavedFiles } = require("./unsaved");
 const buildFlags = require("./buildflags");
 const langclient = require("./langclient");
 const { confined } = require("./report");
+const { logFailure } = require("./requests");
 
 const DEBUG_TYPE = "auxtools";
 
@@ -209,7 +210,7 @@ class ConfigurationProvider {
 
 	resolveDebugConfigurationWithSubstitutedVariables(folder, config) {
 		if (Array.isArray(config.defines)) {
-			config.defines = config.defines.flatMap((define) => (/^\s*-D/.test(define) ? buildFlags.defines(define) : define.trim() ? [define] : []));
+			config.defines = config.defines.flatMap((define) => (/^\s*-D/.test(define) ? buildFlags.cliDefines(define) : define.trim() ? [define] : []));
 		}
 		return config;
 	}
@@ -249,7 +250,7 @@ async function debugInDreamDaemon() {
 	await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(dmb), launchConfiguration(dmb.fsPath));
 }
 
-async function followBuildFlags(context) {
+async function followBuildFlags(context, log) {
 	const flags = await buildFlags.api(vscode);
 	if (!flags) {
 		return;
@@ -265,18 +266,21 @@ async function followBuildFlags(context) {
 		flags.onDidChangeFlags(() => {
 			for (const session of sessions) {
 				if (flags.buildsWithFlags(session.configuration.preLaunchTask)) {
-					session.customRequest("auxtoolsBuildFlags", { flags: flags.current() }).then(undefined, () => {});
+					session
+						.customRequest("auxtoolsBuildFlags", { flags: flags.current() })
+						.then(undefined, logFailure(log, sessions, session, `Could not send build flags to "${session.name}"`));
 				}
 			}
 		})
 	);
 }
 
-function trackUnsavedFiles(context) {
+function trackUnsavedFiles(context, log) {
 	const unsaved = new UnsavedFiles();
 	const sessions = new Set();
 	const tell = (session, message) => {
-		session.customRequest("auxtoolsUnsaved", message).then(undefined, () => {});
+		const failed = `Could not notify "${session.name}" that ${message.path} is ${message.unsaved ? "unsaved" : "saved"}`;
+		session.customRequest("auxtoolsUnsaved", message).then(undefined, logFailure(log, sessions, session, failed));
 	};
 	const update = (document) => {
 		const message = unsaved.changed(document);
@@ -384,6 +388,14 @@ class Profiles {
 			vscode.window.showErrorMessage(`Could not load profile: ${e.message}`);
 		}
 	}
+
+	ended(event) {
+		if (!this.running.delete(event.session.id)) {
+			return;
+		}
+		this.show();
+		vscode.window.showWarningMessage(`Profiling stopped because ${event.body.reason}. The profile was discarded.`);
+	}
 }
 
 function showProfile(session, report) {
@@ -468,17 +480,17 @@ function rebootOnly(problem) {
 
 const STATES = {
 	reading: { text: "$(sync~spin) Reading source", tooltip: "Reading source for hot reload." },
-	active: { text: "$(check) Hot reload", tooltip: "Save files to reload supported changes." },
+	active: { text: "$(check) Hot reload", tooltip: "Save files to reload changes." },
 	reloading: { text: "$(sync~spin) Reloading", tooltip: "Applying saved changes." },
 	reloaded: { text: "$(check) Hot reload", tooltip: "Last reload: " },
 	refused: {
 		text: "$(warning) Rebuild needed",
-		tooltip: "Open the Problems panel to see which edits require a rebuild. Rebuild and restart to apply them.",
+		tooltip: "Rebuild and restart to apply the edits listed in the Problems panel.",
 		background: "statusBarItem.warningBackground",
 	},
 	held: {
 		text: "$(debug-restart) Reboot needed",
-		tooltip: "Open the Problems panel to see which edits require a reboot. Reboot to apply them.",
+		tooltip: "Open the Problems panel to see which edits require a reboot.",
 		background: "statusBarItem.warningBackground",
 	},
 	failed: { text: "$(error) Hot reload failed", tooltip: "Last hot reload failed: ", background: "statusBarItem.errorBackground" },
@@ -604,9 +616,21 @@ async function outdated(event) {
 		return;
 	}
 	const named = files.slice(0, 3).join(", ") + (files.length > 3 ? `, and ${files.length - 3} more` : "");
-	const message = `Files changed since the last build: ${named}. Rebuild and restart to include any missing edits.`;
+	const message = `Files changed since the last build: ${named}. Rebuild and restart.`;
 	if ((await vscode.window.showWarningMessage(message, "Restart")) === "Restart") {
 		await vscode.commands.executeCommand("workbench.action.debug.restart");
+	}
+}
+
+async function unavailable(event) {
+	const { reason, detached } = event.body;
+	if (detached) {
+		vscode.window.showErrorMessage(`Debugger initialization failed: ${reason}. The world is running without debugging, and the debug session has detached.`);
+		return;
+	}
+	const message = `Debugger initialization failed: ${reason}. The world is running without debugging or hot reload.`;
+	if ((await vscode.window.showErrorMessage(message, "Stop")) === "Stop") {
+		await vscode.debug.stopDebugging(event.session);
 	}
 }
 
@@ -617,7 +641,7 @@ async function worldMenu(status, profiles) {
 	}
 	const items = [
 		{ label: "$(person-add) Join with DreamSeeker", run: () => join(session) },
-		{ label: "$(person-add) Join with DreamSeeker as a New Guest", detail: "Assign a random key to the next guest login", run: () => joinAs(session) },
+		{ label: "$(person-add) Join with DreamSeeker as a New Guest", run: () => joinAs(session) },
 		{ label: "$(plug) Reconnect Clients", run: () => reconnectClients(session) },
 		{ label: "$(debug-restart) Restart", detail: "Run preLaunchTask, then restart the world", run: () => vscode.commands.executeCommand("workbench.action.debug.restart") },
 		{ label: "$(refresh) Reboot World", run: () => reboot() },
@@ -667,8 +691,11 @@ function activate(context) {
 	const provider = new ConfigurationProvider(context);
 	const status = new ReloadStatus(context);
 	const profiles = new Profiles(context);
-	trackUnsavedFiles(context);
-	followBuildFlags(context);
+	const output = vscode.window.createOutputChannel("auxtools", { log: true });
+	context.subscriptions.push(output);
+	const log = (line) => output.error(line);
+	trackUnsavedFiles(context, log);
+	followBuildFlags(context, log);
 	exposeLauncher(context);
 	context.subscriptions.push(
 		vscode.debug.registerDebugAdapterDescriptorFactory(DEBUG_TYPE, new AdapterFactory(context)),
@@ -698,6 +725,10 @@ function activate(context) {
 				status.changed(event);
 			} else if (event.session.type === DEBUG_TYPE && event.event === "auxtoolsOutdated") {
 				outdated(event);
+			} else if (event.session.type === DEBUG_TYPE && event.event === "auxtoolsProfileEnded") {
+				profiles.ended(event);
+			} else if (event.session.type === DEBUG_TYPE && event.event === "auxtoolsUnavailable") {
+				unavailable(event);
 			}
 		}),
 		vscode.commands.registerCommand("auxtools.pickWorld", () => pickWorld(context)),

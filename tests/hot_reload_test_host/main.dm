@@ -195,7 +195,11 @@ var/hr_tally = 100
 /proc/tallies()
 	var/datum/tallied/T = new
 	T.bump()
-	return "[("hr_tally" in T.vars) ? T.vars["hr_tally"] : "none"] [global.hr_tally]"
+	return "[T.vars.Find("hr_tally") ? T.vars["hr_tally"] : "none"] [global.hr_tally]"
+
+/proc/tally_listed_by_in()
+	var/datum/tallied/T = new
+	return ("hr_tally" in T.vars)
 
 /proc/hr_asked()
 	return "global"

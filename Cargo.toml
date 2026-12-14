@@ -1,7 +1,7 @@
 [workspace]
 members = ["auxtools", "auxtools-impl", "auxtools-protocol", "auxtools-dm", "debug_server", "dmasm", "dmasm/bytecode", "dmasm/compiler", "dmasm/reload", "instruction_hooking", "tests/auxtest", "tests/dap_test", "tests/debug_test", "tests/hot_reload_test", "tests/launcher_test", "tests/support", "tests/test_runner", "tools/debug_client", "auxtools-cli"]
 default-members = ["auxtools-cli"]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 authors = ["Sophie Wallace <sophie@wiox.me>", "Lucy <lucy@absolucy.moe>"]
@@ -9,15 +9,15 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/auxtools/auxtools"
 rust-version = "1.95"
-version = "4.0.1-dev"
+version = "4.1.6-dev"
 
 [workspace.dependencies]
-lazy_static = "1"
 retour = { version = "=0.4.0-alpha.4", default-features = false }
 dmasm = { path = "dmasm", features = ["serde"] }
-dreammaker = { git = "https://github.com/auxtools/SpacemanDMM", branch = "master" }
-dap-types = { git = "https://github.com/auxtools/SpacemanDMM", branch = "master" }
-byond-scan = { git = "https://github.com/Absolucy/byond-scan", rev = "362cbe051c27aaa6d9a06f0aaa245db8c35ebd00" }
+dreammaker = { git = "https://github.com/auxtools/SpacemanDMM", branch = "auxtools-integration" }
+dap-types = { git = "https://github.com/auxtools/SpacemanDMM", branch = "auxtools-integration" }
+interprocess = "=2.4.7"
+byond-scan = "0.2"
 
 [workspace.lints.rust]
 static_mut_refs = "allow"
@@ -31,6 +31,7 @@ suspicious = { level = "warn", priority = -1 }
 missing_const_for_fn = "warn"
 missing_safety_doc = "allow"
 missing_transmute_annotations = "allow"
+tabs_in_doc_comments = "allow"
 type_complexity = "allow"
 
 [profile.release]

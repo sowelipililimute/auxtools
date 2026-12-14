@@ -75,8 +75,8 @@ pub fn runtimes(pid: u64, dir: &Path) {
 	let printed = run(pid, &["log", "--since", &since, "--json"], 0);
 	let entry: serde_json::Value = serde_json::from_str(printed.lines().find(|line| line.contains("\"runtime\"")).unwrap()).unwrap();
 	assert_eq!(
-		(&entry["kind"], &entry["caught"], &entry["proc"]),
-		(&"runtime".into(), &false.into(), &"/fail".into()),
+		(&entry["kind"], &entry["caught"], &entry["proc"], &entry["spawn"]),
+		(&"runtime".into(), &false.into(), &"/fail".into(), &serde_json::Value::Null),
 		"{}",
 		entry
 	);

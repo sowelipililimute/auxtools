@@ -1,152 +1,309 @@
-use std::iter::FromIterator;
+use std::num::NonZeroU32;
 
-use crate::*;
+use crate::{
+	raw_types::{
+		funcs, lists,
+		values::{Value as RawValue, ValueData, ValueTag}
+	},
+	Byond, DMResult, Error, ErrorKind, IntoValue, Value
+};
 
-/// A handle to a DM list, holding one BYOND reference.
+/// A 1-based position in a DM list.
 ///
-/// Not `Send`. `List::from_value` and `Value::as_list` accept any value that
-/// BYOND's `islist()` accepts, including `/alist` on BYOND 516 and later, and
-/// return `Err` for everything else.
+/// Positions start at 1, as in DM, so `ListIndex` cannot be 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListIndex(NonZeroU32);
+
+impl ListIndex {
+	/// Returns the position `index`, or `None` for 0.
+	pub const fn new(index: u32) -> Option<Self> {
+		match NonZeroU32::new(index) {
+			Some(index) => Some(Self(index)),
+			None => None
+		}
+	}
+
+	/// Returns the 1-based position.
+	pub const fn get(self) -> u32 {
+		self.0.get()
+	}
+}
+
+impl From<NonZeroU32> for ListIndex {
+	fn from(index: NonZeroU32) -> Self {
+		Self(index)
+	}
+}
+
+/// A DM list that holds one BYOND reference.
 ///
-/// `get` and `set` follow DM's `L[x]` indexing rules: numbers are 1-based
-/// positions and other values are associative keys, except in an `/alist` where
-/// numbers are keys as well. `get` and `set` return `Err` if BYOND raises a
-/// runtime error, while `append`, `remove`, `len`, and `is_list` panic instead.
+/// Like [`Value`], a `List` exists only on BYOND's thread and is neither `Send`
+/// nor `Sync`. Create one with [`Byond::new_list`], or convert a value with
+/// [`Value::as_list`], which accepts anything DM's `islist()` accepts
+/// (including `/alist`). `Value::from` converts a `List` back into a [`Value`].
+///
+/// Positional and associative access use separate methods: [`List::get`] and
+/// [`List::set`] take a 1-based [`ListIndex`], while [`List::get_key`] and
+/// [`List::set_key`] take a key. [`List::iter`] yields entries in order.
+///
+/// # Examples
+///
+/// ```no_run
+/// use auxtools::*;
+///
+/// fn sum(values: &List) -> DMResult<f32> {
+/// 	let mut total = 0.0;
+/// 	for value in values.iter() {
+/// 		total += value.as_number()?;
+/// 	}
+/// 	values.append(total)?;
+/// 	Ok(total)
+/// }
+/// ```
 pub struct List {
 	value: Value
 }
 
 impl List {
-	pub fn from_value(val: &Value) -> DMResult<Self> {
-		if !Self::is_list(val) {
-			return Err(runtime!("cannot create List from a non-list value"));
+	/// Converts `value` into a `List` if DM's `islist()` accepts it.
+	///
+	/// The returned `List` holds its own BYOND reference.
+	///
+	/// # Errors
+	///
+	/// Returns [`ErrorKind::Type`] if DM's `islist()` rejects `value`.
+	pub fn from_value(value: &Value) -> DMResult<Self> {
+		if !Self::is_list(value) {
+			return Err(Error::new(ErrorKind::Type, format!("expected a list, got {}", value)));
 		}
 
-		Ok(Self { value: val.clone() })
+		Ok(Self { value: value.clone() })
 	}
 
-	pub fn new() -> Self {
-		Self::default()
-	}
-
-	/// Creates a new DM list of `len` elements, each initialized to `null`.
-	///
-	/// # Panics
-	///
-	/// Panics if BYOND fails to allocate the list.
-	pub fn with_size(len: u32) -> Self {
-		let mut id: raw_types::lists::ListId = raw_types::lists::ListId(0);
-		unsafe {
-			assert_eq!(raw_types::funcs::create_list(&mut id, len), 1);
+	pub(crate) fn create(_: Byond, len: u32) -> DMResult<Self> {
+		let mut id = lists::ListId(0);
+		if unsafe { funcs::create_list(&mut id, len) } != 1 {
+			return Err(Error::new(ErrorKind::Other, format!("BYOND could not make a list of {} entries", len)));
 		}
-
-		let raw = raw_types::values::Value {
-			tag: raw_types::values::ValueTag::List,
-			data: raw_types::values::ValueData { id: id.0 }
+		let raw = RawValue {
+			tag: ValueTag::List,
+			data: ValueData { id: id.0 }
 		};
-		Self {
+		Ok(Self {
 			value: unsafe { Value::from_raw_owned(raw) }
-		}
+		})
 	}
 
-	pub fn get<I: Into<Value>>(&self, index: I) -> runtime::DMResult {
-		let index = index.into();
+	/// Returns a [`Byond`] token, since a `List` exists only on BYOND's thread.
+	pub const fn byond(&self) -> Byond {
+		self.value.byond()
+	}
 
-		let mut value = raw_types::values::Value {
-			tag: raw_types::values::ValueTag::Null,
-			data: raw_types::values::ValueData { id: 0 }
+	pub(crate) fn read(&self, index: &Value) -> DMResult {
+		let mut out = RawValue {
+			tag: ValueTag::Null,
+			data: ValueData { id: 0 }
 		};
-
 		unsafe {
-			if raw_types::funcs::get_assoc_element(&mut value, self.value.raw, index.raw) == 1 {
-				return Ok(Value::from_raw_owned(value));
+			if funcs::get_assoc_element(&mut out, self.value.raw, index.raw) == 1 {
+				return Ok(Value::from_raw_owned(out));
 			}
-
-			Err(runtime!("could not read list entry (invalid list, index, or key)"))
 		}
+		Err(Error::new(ErrorKind::Other, format!("could not read entry {} of the list", index)))
 	}
 
-	pub fn set<K: Into<Value>, V: Into<Value>>(&self, index: K, value: V) -> Result<(), runtime::Runtime> {
-		let index = index.into();
-		let value = value.into();
-
-		unsafe {
-			if raw_types::funcs::set_assoc_element(self.value.raw, index.raw, value.raw) == 1 {
-				return Ok(());
-			}
-
-			Err(runtime!("could not write list entry (invalid list, index, or key)"))
+	pub(crate) fn write(&self, index: &Value, value: impl IntoValue) -> DMResult<()> {
+		let value = value.into_value(self.byond())?;
+		if unsafe { funcs::set_assoc_element(self.value.raw, index.raw, value.raw) } == 1 {
+			return Ok(());
 		}
+		Err(Error::new(ErrorKind::Other, format!("could not write entry {} of the list", index)))
 	}
 
-	pub fn append<V: Into<Value>>(&self, value: V) {
-		let value = value.into();
-
-		unsafe {
-			assert_eq!(raw_types::funcs::append_to_list(self.value.raw, value.raw), 1);
+	fn positions(&self) -> DMResult<()> {
+		if self.is_alist() {
+			return Err(Error::new(ErrorKind::Type, "an alist has keys, not positions: use get_key or set_key"));
 		}
+		Ok(())
 	}
 
-	pub fn remove<V: Into<Value>>(&self, value: V) {
-		let value = value.into();
-
-		unsafe {
-			assert_eq!(raw_types::funcs::remove_from_list(self.value.raw, value.raw), 1);
+	fn key(&self, key: impl IntoValue) -> DMResult {
+		let key = key.into_value(self.byond())?;
+		if key.raw.tag == ValueTag::Number && !self.is_alist() {
+			return Err(Error::new(
+				ErrorKind::Type,
+				format!(
+					"a number reads a position of a list, not a key: use get or set with ListIndex for {}",
+					key
+				)
+			));
 		}
+		Ok(key)
 	}
 
+	/// Returns the entry at the 1-based position `index`.
+	///
+	/// For an entry with an associated value, this returns its key, matching
+	/// `L[index]` in DM.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `index` is past the end of the list, or
+	/// [`ErrorKind::Type`] if this list is an `/alist` (which has no positional
+	/// entries).
+	pub fn get(&self, index: ListIndex) -> DMResult {
+		self.positions()?;
+		self.read(&self.byond().number(index.get() as f32))
+	}
+
+	/// Sets the entry at the 1-based position `index` to `value`.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `index` is past the end of the list, or
+	/// [`ErrorKind::Type`] if this list is an `/alist` (which has no positional
+	/// entries).
+	pub fn set(&self, index: ListIndex, value: impl IntoValue) -> DMResult<()> {
+		self.positions()?;
+		self.write(&self.byond().number(index.get() as f32), value)
+	}
+
+	/// Returns the value associated with `key`, matching `L[key]` in DM.
+	///
+	/// Returns `null` if `key` is not present.
+	///
+	/// # Errors
+	///
+	/// Returns [`ErrorKind::Type`] if `key` is a number and this list is not an
+	/// `/alist` (use [`List::get`] for numeric positions), or an error if BYOND
+	/// raises a runtime error.
+	pub fn get_key(&self, key: impl IntoValue) -> DMResult {
+		let key = self.key(key)?;
+		self.read(&key)
+	}
+
+	/// Associates `value` with `key`, matching `L[key] = value` in DM.
+	///
+	/// Appends `key` to the list if it is not already present.
+	///
+	/// # Errors
+	///
+	/// Returns [`ErrorKind::Type`] if `key` is a number and this list is not an
+	/// `/alist` (use [`List::set`] for numeric positions), or an error if BYOND
+	/// raises a runtime error.
+	pub fn set_key(&self, key: impl IntoValue, value: impl IntoValue) -> DMResult<()> {
+		let key = self.key(key)?;
+		self.write(&key, value)
+	}
+
+	/// Appends `value` to the end of the list.
+	///
+	/// # Errors
+	///
+	/// Returns an error if converting `value` fails or if BYOND raises a
+	/// runtime error.
+	pub fn append(&self, value: impl IntoValue) -> DMResult<()> {
+		let value = value.into_value(self.byond())?;
+		if unsafe { funcs::append_to_list(self.value.raw, value.raw) } != 1 {
+			return Err(Error::new(ErrorKind::Other, format!("could not append {} to the list", value)));
+		}
+		Ok(())
+	}
+
+	/// Removes the first entry equal to `value`, if present.
+	///
+	/// # Errors
+	///
+	/// Returns an error if converting `value` fails or if BYOND raises a
+	/// runtime error.
+	pub fn remove(&self, value: impl IntoValue) -> DMResult<()> {
+		let value = value.into_value(self.byond())?;
+		if unsafe { funcs::remove_from_list(self.value.raw, value.raw) } != 1 {
+			return Err(Error::new(ErrorKind::Other, format!("could not remove {} from the list", value)));
+		}
+		Ok(())
+	}
+
+	/// Returns the number of entries in the list, matching DM's `length()`.
+	///
+	/// An entry with an associated value counts once. Returns 0 if BYOND cannot
+	/// read the length.
 	pub fn len(&self) -> u32 {
 		let mut length: u32 = 0;
-		unsafe {
-			assert_eq!(raw_types::funcs::get_length(&mut length, self.value.raw), 1);
+		if unsafe { funcs::get_length(&mut length, self.value.raw) } != 1 {
+			return 0;
 		}
 		length
 	}
 
+	/// Returns `true` if the list has no entries.
 	pub fn is_empty(&self) -> bool {
 		self.len() == 0
 	}
 
-	pub fn is_alist(&self) -> bool {
-		self.value.raw.tag == raw_types::values::ValueTag::Alist
+	/// Returns an iterator over the list's entries in order, matching
+	/// `for (var/x in L)` in DM.
+	///
+	/// For an `/alist`, the yielded entries are its keys, and the list is never
+	/// read by position. If its pairs cannot be read (see `alist_pairs`), the
+	/// iterator yields nothing.
+	pub fn iter(&self) -> ListIter {
+		ListIter {
+			alist: self.is_alist().then(|| self.alist_pairs().unwrap_or_default().into_iter()),
+			list: List { value: self.value.clone() },
+			next: 1
+		}
 	}
 
-	/// Returns all `(key, value)` pairs of an `/alist` in the same order as
+	/// Returns `true` if this list is an `/alist` (BYOND 516 and later).
+	pub fn is_alist(&self) -> bool {
+		self.value.raw.tag == ValueTag::Alist
+	}
+
+	/// Returns every `(key, value)` pair of an `/alist`, in the order of
 	/// `for (var/k in A)`.
-	///
-	/// Each returned `Value` holds its own BYOND reference.
 	///
 	/// # Errors
 	///
-	/// Returns an error if this list is not an `/alist` (always the case before
-	/// BYOND 516).
+	/// Returns [`ErrorKind::Type`] if this list is not an `/alist`. Returns
+	/// `ErrorKind::Other` after `auxtools_full_shutdown` or if BYOND's alist
+	/// table has no record for this list.
 	pub fn alist_pairs(&self) -> DMResult<Vec<(Value, Value)>> {
 		if !self.is_alist() {
-			return Err(runtime!("cannot read alist pairs from a non-alist value"));
+			return Err(Error::new(ErrorKind::Type, "expected an alist, got a list"));
 		}
 
 		let id = unsafe { self.value.raw.data.id } as usize;
 		let record = unsafe {
-			if id >= *raw_types::funcs::ALIST_TABLE_COUNT as usize {
-				return Err(runtime!("alist ID {} is outside the alist table", id));
+			if !crate::hooks::intercepts_runtimes() {
+				return Err(Error::new(ErrorKind::Other, "auxtools has been shut down"));
 			}
-			*(*raw_types::funcs::ALIST_TABLE).add(id)
+			if funcs::ALIST_TABLE.is_null()
+				|| (*funcs::ALIST_TABLE).is_null()
+				|| funcs::ALIST_TABLE_COUNT.is_null()
+				|| id >= *funcs::ALIST_TABLE_COUNT as usize
+			{
+				return Err(Error::new(ErrorKind::Other, format!("alist ID {} is outside the alist table", id)));
+			}
+			*(*funcs::ALIST_TABLE).add(id)
 		};
 		if record.is_null() {
-			return Err(runtime!("alist ID {} has no record", id));
+			return Err(Error::new(ErrorKind::Other, format!("alist ID {} has no record", id)));
 		}
 
 		let mut pairs = vec![];
 		let mut node = unsafe { (*record).root };
 		let mut pending = vec![];
-		while !node.is_null() || !pending.is_empty() {
+		loop {
 			while !node.is_null() {
 				pending.push(node);
 				node = unsafe { (*node).left };
 			}
-			let entry = pending.pop().unwrap();
+			let Some(entry) = pending.pop() else {
+				break;
+			};
 			unsafe {
-				pairs.push((Value::from_raw((*entry).key), Value::from_raw((*entry).value)));
+				pairs.push((Value::from_raw_borrowed((*entry).key), Value::from_raw_borrowed((*entry).value)));
 				node = (*entry).right;
 			}
 		}
@@ -154,32 +311,56 @@ impl List {
 		Ok(pairs)
 	}
 
-	/// Returns `true` if BYOND's `islist()` accepts `value`.
+	/// Returns `true` if DM's `islist()` accepts `value`.
 	///
-	/// Queries BYOND directly because a `filters` list and a single filter
-	/// share the same raw value tag. A pointer to a list returns `false`.
-	///
-	/// # Panics
-	///
-	/// Panics if the call into BYOND fails.
+	/// A pointer to a list is not a list.
 	pub fn is_list(value: &Value) -> bool {
 		let mut is_list: u8 = 0;
-		unsafe {
-			assert_eq!(raw_types::funcs::value_is_list(&mut is_list, value.raw), 1);
-		}
-		is_list != 0
+		unsafe { funcs::value_is_list(&mut is_list, value.raw) == 1 && is_list != 0 }
 	}
 }
 
-impl FromIterator<Value> for List {
-	fn from_iter<I: IntoIterator<Item = Value>>(it: I) -> Self {
-		let res = Self::new();
+/// An iterator over the entries of a [`List`], created by [`List::iter`].
+pub struct ListIter {
+	list: List,
+	alist: Option<std::vec::IntoIter<(Value, Value)>>,
+	next: u32
+}
 
-		for val in it {
-			res.append(val);
+impl Iterator for ListIter {
+	type Item = Value;
+
+	fn next(&mut self) -> Option<Value> {
+		if let Some(pairs) = &mut self.alist {
+			return pairs.next().map(|(key, _)| key);
 		}
+		if self.next > self.list.len() {
+			return None;
+		}
+		let entry = self.list.read(&self.list.byond().number(self.next as f32)).ok()?;
+		self.next += 1;
+		Some(entry)
+	}
+}
 
-		res
+impl IntoIterator for &List {
+	type IntoIter = ListIter;
+	type Item = Value;
+
+	fn into_iter(self) -> ListIter {
+		self.iter()
+	}
+}
+
+impl Clone for List {
+	fn clone(&self) -> Self {
+		Self { value: self.value.clone() }
+	}
+}
+
+impl std::fmt::Debug for List {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "List({})", self.value)
 	}
 }
 
@@ -192,11 +373,5 @@ impl From<List> for Value {
 impl From<&List> for Value {
 	fn from(list: &List) -> Self {
 		list.value.clone()
-	}
-}
-
-impl Default for List {
-	fn default() -> Self {
-		Self::with_size(0)
 	}
 }

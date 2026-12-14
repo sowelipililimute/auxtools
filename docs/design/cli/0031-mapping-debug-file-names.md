@@ -1,63 +1,86 @@
-# Mapping DreamMaker debug file names to local paths
+# DreamMaker debug file names and local path mapping
 
-DreamMaker records a file name for each proc in the `.dmb`'s debug information, and those names do
-not always match paths relative to the project directory. A nested `.dme` can include `_std/tgs.dm`
-yet record it as `tgs.dm`, a file included from outside the project directory is recorded under the
-name the include chain gives it with `..` components (for example,
-`#include "..\testing\testing.dm"` in a `.dme` under `game/` is recorded as
-`../testing/testing.dm`), and the `.dme` itself is recorded under the absolute path it had at build
-time, which may not exist on the current machine.
+DreamMaker's `DbgFile` records name source files from their include chains rather than their
+project-relative paths, while `__FILE__` uses project-relative paths. Both dmasm and the debug
+adapter compute and match these names to agree with DreamMaker.
 
-## How the adapter maps names and paths
+## Naming rules and shared names
 
-- **Debug names to local paths (`WorldFiles::path`):** The debug adapter resolves debug names to
-  local files through the `.dme`'s include list. Any name missing from the list is joined to the
-  project directory. If that file does not exist and the cached include list is at least 5 seconds
-  old, the adapter re-reads the include list. The resulting path is normalized lexically, so
-  `../testing/testing.dm` under `/home/me/proj/game` gives `/home/me/proj/testing/testing.dm`
-  rather than `/home/me/proj/game/../testing/testing.dm`. An editor then opens the same document a
-  user opens by hand, and breakpoints set in it come back under the path the lookup below handles.
-- **The `.dme`'s own name:** An absolute debug name is kept as is, unless that path does not exist
-  locally and its file name matches the project's `.dme`, in which case the adapter substitutes the
-  local `.dme`.
-- **Local paths to debug names (`WorldFiles::name`):** A path inside the project directory is
-  mapped back to its debug name using the include list, or converted to a relative path with forward
-  slashes. For a file outside the project directory, an editor sends its real absolute path (for
-  example `/home/me/proj/testing/testing.dm`), which the debug server's suffix match cannot connect
-  to a debug name with `..` such as `../testing/testing.dm` (leaving breakpoints unverified with
-  "no executable code at or after this line"). The adapter therefore computes the path relative to
-  the project directory with leading `..` components (`relative_to`) and looks it up in the include
-  list. For this lookup, the include list's path-to-name map holds every included file, including
-  those whose debug name equals their path. If the include list names the file, its debug name is
-  sent. If the include list does not name it, or if `relative_to` returns nothing (when either path
-  is not absolute or the two share no root, such as two Windows drives), the path is sent unchanged
-  and the debug server resolves it by suffix.
+On Windows and Linux in BYOND 515 and 516, DreamMaker assigns `DbgFile` names as follows:
 
-## How the CLI maps file locations
+- A file included from a `.dme` uses its literal include path with forward slashes (for example,
+  `_std/__std.dme` including `tgs.dm` names `_std/tgs.dm` as `tgs.dm`, and
+  `#include "..\testing\testing.dm"` in `game/world.dme` gives `../testing/testing.dm`).
+- A file included from a `.dm` uses the including file's debug-name directory plus the include
+  path, keeping `..` unnormalized (`deep/../b.dm`).
+- The root `.dme` uses its absolute build-time path, which may not exist on the current machine.
 
-In `wait pause --break` and `trace`, `Place` parses any location ending in `:` followed by a line
-number as a file and line, regardless of what it starts with. Otherwise, a location starting with
-`/` or `(` is parsed as a proc path. A proc path cannot end in `:` and a line number because a
-definition index is written `#N` and the only proc name with a colon is `operator:=`. Treating
-every location starting with `/` as a proc path would break absolute file paths on Linux, where
-`--break /home/me/proj/code/map.dm:12` would fail with "the world has no proc
-/home/me/proj/code/map.dm:12".
+Because `__FILE__` gives project-relative paths, dmasm keeps a separate debug name and project path
+for each file. One implementation (`debug_files::names`) computes these names for both the reload
+snapshot (so reloaded code names files the same way DreamMaker did and the debugger sees the same
+names in old and reloaded code) and the adapter (`WorldFiles::read`, to map names to paths).
 
-The CLI has no include list. For an absolute file path, `World::name_in_world` asks the world for
-its directory (`WorldInfo`, the directory of the `.dmb`) and sends the path relative to that
-directory, with `..` components where needed, using the same `relative_to` helper. Relative paths
-are sent as written, and an absolute path is sent unchanged if the world's directory is not known.
+Two included files can get the same debug name, and the world holds nothing else to tell their code
+apart (for example, `map.dm` included by the root `.dme` and `_std/map.dm` included as `map.dm` by
+`_std/__std.dme` are both `map.dm`).
 
-## How the debug server matches names
+## Matching and mapping
 
-When the debug server looks up a file name, it first checks for an exact match against its recorded
-debug names, ignoring case and slash direction. Only when no name matches exactly does it fall back
-to matching by suffix at a path separator, because `map.dm` and `code/map.dm` can be distinct
-files.
+The debug server and its clients share `file_names::matching`. An exact match ignoring case and
+slash direction comes first, and only when none exists does suffix matching at `/` apply, in either
+direction. More than one distinct suffix match (ignoring case and slash) is ambiguous and matches
+nothing. To keep the wire format compatible with 4.0.0 launchers and worlds, an unmatched `Locate`
+returns no instructions rather than a new protocol error. A client that gets nothing requests
+`Files` and runs `file_names::matching` to report why (no line numbers, an ambiguous name, or no
+code at that line).
+
+- **`WorldFiles::path` (debug name to local path):** Normalizes the result lexically so an editor
+  opens the same document a user opens by hand and breakpoints come back under a path
+  `WorldFiles::name` handles. A name missing from the include list is joined to the project
+  directory, and if that file does not exist, the include list is re-read only when older than
+  `STALE`. An absolute name is kept, unless it does not exist locally and its file name equals the
+  project `.dme`'s, in which case the local `.dme` is used.
+- **`WorldFiles::name` (local path to debug name):** Turns a file outside the project directory
+  into a project-relative path with leading `..` (`relative_to`), because suffix matching cannot
+  connect an absolute path to a `../...` name. The include list's path-to-name map holds every
+  included file, including those whose name equals their path. With no include-list entry, the
+  relative path is sent with forward slashes. The original path is sent only when either path is
+  not absolute, or when the two paths share no root (such as different Windows drives).
+
+## Refusing shared names
+
+Two include-list paths are different files only when both the paths and their canonical paths
+differ, so a symlink or different-case spelling of one file is not shared. The adapter refuses
+shared names because the debug server would apply a breakpoint to all of those files and a frame
+cannot be attributed to one of them. The refusal applies whenever any candidate from
+`file_names::matching` is shared, even when the match is ambiguous, because the include list holds
+code-less files (defines only) unknown to the debug server, so a lookup ambiguous against the
+include list can be unique in the debug server. Breakpoints there stay unverified, and frames,
+logpoint output, and runtime error locations get the debug name with no path.
+
+Finding a shared name does not re-read the include list, because the running world keeps the names
+it was built with and can still hold both files' code under the old name after the `.dme` is
+edited. Instead, the adapter clears the cached list (`WorldFiles::forget`) on every reconnection
+after a session's first connection, because a reboot reloads a possibly rebuilt `.dmb`.
+Reconnection re-applies breakpoints, so earlier refusals can verify.
+
+## CLI file locations
+
+`Place` parses a location ending in `:LINE` as a file and line before treating a leading `/` or `(`
+as a proc path, so absolute Linux paths are not taken for procs. A proc path cannot end in `:LINE`
+because a definition index uses `#N` and the only proc name with a colon is `operator:=`.
+`World::name_in_world` takes the `.dme` beside the world's `.dmb` (from `WorldInfo`) and reuses
+`WorldFiles::name`. A shared name fails, and an ambiguous name fails listing the candidates.
 
 ## Applies to
 
-- `auxtools-cli/src/adapter/files.rs`: `WorldFiles`, `WorldFiles::path`, `WorldFiles::name`,
-  `relative_to`, `STALE`
-- `auxtools-cli/src/cli.rs`: `Place`, `World::name_in_world`
+- `dmasm/reload/src/debug_files.rs`: `names`, `normalize`
+- `dmasm/reload/src/reload.rs`: `Snapshot::debug_names`, `debug_file_name`
+- `auxtools-protocol/src/file_names.rs`: `matching`, `normalized`, `Ambiguous`
 - `debug_server/src/server/code.rs`: `procs_in`
+- `auxtools-cli/src/client/ops.rs`: `Operations`, `unplaced`, `Unplaced`
+- `auxtools-cli/src/adapter/files.rs`: `WorldFiles`, `WorldFiles::read`, `WorldFiles::path`,
+  `WorldFiles::name`, `WorldFiles::forget`, `Shared`, `relative_to`, `same_file`, `STALE`
+- `auxtools-cli/src/adapter.rs`: `source_named`, `apply_breakpoints`
+- `auxtools-cli/src/adapter/lifecycle.rs`: `connected`
+- `auxtools-cli/src/cli.rs`: `Place`, `World::name_in_world`, `nowhere`

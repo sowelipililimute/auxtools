@@ -4,7 +4,8 @@
     ci/set-version.py            Print the current version
     ci/set-version.py VERSION    Set the version (e.g., 3.0.0 or 3.0.1-dev)
 
-Updates Cargo.toml, inherited crate versions in Cargo.lock, and
+Updates Cargo.toml, inherited crate versions in Cargo.lock, the exact
+auxtools-impl requirement in auxtools/Cargo.toml, and
 editors/vscode/package.json.
 """
 
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CARGO_TOML = ROOT / "Cargo.toml"
 CARGO_LOCK = ROOT / "Cargo.lock"
 PACKAGE_JSON = ROOT / "editors" / "vscode" / "package.json"
+AUXTOOLS_TOML = ROOT / "auxtools" / "Cargo.toml"
 
 VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$")
 WORKSPACE_PACKAGE = re.compile(r"^\[workspace\.package\]$(.*?)(?=^\[|\Z)", re.M | re.S)
@@ -62,6 +64,10 @@ def set_version(version):
 		entry = re.compile(rf'(\[\[package\]\]\nname = "{re.escape(name)}"\nversion = ")[^"]+(")(?!\nsource)')
 		lock = replace_once(entry, rf"\g<1>{version}\g<2>", lock, f"{name} in Cargo.lock")
 	CARGO_LOCK.write_text(lock)
+
+	auxtools = AUXTOOLS_TOML.read_text()
+	impl_requirement = re.compile(r'^(auxtools-impl\s*=\s*\{[^}\n]*\bversion\s*=\s*"=)[^"]+(")', re.M)
+	AUXTOOLS_TOML.write_text(replace_once(impl_requirement, rf"\g<1>{version}\g<2>", auxtools, "the auxtools-impl requirement in auxtools/Cargo.toml"))
 
 	package = PACKAGE_JSON.read_text()
 	package = replace_once(re.compile(r'^(\t"version": ")[^"]+(")', re.M), rf"\g<1>{version}\g<2>", package, "the version in package.json")

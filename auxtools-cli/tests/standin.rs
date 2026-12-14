@@ -11,6 +11,11 @@ mod standin {
 }
 
 #[test]
-fn world_process() {
+fn world_process_entry() {
+	assert_eq!(
+		test_support::standin::PROCESS_TEST,
+		"world_process_entry",
+		"stand-in child processes re-invoke this test entry point by name"
+	);
 	test_support::standin::world_process();
 }

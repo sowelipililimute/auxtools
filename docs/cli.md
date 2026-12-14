@@ -56,12 +56,8 @@ $ auxtools repl tgstation.dmb
 
 ## Selecting a world
 
-`auxtools list` displays every local world with the debug library loaded, including worlds running
-an incompatible debug protocol version. A world's debug library and the CLI must speak the same
-protocol version, which they do when both come from the same auxtools release. `auxtools list` shows
-each world's protocol version and whether it is compatible, and `auxtools version` shows the CLI's.
-When only one compatible world is running, commands target it automatically. Otherwise, pass
-`--pid PID`.
+`auxtools list` shows local worlds with the debug library loaded. When only one world is running,
+commands target it automatically. Otherwise, pass `--pid PID`.
 
 ## Scripting and timeouts
 
@@ -70,10 +66,9 @@ output: `log` and `trace` stream JSON Lines (one event per line), while other co
 single JSON value.
 
 Per-request responses time out after 30 seconds by default (exit code `2`). Override this with
-`--response-timeout SECONDS` on any world-targeting command except `stop`. Separately, `--timeout
-SECONDS` limits how long an event or operation waits in `stop` (default 10 seconds), `reboot` and
-`reconnect` (default 60 seconds), and `step-*`, `wait`, and `eval --wait` (unlimited by default).
-`trace` and `profile` use `--for SECONDS`.
+`--response-timeout SECONDS`. Separately, `--timeout SECONDS` limits how long an event or operation
+waits in `stop` (default 10 seconds), `reboot` and `reconnect` (default 60 seconds), and `step-*`,
+`wait`, and `eval --wait` (unlimited by default). `trace` and `profile` use `--for SECONDS`.
 
 Commands that leave the world paused (`pause`, `step-*`, `wait pause`) accept `--hold-max SECONDS`
 (or the `AUXTOOLS_HOLD_MAX` environment variable) to resume automatically if no debugger reconnects

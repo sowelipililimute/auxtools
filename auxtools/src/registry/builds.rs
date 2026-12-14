@@ -21,6 +21,13 @@ pub const LINUX_FRAMELESS: u32 = 1644;
 /// appearance's mouse pointers, shifting those pointers by 4 bytes.
 pub const FIRST_516: u32 = 1648;
 
+/// First Linux build (`516.1664`) whose interpreter calls procs through
+/// `call_proc_by_id`, so calls reach the call detour.
+///
+/// Its `..()` handler still carries its own inlined copy of
+/// `call_proc_by_id`, so auxtools detours that handler too from this build on.
+pub const LINUX_CALLS_REACH_DETOUR: u32 = 1664;
+
 /// First Linux build (`516.1674`) that passes `remove_from_list`'s list
 /// argument on the stack instead of in `eax:edx`.
 pub const LINUX_REMOVE_FROM_LIST_ON_STACK: u32 = 1674;
@@ -31,8 +38,8 @@ pub const TYPEPATH_NONE_CHECK: u32 = 1686;
 
 /// Newest verified BYOND build (`516.1689`).
 ///
-/// Newer builds still attempt symbol recipes, but resource reload returns an
-/// error and the `text2path` cache is left untouched.
+/// Newer builds still attempt symbol recipes and appearance layout validation,
+/// while the `text2path` cache is left untouched.
 pub const NEWEST_CHECKED: u32 = 1689;
 
 /// Supported BYOND major versions paired with each series's minimum build

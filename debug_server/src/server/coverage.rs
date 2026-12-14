@@ -8,20 +8,20 @@ use crate::coverage;
 
 impl Server {
 	pub(super) fn coverage(&mut self) -> Result<(), String> {
-		if coverage::running() {
+		if coverage::running(crate::byond()) {
 			return Err("another coverage recording is already running".to_owned());
 		}
 		if !crate::hot_reload::world_has_debug_info() {
 			return Err(NO_LINES.to_owned());
 		}
-		coverage::start();
+		coverage::start(crate::byond());
 		self.sessions.covering = self.sessions.requester();
 		Ok(())
 	}
 
 	pub(super) fn coverage_ended(&mut self) -> Option<ClientId> {
 		let owner = self.sessions.covering.take();
-		let recorded = coverage::stop();
+		let recorded = coverage::stop(crate::byond());
 		let (owner, recorded) = (owner?, recorded?);
 		self.tell(owner, Response::CoverageEnded(recorded));
 		Some(owner)
@@ -33,7 +33,7 @@ impl Server {
 		};
 		self.wait_until_sent(owner, COVERAGE_PATIENCE);
 		if self.sessions.clients.contains_key(&owner) {
-			coverage::start();
+			coverage::start(crate::byond());
 			self.sessions.covering = Some(owner);
 		}
 	}

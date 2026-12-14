@@ -7,8 +7,7 @@ plus a `dmasm` crate that re-exports them.
 
 Documentation lives in `docs/`:
 
-- [dmasm](../docs/dmasm.md): Crate overview, supported BYOND builds, tests, and DreamMaker
-  comparison
+- [dmasm](../docs/dmasm.md): Crate overview and supported BYOND builds
 - [Proc compiler](../docs/dmasm-compiler.md): Supported DM constructs, DreamMaker validation,
   known differences, and bug-checker warnings
 - [DM bytecode specification](../docs/dmasm-specification.md): Instruction set reference

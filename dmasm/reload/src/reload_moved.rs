@@ -65,7 +65,7 @@ pub(super) fn var_moved(
     let (old_storage, new_storage) = (storage(old_flags), storage(flags));
     if new_storage.0 || new_storage.1 {
         let why = format!(
-            "moved to `{ancestor}` as a `static` or `const` variable, and its global slot conflicts with `{path}`'s"
+            "moved to `{ancestor}` as a `static` or `const` variable, conflicting with `{path}`"
         );
         changes.refused.push(
             Refusal::new(Id::MovedVarConflicts, path, why)
@@ -95,7 +95,11 @@ pub(super) fn proc_moved_up(
     proc.declaration.is_none()
         && n.parent_type()
             .and_then(|p| p.get_proc_declaration(name))
-            .is_some_and(|d| d.kind == old_declaration.kind && d.flags == old_declaration.flags)
+            .is_some_and(|d| {
+                !(n.hides_builtin_procs() && d.location.is_builtins())
+                    && d.kind == old_declaration.kind
+                    && d.flags == old_declaration.flags
+            })
 }
 
 pub(super) fn moved_users(

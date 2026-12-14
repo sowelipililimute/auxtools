@@ -1,16 +1,13 @@
 # Rebooting test worlds from their own loop
 
-Test worlds trigger `world.Reboot()` from their own `main_loop` rather than directly inside a
-debugger evaluation, because an evaluation runs inside the debug server's request handling and a
-reboot shuts the debug server down.
+Tests reboot the debug and hot reload host worlds by evaluating `request_reboot()`, which only sets
+`reboot_requested` so `main_loop` exits its loop and calls `world.Reboot()`.
 
-Calling `world.Reboot()` directly from an evaluation would ask the debug server to shut itself down
-from inside its own request handling, which it cannot do. Instead, a test that needs a reboot
-evaluates `request_reboot()`, which only sets `reboot_requested`. The world's `main_loop` sees that
-flag, exits its loop, and calls `world.Reboot()`.
-
-Because the reboot occurs a tick or so after the evaluation returns, tests wait for the connection
-to close before connecting to the new world.
+A `world.Reboot()` that succeeds closes the debugger connection without answering (see
+[ending and rebooting a world](../cli/0010-ending-and-rebooting-a-world.md)), whereas the `eval`
+helpers in `debug_test` and `hot_reload_test` panic unless they receive `Response::Eval(Ok(..))`.
+`request_reboot()` answers first, and the reboot follows a tick or so later, after which the test
+waits for the connection to close (`wait_closed`).
 
 ## Applies to
 

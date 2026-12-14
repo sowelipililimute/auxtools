@@ -6,8 +6,8 @@ mod target;
 #[cfg(test)]
 use dmasm_bytecode::assembler;
 use dmasm_bytecode::{
-    operands, Instruction, Node, PickSwitchParams, SwitchParams, SwitchRangeParams, TypeFilter,
-    Value,
+    encodings, operands, Instruction, IteratorKind, Node, PickSwitchParams, SwitchParams,
+    SwitchRangeParams, TypeFilter, Value,
 };
 pub use target::ByondVersion;
 

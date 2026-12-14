@@ -1,46 +1,39 @@
-# Reading `.dmb` tables in DreamMaker's order
+# Reading `.dmb` and `.rsc` tables in DreamMaker's order
 
-Hot reload of resource files requires the `.dmb` resource table, which maps resource IDs to CRCs.
-Because the resource table is the last table in the file and a `.dmb` stores no table lengths,
-`resource_crcs` parses every preceding table field by field in DreamMaker's output order, skipping
-fields it does not need.
+Resource hot reload needs the `.dmb` resource table (resource ID to CRC). Because it is last and a
+`.dmb` stores no table lengths, `resource_crcs` parses every earlier table field by field in
+DreamMaker's order. The reader never guesses on a layout mismatch: it fails if the string table's
+byte count differs from `string bytes`, if the string checksum disagrees (checked only when `major`
+≥ 468), or if the resource table does not end at end of file, so a newer format that adds or moves a
+field before the resource table errors instead of returning wrong CRCs.
 
-Two validation checks catch any layout mismatch: the string table's total size (and, from `major`
-468, its checksum) must match, and the resource table must end at the exact end of the file. Any
-mismatch returns an error naming the problem along with `"unsupported .dmb layout"`. The reader
-never guesses or silently returns wrong CRCs if a newer `.dmb` format adds or moves a field before
-the resource table.
+## Header and IDs
 
-## Header versions and field widths
+A `.dmb` may begin with a `#!` line, then `world bin vMAJOR` and `min compatibility vLHS ...` before
+the binary body. Every `lhs` threshold below compares against `lhs` (the first number on the second
+line), not the BYOND build that compiled the world. All numbers are little-endian. An "id" (an ID or
+count) is 4 bytes when flags bit `0x40000000` (bit 30) is set and 2 bytes otherwise, and flags bit
+`0x80000000` (bit 31) adds one `u32` after the flags. A missing object ID is written as `0xFFFF` in
+either width (the comparison tool's reader in `compare_dreammaker/dmb.rs` also accepts
+`0xFFFFFFFF`).
 
-A `.dmb` file may begin with a `#!` line, followed by two header lines and then the binary body.
-Many fields exist only from a specific format version onward, governed by two header numbers:
+## `.dmb` table layout
 
-- `major`: parsed from the first header line (`world bin vMAJOR`).
-- `lhs`: the first number on the second header line (`min compatibility vLHS ...`). All `lhs`
-  thresholds below (494, 500, 508, 509, 512, and 514) are compared against this value, not against
-  the BYOND build that compiled the world.
-
-In the table below, an "id" represents an ID or a count. It is 4 bytes wide in a world with large
-IDs and 2 bytes wide otherwise. All numbers are little-endian.
-
-## Table layout
-
-The tables appear in the order below. A field marked "unnamed" is skipped by the reader without a
-name in the code.
+`resource_crcs` skips each earlier table through named helpers in DreamMaker's order. Rows marked
+`unnamed` are fields whose meaning is not recorded anywhere.
 
 | Part | Field | Size | Present when |
-|---|---|---|---|
-| Flags | flags | u32 | always. Bit `0x40000000` means large ids. |
+| --- | --- | --- | --- |
+| Flags | flags | u32 | always (bit `0x40000000` sets large ids) |
 | | unnamed | u32 | flags bit `0x80000000` is set |
 | Map | x size, y size, z size | u16 each | always |
-| | runs: turf, area, extra turfs | 3 ids | repeated until the copy counts cover x × y × z cells |
-| | copies | u8 | after each run. A count of 0 is an error. |
-| | string bytes | u32 | always: the total length of all strings, each counted with one extra byte |
+| | runs: turf, area, extra turfs | 3 ids | repeated until copy counts cover x × y × z cells |
+| | copies | u8 | after each run (0 is an error) |
+| | string bytes | u32 | always (sum of each string's length plus 1) |
 | Types | count | id | always |
 | | path, parent, name, desc, icon, icon_state | 6 ids | each type |
 | | dir | u8 | each type |
-| | unnamed | u8, then a u32 if the u8 is `0x0F` | `major` ≥ 307 |
+| | unnamed | u8, then u32 if `0x0F` | `major` ≥ 307 |
 | | text | id | each type |
 | | maptext | id | `lhs` ≥ 494 |
 | | maptext width and height | 4 bytes | `lhs` ≥ 494 |
@@ -52,78 +45,79 @@ name in the code.
 | | unnamed | id | `lhs` ≥ 514 |
 | | layer | u32 | `major` ≥ 267 |
 | | transform flag | u8 | `lhs` ≥ 500 |
-| | transform | 24 bytes (6 floats) | the transform flag is not 0 |
+| | transform | 24 bytes (6 floats) | transform flag is not 0 |
 | | color matrix flag | u8 | `lhs` ≥ 509 |
-| | color matrix | 80 bytes (20 floats) | the color matrix flag is not 0 |
+| | color matrix | 80 bytes (20 floats) | color matrix flag is not 0 |
 | | overriding vars | id | `major` ≥ 306 |
 | Mobs | count | id | always |
 | | path, key | 2 ids | each mob |
 | | flag | u8 | each mob |
-| | sight flags, see_in_dark, see_invisible | 6 bytes | the flag is `0x80` or more |
+| | sight flags, see_in_dark, see_invisible | 6 bytes | flag is `0x80` or more |
 | Strings | count | id | always |
-| | length parts | u16 each | each string, see below |
-| | text | the length | each string, see below |
+| | length parts | u16 each | each string (obfuscated, see below) |
+| | text | the length | each string (obfuscated, see below) |
 | | checksum | u32 | `major` ≥ 468 |
-| Lists | count | id | always |
-| | n, then n ids | u16, then n ids | each list |
+| Misc | count | id | always (ID lists and proc bytecode) |
+| | n, then n ids | u16, then n ids | each entry |
 | Procs | count | id | always |
 | | path | id | large ids, or `major` ≥ 224 |
 | | name, desc, category | 3 ids | each proc |
-| | verb src | 2 bytes | each proc |
+| | verb src (range and kind) | 2 bytes | each proc |
 | | flag | u8 | each proc |
 | | unnamed | 5 bytes | flag bit `0x80` is set |
-| | bytecode, locals, parameters | 3 ids | each proc |
+| | bytecode (misc index), locals, parameters | 3 ids | each proc |
 | Vars | count | id | always |
-| | tag and data | 5 bytes | each var |
+| | tag and data (u8 tag, u32 value) | 5 bytes | each var |
 | | name | id | each var |
-| | unnamed | u32 | `lhs` ≥ 512 |
+| | unnamed | u32 | once after the var table, when `lhs` ≥ 512 |
 | World init procs | count, then that many ids | id each | always |
 | Instances | count | id | always |
-| | tag and data | 5 bytes | each instance |
+| | tag and data (u8 tag, u32 value) | 5 bytes | each instance |
 | | init proc | id | each instance |
 | Map extra turfs | count | u32 | always |
 | | cells since the last | u16 | each entry |
 | | turf | id | each entry |
-| World settings | 7 ids; u32; 2 ids | | always |
+| World settings | 7 ids, u32, 2 ids | | always |
 | | 4 bytes | | `lhs` > 514 (strictly greater) |
-| | 4 bytes; u8; 1 id; u16 n and n ids; u16; 2 ids; 8 bytes; u16; 5 ids; 6 bytes | | always |
+| | 4 bytes, u8, 1 id, u16 n and n ids, u16, 2 ids, 8 bytes, u16, 5 ids, 6 bytes | | always |
 | Resources | count | id | always |
 | | crc | u32 | each resource |
 | | type | u8 | each resource |
 
-The world settings hold the world's `mob`, `turf`, `area`, `name`, and other settings. They precede
-the skin in DreamMaker's output, except `icon_size` and `map_format`, which follow the skin. The
-reader skips the world settings without naming their fields. Which skipped field corresponds to
-which setting, and where the skin falls among them, is not recorded in the code and is unverified.
-
-Because the reader skips fields without naming them in code, this table is the record of what each
-field represents. Naming the fields in the reader itself (for example, with a skip helper that takes
-field names) would let the code document them directly. The world settings, lists, and other
-preceding tables are parsed only to reach the resource table, and nothing else in auxtools consumes
-their contents from this reader.
+World settings hold the world's `mob`, `turf`, `area`, `name`, and other settings. In DreamMaker's
+output they precede the skin, except `icon_size` and `map_format`, which follow it. Which skipped
+field corresponds to which setting is not recorded and is unverified.
 
 ## Strings and BYOND's CRC
 
-String lengths and text are obfuscated:
+Each 16-bit string length part is XORed with its own offset truncated to 16 bits, measured from the
+start of the `world bin` line so any leading `#!` line is excluded. A part of `0xFFFF` is followed
+by another part added to it. Text bytes are XORed with a key starting at the first text byte's
+offset (low 8 bits) and adding 9 per byte, wrapping at 256.
 
-- Each 16-bit length part is XORed with its own offset, truncated to 16 bits. Offsets are measured
-  from the start of the `world bin` line, so any leading `#!` line is excluded.
-- A length part of `0xFFFF` is followed by another part that is added to it, making the total length
-  the sum of the parts.
-- Each byte of text is XORed with a key that starts as the offset of the first text byte (truncated
-  to 8 bits) and increments by 9 for each subsequent byte, wrapping at 256.
+The string checksum is BYOND's CRC over the decoded bytes of every string in order with a `0` byte
+after each string, and the sum of `(length + 1)` over all strings must equal `string bytes`. BYOND
+uses one 32-bit CRC algorithm for both resource CRCs (stored in the `.dmb` resource table) and the
+string checksum: MSB-first, polynomial `0xAF`, initial value `0xFFFFFFFF`, with no final inversion.
 
-The string table checksum uses BYOND's CRC over the decoded bytes of every string in order, with a
-`0` byte appended after each string. The sum of each string's length plus one must equal the
-`string bytes` field from the map section.
+## `.rsc` records
 
-BYOND uses a single 32-bit CRC algorithm for both resource UIDs and the `.dmb` string checksum. It
-is processed MSB first with polynomial `0xAF`, starts at `0xFFFFFFFF` (all ones), and has no final
-inversion. The CRC of an empty byte slice is therefore `0xFFFFFFFF`, and entry 1 of its lookup
-table is `0xAF`.
+A `.rsc` file is a sequence of little-endian records with fields at byte offsets `0` length (`u32`),
+`4` in-use (`u8`), `5` type (`u8`), `6` CRC (`u32`), `10` time (`u32`), `14` time (`u32`), `18` data
+length (`u32`), `22` NUL-terminated name, and then `data length` bytes of data. `length` excludes
+itself and the in-use byte, so the next record starts `5 + length` bytes after the current one.
+Names use backslashes. The shared reader in `auxtools-dm` keeps the stored spelling and every
+in-use occurrence, skipping free records (`in-use == 0`), records with fewer than 19 bytes from
+the in-use byte onward (no room for a name's NUL), and empty names. The debug server converts
+backslashes to forward slashes and deduplicates, while the CLI groups spellings by CRC and
+converts slashes only when resolving a name to a file. One CRC can appear in several `.rsc`
+records under different names when one file has two spellings.
 
 ## Applies to
 
 - `auxtools-dm/src/dmb_tables.rs`: `resource_crcs`, `header`, `Reader`, `byond_crc`, `crc_byte`,
   `crc_table`
-- `auxtools-cli/src/resources.rs`: resource watcher (caller)
+- `auxtools-dm/src/rsc.rs`: `ResourceName`, `names`
+- `auxtools-cli/src/resources.rs`: `rsc_names`, `Resources::read`
+- `debug_server/src/world_resources.rs`: `read_names`, `read_built`
+- `dmasm/compiler/examples/compare_dreammaker/dmb.rs`: `object`

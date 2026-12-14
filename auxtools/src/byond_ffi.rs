@@ -23,50 +23,33 @@
 // SOFTWARE.
 
 use std::{
-	borrow::Cow,
-	cell::RefCell,
 	ffi::{CStr, CString},
 	os::raw::{c_char, c_int},
-	slice
+	slice,
+	sync::{Mutex, PoisonError}
 };
 
 static EMPTY_STRING: c_char = 0;
-thread_local! {
-	static RETURN_STRING: RefCell<CString> = RefCell::new(CString::default());
-}
+static RETURN_STRING: Mutex<Option<CString>> = Mutex::new(None);
 
-/// Converts the `argc` and `argv` arguments passed by BYOND into Rust strings.
-///
-/// Used internally by `byond_ffi_fn!`. Returns an empty `Vec` when `argc` is
-/// `0` or `argv` is null. Invalid UTF-8 sequences are replaced lossily.
-///
-/// # Safety
-///
-/// When `argc > 0` and `argv` is non-null, `argv` must point to `argc` valid
-/// NUL-terminated C strings. The returned strings borrow BYOND's buffers for
-/// the caller-chosen lifetime `'a` and must not outlive the call from BYOND.
-pub unsafe fn parse_args<'a>(argc: c_int, argv: *const *const c_char) -> Vec<Cow<'a, str>> {
-	if argc == 0 || argv.is_null() {
+pub unsafe fn parse_args(argc: c_int, argv: *const *const c_char) -> Vec<String> {
+	if argc <= 0 || argv.is_null() {
 		return Vec::new();
 	}
-	slice::from_raw_parts(argv, argc as usize)
+	unsafe { slice::from_raw_parts(argv, argc as usize) }
 		.iter()
-		.map(|ptr| CStr::from_ptr(*ptr))
-		.map(|cstr| cstr.to_string_lossy())
+		.map(|&arg| match arg.is_null() {
+			true => String::new(),
+			false => unsafe { CStr::from_ptr(arg) }.to_string_lossy().into_owned()
+		})
 		.collect()
 }
 
-/// Converts `value` into a NUL-terminated C string pointer to return to BYOND.
-///
-/// Returns a pointer to a static empty string when `value` is `None` or empty.
-/// Otherwise copies the bytes (truncating at the first NUL byte) into a
-/// thread-local buffer owned by the calling thread. The returned pointer
-/// remains valid only until the next call to `byond_return` on the same thread.
-pub fn byond_return(value: Option<Vec<u8>>) -> *const c_char {
+pub unsafe fn byond_return(value: Option<Vec<u8>>) -> *const c_char {
 	match value {
 		None => &EMPTY_STRING,
 		Some(vec) if vec.is_empty() => &EMPTY_STRING,
-		Some(vec) => RETURN_STRING.with(|cell| {
+		Some(vec) => {
 			let cstring = match CString::new(vec) {
 				Ok(s) => s,
 				Err(e) => {
@@ -75,66 +58,48 @@ pub fn byond_return(value: Option<Vec<u8>>) -> *const c_char {
 					CString::new(vec).unwrap_or_default()
 				}
 			};
-			cell.replace(cstring);
-			cell.borrow().as_ptr()
-		})
+			let mut returned = RETURN_STRING.lock().unwrap_or_else(PoisonError::into_inner);
+			returned.insert(cstring).as_ptr()
+		}
 	}
 }
 
-/// Exports a function that DM can invoke with `call_ext`.
-///
-/// Supports zero arguments (`name() { ... }`), named arguments
-/// (`name(a, b) { ... }`), and a trailing variadic slice
-/// (`name(a, ...rest) { ... }`). Named arguments are `&str` values converted
-/// lossily from UTF-8, defaulting to `""` when DM passes fewer arguments.
-///
-/// The body runs on BYOND's thread (including before `auxtools_init`) and must
-/// evaluate to an `Option` whose inner value converts to bytes (such as
-/// `Option<String>`). `None`, empty output, or a caught panic returns an empty
-/// string to DM. Output is truncated at the first NUL byte.
-///
-/// # Examples
-///
-/// ```ignore
-/// byond_ffi_fn! { my_proc(_input) {
-///     Some("Hello, BYOND!".to_owned())
-/// } }
-/// ```
-#[macro_export]
-macro_rules! byond_ffi_fn {
-    ($name:ident() $body:block) => {
-        #[no_mangle]
-        #[allow(clippy::missing_safety_doc)]
-        extern "C" fn $name(
-            _argc: ::std::os::raw::c_int, _argv: *const *const ::std::os::raw::c_char
-        ) -> *const ::std::os::raw::c_char {
-            let closure = || ($body);
-            $crate::byond_ffi::byond_return($crate::guard(closure).unwrap_or(None).map(From::from))
-        }
-    };
+pub trait FfiOutput {
+	fn into_bytes(self) -> Option<Vec<u8>>;
+}
 
-    ($name:ident($($arg:ident),* $(, ...$rest:ident)?) $body:block) => {
-        #[no_mangle]
-        #[allow(clippy::missing_safety_doc)]
-        extern "C" fn $name(
-            _argc: ::std::os::raw::c_int, _argv: *const *const ::std::os::raw::c_char
-        ) -> *const ::std::os::raw::c_char {
-            let __args;
-            unsafe {
-                __args = $crate::byond_ffi::parse_args(_argc, _argv);
-            }
+impl FfiOutput for () {
+	fn into_bytes(self) -> Option<Vec<u8>> {
+		None
+	}
+}
 
-            let mut __argn = 0;
-            $(
-                let $arg: &str = __args.get(__argn).map_or("", |cow| &*cow);
-                __argn += 1;
-            )*
-            $(
-                let $rest = __args.get(__argn..).unwrap_or(&[]);
-            )?
+impl FfiOutput for String {
+	fn into_bytes(self) -> Option<Vec<u8>> {
+		Some(self.into_bytes())
+	}
+}
 
-            let closure = || ($body);
-            $crate::byond_ffi::byond_return($crate::guard(closure).unwrap_or(None).map(From::from))
-        }
-    };
+impl FfiOutput for &str {
+	fn into_bytes(self) -> Option<Vec<u8>> {
+		Some(self.as_bytes().to_vec())
+	}
+}
+
+impl FfiOutput for Vec<u8> {
+	fn into_bytes(self) -> Option<Vec<u8>> {
+		Some(self)
+	}
+}
+
+impl FfiOutput for &[u8] {
+	fn into_bytes(self) -> Option<Vec<u8>> {
+		Some(self.to_vec())
+	}
+}
+
+impl<T: FfiOutput> FfiOutput for Option<T> {
+	fn into_bytes(self) -> Option<Vec<u8>> {
+		self.and_then(FfiOutput::into_bytes)
+	}
 }

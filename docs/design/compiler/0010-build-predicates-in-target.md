@@ -1,55 +1,82 @@
 # BYOND build predicates in `target.rs`
 
-DreamMaker's output changes across BYOND builds: some builds fold more expressions, some fix bugs,
-and some change the order of global initializers. dmasm compiles for a chosen `ByondVersion` and
-must change its output at the same builds, keeping every such threshold as a named predicate on
-`ByondVersion` in `target.rs`. Build numbers appear nowhere else in the compiler, so finding
-everything that varies by build requires reading only one file.
+DreamMaker's output changes across BYOND builds, and dmasm compiles for a chosen `ByondVersion`.
+Every build threshold is a named predicate on `ByondVersion` in `target.rs`, with no build
+comparison or threshold written anywhere else so one file lists everything that varies by build.
+Supporting a new BYOND build means adding or moving predicates there.
 
-BYOND build numbers increase monotonically across major versions (515.1647 is followed by 516.1648).
-Each predicate compares only the build number and never the major version, because the build number
-alone orders the releases. For example, `is_516` is `at_least(1648)`.
+Predicates compare only the build number and never the major version, because BYOND numbers builds
+upward across major versions (515.1647 is followed by 516.1648). This invariant holds only while
+BYOND continues doing so.
 
-## Predicates not covered in other design notes
+## `isnan()` and `isinf()` on constants
 
-- **Overflowing integer literals (`clamps_integer_literals`):** Before 515.1644, DreamMaker turns
-  an overflowing integer literal into `2147483647`, and the parser is configured to do the same.
-- **Two-argument `log()` (`folds_log_in_single`):** From 515.1644 onward, DreamMaker folds
-  `log(b, x)` in single precision. Earlier builds divide the logarithms in `f64` and round once.
-- **`isnan()` and `isinf()` on constants (`folds_nan_tests_cleanly`, `folds_within_nan_tests`):**
-  - BYOND 515 builds do not fold them at all.
-  - Builds 516.1670, and 516.1672 onward, fold them directly to the constant.
-  - Other BYOND 516 builds emit `PushInt result; GetFlag`. `GetFlag` returns the flag from the
-    preceding test rather than the result. dmasm emits the same sequence and warns with
-    `ByondFoldedTestFlag`.
-  - Build 516.1671 folds them only inside another expression. Standing alone, it compiles them as a
-    test using the `PushInt result; GetFlag` sequence above.
-- **Compare operator in `list.Find()` and `^` (`find_calls_compare_operator`):** From 516.1674
-  onward, `list.Find(x)` and `list ^ x` call `x.operator<=>()` for each item. dmasm warns about
-  such an overload with `ByondCompareOperatorInFind`.
-- **Global initializer order:**
-  - From 515.1643 onward, global initializers visit `/mutable_appearance` right after `/image`.
-    Earlier builds visit it with the late built-in types (`visits_mutable_appearance_at_root`).
-  - From 516.1685 onward, a deferred `/type::var` read through unnamed ancestors runs last among
-    global initializers (`runs_scoped_reads_last`).
+BYOND 515 builds do not fold `isnan()` or `isinf()` of a constant. Builds 516.1670 and 516.1672
+onward (`folds_nan_tests_cleanly`) fold them directly to the constant. Other BYOND 516 builds
+compile them to `PushInt result; GetFlag`, where `GetFlag` returns the flag from the previous test
+rather than the result, and dmasm reproduces that sequence while warning with `ByondFoldedTestFlag`.
+Build 516.1671 (`folds_within_nan_tests`) folds them only inside another expression and emits
+`PushInt result; GetFlag` when they stand alone.
 
-Other predicates are documented alongside the behavior they control:
-[pointers](0028-pointers.md), [weighted `pick()`](0018-weighted-pick.md),
-[implicit types for `new`, `locate()`, and `astype()`](0007-implicit-type-of-new-locate-astype.md),
-[safe navigation chains](0003-safe-navigation-chains.md),
-[trigonometry and NaN signs](0012-trigonometry-and-nan-signs.md), and
-[inverse trigonometry and glibc](0013-inverse-trig-depends-on-glibc.md).
+## Build-dependent parser options
 
-## Maintenance rules
+Build-dependent behavior in the SpacemanDMM fork follows the same rule. The fork holds no BYOND
+build numbers of its own, and its `Context` options name the older behavior and default to off so
+the fork tracks current BYOND. `ByondVersion::read_as` translates `target.rs` predicates into those
+options:
 
-Supporting a new BYOND build means adding or moving predicates in `target.rs` and using them where
-the behavior is compiled. Writing a build number anywhere else in the compiler is a mistake.
-Because predicates compare only the build number, this rule holds only while BYOND continues
-numbering builds upward across major versions.
+- **Legacy movable `/image` built-ins (`legacy_movable_image_builtins`, before 515.1638):** On
+  515.1637, `/image` (and `/mutable_appearance` through it) declares the legacy `/atom/movable`
+  variables (`bounds`, `bound_x`, `bound_y`, `bound_width`, `bound_height`, `const locs`,
+  `step_size`, `step_x`, `step_y`) and the 19 `/atom` interaction procs (`Click`, `Cross`,
+  `Enter`, `MouseDown`, `Stat`, and the rest). From 515.1638 onward, those members are absent.
+- **Image-derived `/mutable_appearance` (`image_derived_mutable_appearance`, before 515.1643):**
+  Before 515.1643, `/mutable_appearance` is a plain `stddef.dm` subtype of `/image` that inherits
+  `contents`, `loc`, `x`, `y`, and `z` and lacks `vis_flags` and `vis_locs`. From 515.1643 onward,
+  it keeps `parent_type = /image` and inherits user-defined members from `/image` and `/datum`,
+  but hides `/image`'s built-in `contents`, `loc`, `x`, `y`, and `z` while adding `vis_flags` and
+  `vis_locs` (plus writable `pixloc` in BYOND 516).
+- **`/mutable_appearance` without built-in procs (`mutable_appearance_without_builtin_procs`,
+  515.1643 only):** On 515.1643, `/mutable_appearance` hides all inherited built-in procs (`New`,
+  `Del`, `Read`, `Topic`, `Write`, `Bump`, `Move`) while still inheriting user-defined procs from
+  `/image` and `/datum`. Build 515.1644 restored those built-in procs.
+- **Ternary `:` inside parentheses (`ternary_waits_in_parentheses`, before 515.1646):** Before
+  515.1646, a ternary still waiting for its `:` keeps waiting inside parentheses: a parenthesized
+  expression and the arguments of a call, `list()`, `new`, `locate()`, `input()`, `call()()`, or a
+  field or safe call. While it waits, a `:` directly after a literal, a call, or a list index ends
+  the ternary's first branch, so those builds refuse `a ? max("x":len, 1) : 2` and
+  `a ? ("x":len) : 2` ("missing comma ',' or right-paren ')'"). From 515.1646 onward, they build. A
+  `:` after a name or `null` is a field access on every build. `ByondVersion::read_as` enables this
+  behavior through `Context::set_pre_1646_ternary_waits`.
+- **Pre-516 built-ins (`declares_516_builtins`, 516.1648 onward):** Before 516.1648, DreamMaker
+  does not declare the BYOND 516 types (`/alist`, `/callee`, `/pixloc`, `/vector`), the new
+  built-in variables (`icon_w`, `icon_z`, `pixloc`, `/callee/invisibility`, and `/sound`'s `atom`
+  and `transform`), or the BYOND 516 global procs such as `lerp()`, so code can define them freely
+  and those four types inherit from `/datum`.
+
+The four built-in predicates define five effective built-in tree configurations
+(`BUILTIN_CONFIG_COUNT`, indexed by `builtin_config_index`), shared by the compiler, hot reload,
+and debug server through `compiler::builtin_object_tree`.
+- **Empty parentheses (`omits_empty_parens`, before 516.1682):** Before 516.1682, DreamMaker reads
+  `()` as an omitted expression wherever it is the entirety of an argument (to a proc call, `new`,
+  `call()()`, `.()`, `..()`, `CRASH()`, `list()`, `istype()`, or `input()`), a list index
+  (`l[()]`), a string embed (`"[()]"`), either branch of `?:`, or a `return` value. In those
+  positions, it compiles identically to an omitted expression (`PushVal null`, while `return ()` is
+  a bare `return` that returns `.`). Everywhere else, and everywhere from 516.1682 onward,
+  DreamMaker refuses `()` ("missing expression").
+- **Parent-first type defaults (`compiles_parent_defaults_first`, 516.1685 onward):** Starting in
+  516.1685, DreamMaker compiles a parent type's variable defaults before a subtype's, turning a
+  default that reads a subtype's variable into a cross-reference loop that earlier builds accept.
 
 ## Applies to
 
-- `dmasm/compiler/src/target.rs`: `ByondVersion` and its predicates
+- `dmasm/compiler/src/target.rs`: `ByondVersion` and its predicates (including
+  `folds_nan_tests_cleanly`, `folds_within_nan_tests`, `legacy_movable_image_builtins`,
+  `image_derived_mutable_appearance`, `mutable_appearance_without_builtin_procs`,
+  `ternary_waits_in_parentheses`, `declares_516_builtins`, `omits_empty_parens`, and
+  `compiles_parent_defaults_first`), `ByondVersion::read_as`, `BUILTIN_CONFIG_COUNT`,
+  `builtin_config_index`
+- `dmasm/compiler/src/compiler.rs`: `builtin_object_tree`, `builtins_tree`
 - `dmasm/compiler/src/compiler/builtin_procs.rs`: `emit_tests` (for the `isnan()` and `isinf()`
   cases)
 - `dmasm/compiler/src/compiler/fold.rs`: `constant` (for the `isnan()` and `isinf()` cases)

@@ -10,7 +10,7 @@ repository.workspace = true
 license = "GPL-3.0"
 
 [dependencies]
-auxtools = { path = "../auxtools" }
+auxtools = { path = "../auxtools", features = ["internals"] }
 dmasm-bytecode = { path = "../dmasm/bytecode" }
 
 [lints]

@@ -2,7 +2,7 @@ use dreammaker::ast::{AssignOp, Expression, Term};
 
 use super::builtins::{self, Param, Value};
 use crate::{
-    compiler::{args, CompileError, Compiler, EvalKind},
+    compiler::{args, chain_builder::Field, CompileError, Compiler, EvalKind},
     operands::{self, DMString, Label, Variable},
     Instruction,
 };
@@ -88,7 +88,7 @@ pub(super) fn emit(
             }
             compiler.emit_ins(ins.clone());
         }
-        Value::Test { ins } if n >= 1 => emit_tests(compiler, name, ins, args)?,
+        Value::Test { ins } if n >= 1 => return emit_tests(compiler, name, ins, args).map(Some),
         Value::Test { .. } | Value::Code => return Ok(None),
         Value::None => {
             return Err(CompileError::UnsupportedBuiltin {
@@ -104,24 +104,22 @@ fn emit_tests(
     name: &str,
     test: &Instruction,
     args: &[Expression],
-) -> Result<(), CompileError> {
+) -> Result<EvalKind, CompileError> {
     let n = args.len();
     if n == 1 && super::versions::folds(compiler.byond, name) {
         let known = super::fold::number(compiler, &args[0])
             .and_then(|x| super::versions::nan_test(name, x));
         if let Some(result) = known {
             compiler.emit_ins(Instruction::PushInt(result as i32));
-            if !compiler.byond.folds_nan_tests_cleanly() {
-                compiler.warn_bug(
-                    crate::diagnostic::Id::ByondFoldedTestFlag,
-                    &format!(
-                        "`{name}()` on a constant returns the previous test flag on this build"
-                    ),
-                    ", and dmasm reproduces this behavior",
-                );
-                compiler.emit_ins(Instruction::GetFlag);
+            if compiler.byond.folds_nan_tests_cleanly() {
+                return Ok(EvalKind::Stack);
             }
-            return Ok(());
+            compiler.warn_bug(
+                crate::diagnostic::Id::ByondFoldedTestFlag,
+                &format!("`{name}()` on a constant returns the previous test flag on this build"),
+                ", and dmasm reproduces this behavior",
+            );
+            return Ok(EvalKind::Flag { after_pop: false });
         }
     }
     let end = compiler.new_label();
@@ -135,8 +133,7 @@ fn emit_tests(
     if n > 1 {
         compiler.emit_label(end);
     }
-    compiler.emit_ins(Instruction::GetFlag);
-    Ok(())
+    Ok(EvalKind::Flag { after_pop: false })
 }
 
 fn rgb_slots(args: &[Expression]) -> Option<([Option<Expression>; 5], Option<f32>)> {
@@ -206,7 +203,7 @@ pub(super) fn rgb_constant(compiler: &Compiler<'_>, args: &[Expression]) -> Opti
     let (text, boundary) = super::fold::rgb_text(compiler.byond, space as u32, channels, alpha)?;
     if boundary {
         compiler.warn(crate::diagnostic::Id::FoldedRgb, &format!(
-            "`rgb()` is folded to `{text}`, matching Linux DreamMaker (Windows may round a channel differently)"
+            "`rgb()` is folded to `{text}` following Linux DreamMaker's rounding (Windows or Linux x87 extended precision may round a channel differently)"
         ));
     }
     Some(text)
@@ -319,7 +316,7 @@ fn emit_code(
         "statpanel" if n == 1 => {
             push_args(compiler, args)?;
             compiler.emit_ins(Instruction::StatPanelCheck);
-            compiler.emit_ins(Instruction::GetFlag);
+            return Ok(Some(EvalKind::Flag { after_pop: false }));
         }
         "rgb2num" => {
             let Some(channels) = rgb2num_const(compiler, args) else {
@@ -343,6 +340,15 @@ fn emit_code(
             if n == 1
                 && !matches!(&args[0], Expression::Base { term, .. } if matches!(&term.elem, Term::String(_))) =>
         {
+            let empty_embed = matches!(&args[0], Expression::Base { term, follow }
+                if follow.is_empty()
+                    && matches!(&term.elem, Term::InterpString(_, parts) if parts.iter().any(|(e, _)| e.is_none())));
+            if empty_embed {
+                compiler.warn(
+                    crate::diagnostic::Id::TextEmbedWithoutArgument,
+                    TEXT_EMBED_WITHOUT_ARGUMENT,
+                );
+            }
             let kind = compiler.emit_expr(args[0].clone())?;
             compiler.emit_move_to_stack(kind)?;
         }
@@ -415,15 +421,31 @@ fn emit_code(
             compiler.emit_ins(Instruction::AsType);
         }
         "issaved" if n == 1 => {
+            if let Some(var) = initial_static_field(compiler, &args[0], Variable::IsSaved)? {
+                compiler.emit_ins(Instruction::GetVar(var));
+                return Ok(Some(EvalKind::Stack));
+            }
+            if let Some(var) = initial_safe(compiler, &args[0], Variable::IsSaved)? {
+                compiler.emit_ins(Instruction::GetVar(var));
+                return Ok(Some(EvalKind::Stack));
+            }
             let var = match compiler.emit_inner_expr(args[0].clone())? {
                 EvalKind::ListRef => {
                     compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
                     compiler.emit_ins(Instruction::SetVar(Variable::Cache));
                     Variable::IsSaved(Box::new(Variable::CacheIndex))
                 }
-                EvalKind::Field(builder, field) => builder.get_leaf(Variable::IsSaved(Box::new(
-                    Variable::Field(DMString(field.into())),
-                ))),
+                EvalKind::Field(builder, field) => {
+                    builder.get_leaf(Variable::IsSaved(Box::new(field.var())))
+                }
+                EvalKind::Var(var) if super::unary::is_dereference(&var) => {
+                    if !compiler.byond.derefs_made_pointer() {
+                        return Err(CompileError::UnsupportedStatement(
+                            INITIAL_OR_ISSAVED_OF_DEREFERENCE,
+                        ));
+                    }
+                    return Err(CompileError::ExpectedFieldReference);
+                }
                 EvalKind::Var(var) => Variable::IsSaved(Box::new(var)),
                 _ => return Err(CompileError::ExpectedFieldReference),
             };
@@ -445,7 +467,7 @@ fn emit_code(
                 push_null(compiler);
             }
             compiler.emit_ins(ins);
-            compiler.emit_ins(Instruction::GetFlag);
+            return Ok(Some(EvalKind::Flag { after_pop: false }));
         }
         "cmptext" | "cmptextEx" if n >= 2 => {
             let compare = if name == "cmptext" {
@@ -466,7 +488,7 @@ fn emit_code(
                 compiler.emit_label(end);
             }
             compiler.emit_ins(Instruction::Pop);
-            compiler.emit_ins(Instruction::GetFlag);
+            return Ok(Some(EvalKind::Flag { after_pop: true }));
         }
         "icon" | "sound" | "generator" => {
             compiler.emit_ins(Instruction::PushVal(operands::Value::DMString(DMString(
@@ -581,6 +603,25 @@ fn emit_code(
                 name.into_bytes(),
             ))));
         }
+        "istype" | "astype" if n == 2 => {
+            push_args(compiler, &args[..1])?;
+            let implied = match compiler
+                .static_type_name(&args[0])
+                .or_else(|| declared_world_type(compiler, &args[0]))
+            {
+                Some(path) => Some(super::Implied::Type(path)),
+                None => Some(super::Implied::Untyped(super::destination_name(&args[0]))),
+            };
+            let outer = std::mem::replace(&mut compiler.implicit_type, implied);
+            let result = push_args(compiler, &args[1..]);
+            compiler.implicit_type = outer;
+            result?;
+            compiler.emit_ins(if name == "istype" {
+                Instruction::IsType
+            } else {
+                Instruction::AsType
+            });
+        }
         "istype" if n == 1 => {
             let path = compiler
                 .static_type_name(&args[0])
@@ -606,19 +647,17 @@ fn emit_code(
                 return Err(CompileError::IncorrectArgCount(name.to_owned()));
             }
 
-            if let Some(var) = initial_static_field(compiler, &args[0])? {
+            if let Some(var) = initial_static_field(compiler, &args[0], Variable::Initial)? {
                 compiler.emit_ins(Instruction::GetVar(var));
                 return Ok(Some(EvalKind::Stack));
             }
-            if let Some(var) = initial_safe(compiler, &args[0])? {
+            if let Some(var) = initial_safe(compiler, &args[0], Variable::Initial)? {
                 compiler.emit_ins(Instruction::GetVar(var));
                 return Ok(Some(EvalKind::Stack));
             }
             let arg = args[0].clone();
             let var = match compiler.emit_expr(arg)? {
-                EvalKind::Field(builder, field) => {
-                    builder.get_initial_field(DMString(field.into()))
-                }
+                EvalKind::Field(builder, field) => builder.get_initial_field(field),
 
                 EvalKind::Var(global @ Variable::Global(_)) => Variable::Initial(Box::new(global)),
 
@@ -629,6 +668,15 @@ fn emit_code(
                     | Variable::Usr
                     | Variable::Dot),
                 ) => Variable::Initial(Box::new(var)),
+
+                EvalKind::Var(var) if super::unary::is_dereference(&var) => {
+                    if !compiler.byond.derefs_made_pointer() {
+                        return Err(CompileError::UnsupportedStatement(
+                            INITIAL_OR_ISSAVED_OF_DEREFERENCE,
+                        ));
+                    }
+                    return Err(CompileError::ExpectedFieldReference);
+                }
 
                 EvalKind::ListRef => {
                     compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
@@ -645,6 +693,9 @@ fn emit_code(
     }
     Ok(Some(EvalKind::Stack))
 }
+
+const INITIAL_OR_ISSAVED_OF_DEREFERENCE: &str =
+    "`initial()` or `issaved()` on a dereference before 516.1668 (such as `initial(*a.v)` or `issaved(*p)`): DreamMaker omits `initial()` and `issaved()`, reading `*p` directly or dereferencing through whatever the cache last held for `*a.v`";
 
 fn declared_world_type(compiler: &Compiler, arg: &Expression) -> Option<String> {
     if !compiler.debugger {
@@ -846,6 +897,7 @@ pub(super) fn arglist_inner(expr: &Expression) -> Option<&Expression> {
 fn initial_static_field(
     compiler: &mut Compiler<'_>,
     expr: &Expression,
+    read: fn(Box<Variable>) -> Variable,
 ) -> Result<Option<Variable>, CompileError> {
     use dreammaker::ast::{Follow, Term};
     let Expression::Base { term, follow } = expr else {
@@ -857,6 +909,12 @@ fn initial_static_field(
     let Follow::StaticField(name) = &last.elem else {
         return Ok(None);
     };
+    if follow
+        .iter()
+        .any(|f| super::statements::is_safe_follow(&f.elem))
+    {
+        return Ok(None);
+    }
     let base = Expression::Base {
         term: term.clone(),
         follow: rest.to_vec().into_boxed_slice(),
@@ -871,17 +929,24 @@ fn initial_static_field(
         .and_then(|ty| super::procs::member_var(ty, name.as_str()))
         .filter(super::procs::is_global_member)
         .map(|decl| decl.ty().get().path.clone());
+    let static_place = match static_scope {
+        Some(_) => None,
+        None => super::statements::static_place(compiler, expr, false),
+    };
     let kind = compiler.emit_expr(base)?;
     compiler.emit_move_to_stack(kind)?;
     compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+    if let Some(global) = static_place {
+        return Ok(Some(read(Box::new(global))));
+    }
     Ok(Some(match static_scope {
-        Some(scope) => Variable::Initial(Box::new(Variable::Global(
+        Some(scope) => read(Box::new(Variable::Global(
             crate::operands::GlobalVar::named(
                 name.as_str().as_bytes(),
                 Some(crate::operands::StaticScope::of_type(&scope)),
             ),
         ))),
-        None => Variable::Initial(Box::new(Variable::Field(DMString(
+        None => read(Box::new(Variable::Field(DMString(
             name.as_str().as_bytes().to_vec(),
         )))),
     }))
@@ -890,6 +955,7 @@ fn initial_static_field(
 fn initial_safe(
     compiler: &mut Compiler<'_>,
     expr: &Expression,
+    read: fn(Box<Variable>) -> Variable,
 ) -> Result<Option<Variable>, CompileError> {
     use dreammaker::ast::{Follow, PropertyAccessKind as K};
     let Expression::Base { term, follow } = expr else {
@@ -901,7 +967,7 @@ fn initial_safe(
     };
     if !follow[first..]
         .iter()
-        .all(|f| matches!(f.elem, Follow::Field(..)))
+        .all(|f| matches!(f.elem, Follow::Field(..) | Follow::StaticField(_)))
     {
         return Ok(None);
     }
@@ -909,42 +975,121 @@ fn initial_safe(
         term: term.clone(),
         follow: follow[..first].to_vec().into_boxed_slice(),
     };
-    let kind = compiler.emit_expr(base)?;
-    compiler.emit_move_to_stack(kind)?;
-    let mut segments: Vec<Vec<String>> = vec![];
-    for f in &follow[first..] {
-        let Follow::Field(_, name) = &f.elem else {
-            unreachable!()
+    let static_at = |end: usize| {
+        let place = Expression::Base {
+            term: term.clone(),
+            follow: follow[..=end].to_vec().into_boxed_slice(),
         };
+        super::statements::static_place(compiler, &place, false)
+    };
+    let mut segments: Vec<Vec<SafeInitialPart>> = vec![];
+    for (at, f) in follow.iter().enumerate().skip(first) {
         if safe(&f.elem) {
             segments.push(vec![]);
         }
-        segments.last_mut().unwrap().push(name.to_string());
+        let part = match (&f.elem, static_at(at)) {
+            (Follow::Field(..), Some(Variable::Global(global))) => {
+                SafeInitialPart::Field(Field::Static(global))
+            }
+            (Follow::Field(_, name), _) => SafeInitialPart::Field(Field::Named(name.to_string())),
+            (Follow::StaticField(_), Some(global)) => SafeInitialPart::Static(global),
+            (Follow::StaticField(name), None) => SafeInitialPart::Initial(name.to_string()),
+            _ => unreachable!(),
+        };
+        segments.last_mut().unwrap().push(part);
     }
-    let last = segments.pop().unwrap();
-    let saved = segments.len();
-    let chain = |fields: &[String]| {
-        let mut builder = super::chain_builder::ChainBuilder::begin(Variable::Cache);
-        for f in &fields[..fields.len() - 1] {
-            builder.append(DMString(f.clone().into_bytes()));
+    let mut last = segments.pop().unwrap();
+    let scoped = last
+        .iter()
+        .rposition(|p| matches!(p, SafeInitialPart::Static(_) | SafeInitialPart::Initial(_)));
+    if let Some(at) = scoped {
+        let split = match last[at] {
+            SafeInitialPart::Static(_) if at + 1 < last.len() => at + 1,
+            _ => at,
+        };
+        if split > 0 {
+            let rest = last.split_off(split);
+            segments.push(std::mem::replace(&mut last, rest));
         }
-        builder
-    };
-    for fields in segments {
+    }
+    let kind = compiler.emit_expr(base)?;
+    compiler.emit_move_to_stack(kind)?;
+    let saved = segments.len();
+    for parts in segments {
         compiler.emit_ins(Instruction::SetVar(Variable::Cache));
         compiler.emit_ins(Instruction::PushCache);
-        let field = DMString(fields[fields.len() - 1].clone().into_bytes());
-        compiler.emit_ins(Instruction::GetVar(chain(&fields).get_field(field)));
+        let value = safe_initial_place(compiler, &parts, |v| v);
+        compiler.emit_ins(Instruction::GetVar(value));
     }
     compiler.emit_ins(Instruction::SetVar(Variable::Cache));
     for _ in 0..saved {
         compiler.emit_ins(Instruction::PopCache);
     }
-    if let Some(global) = super::statements::static_place(compiler, expr, false) {
-        return Ok(Some(Variable::Initial(Box::new(global))));
+    if saved > 0
+        && matches!(
+            last.last(),
+            Some(SafeInitialPart::Field(Field::Named(_)) | SafeInitialPart::Initial(_))
+        )
+    {
+        compiler.warn_bug(
+            crate::diagnostic::Id::ByondSafeInitialReceiver,
+            SAFE_INITIAL_BUG,
+            SAFE_INITIAL_OURS,
+        );
     }
-    let field = DMString(last[last.len() - 1].clone().into_bytes());
-    Ok(Some(chain(&last).get_initial_field(field)))
+    Ok(Some(safe_initial_place(compiler, &last, |v| {
+        read(Box::new(v))
+    })))
+}
+
+const SAFE_INITIAL_BUG: &str = "`initial()` / `issaved()` on a safe chain: DreamMaker reads the final variable from the object before the first `?.`";
+const SAFE_INITIAL_OURS: &str = ", and dmasm reproduces this behavior";
+
+enum SafeInitialPart {
+    Field(Field),
+    Static(Variable),
+    Initial(String),
+}
+
+fn safe_initial_place(
+    compiler: &mut Compiler<'_>,
+    parts: &[SafeInitialPart],
+    read: impl Fn(Variable) -> Variable,
+) -> Variable {
+    let from = parts
+        .iter()
+        .rposition(|p| matches!(p, SafeInitialPart::Static(_)))
+        .unwrap_or(0);
+    let mut builder = super::chain_builder::ChainBuilder::begin(Variable::Cache);
+    for (at, part) in parts.iter().enumerate().skip(from) {
+        let last = at + 1 == parts.len();
+        match part {
+            SafeInitialPart::Field(Field::Static(global)) if last => {
+                return read(Variable::Global(global.clone()))
+            }
+            SafeInitialPart::Field(field) if last => {
+                return builder.get_leaf(read(field.clone().var()))
+            }
+            SafeInitialPart::Field(field) => builder.append(field.clone()),
+            SafeInitialPart::Static(global) if last => return read(global.clone()),
+            SafeInitialPart::Static(global) => {
+                compiler.emit_ins(Instruction::GetVar(global.clone()));
+                compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+                builder = super::chain_builder::ChainBuilder::begin(Variable::Cache);
+            }
+            SafeInitialPart::Initial(name) => {
+                let field = Field::Named(name.clone()).var();
+                if last {
+                    return builder.get_leaf(read(field));
+                }
+                let initial = builder.get_leaf(Variable::Initial(Box::new(field)));
+                compiler.emit_ins(Instruction::GetVar(initial));
+                compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+                builder = super::chain_builder::ChainBuilder::begin(Variable::Cache);
+            }
+        }
+    }
+    unreachable!("segments are never empty")
 }
 
 const NAMED_COLOURS: &[(&str, &[u8])] = &[
@@ -1025,3 +1170,5 @@ fn rgb2num_const(compiler: &Compiler, args: &[Expression]) -> Option<Vec<u8>> {
 pub(super) fn rgb2num_is_constant(compiler: &Compiler, args: &[Expression]) -> bool {
     rgb2num_space(compiler, args).is_some() && colour_const(compiler, &args[0]).is_some()
 }
+
+const TEXT_EMBED_WITHOUT_ARGUMENT: &str = "`text()` with an empty embed in its format string and no matching argument (such as `text(\"[]\")`): DreamMaker refuses it with \"too few arguments\"";

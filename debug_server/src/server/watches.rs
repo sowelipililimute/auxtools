@@ -1,4 +1,4 @@
-use auxtools::raw_types::values::Value as RawValue;
+use auxtools::internals::raw_types::values::Value as RawValue;
 
 use super::*;
 
@@ -60,7 +60,7 @@ unsafe fn frames_from(mut ctx: *mut raw_types::procs::ExecutionContext) -> Vec<(
 		while !ctx.is_null() {
 			let instance = *(*ctx).proc_instance();
 			frames.push((instance_id(instance), (*instance).proc));
-			ctx = *(*ctx).parent_context();
+			ctx = *(*ctx).next_context();
 		}
 	}
 	frames
@@ -85,11 +85,11 @@ impl Watches {
 		self.watched.retain(|watch| watch.client != client);
 	}
 
-	fn slot_of(frame: &debug::StackFrame, name: &str) -> Result<Option<Slot>, String> {
+	fn slot_of(frame: &debug::StackFrame, asleep: bool, name: &str) -> Result<Option<Slot>, String> {
 		if name == "." {
 			return Ok(Some(Slot::Dot));
 		}
-		let visible = values::visible_locals(frame);
+		let visible = values::visible_locals(frame, asleep);
 		let mut locals = visible.iter().enumerate().filter(|(_, local)| local.as_deref() == Some(name));
 		match (locals.next(), locals.next()) {
 			(Some((index, _)), None) => return Ok(Some(Slot::Local(index))),
@@ -103,10 +103,10 @@ impl Watches {
 		let now = unsafe { read_slot(frame.context, slot) }.ok_or("frame has no such variable")?;
 		let place = Place::Slot {
 			instance: unsafe { instance_id(frame.instance) },
-			proc: frame.proc.id,
+			proc: frame.proc.id(),
 			slot
 		};
-		Ok((place, unsafe { Value::from_raw(now) }))
+		Ok((place, unsafe { Value::from_raw_borrowed(now) }))
 	}
 }
 
@@ -120,13 +120,12 @@ impl Server {
 		let mut changed: Vec<(usize, RawValue)> = vec![];
 		let mut over: Vec<(u32, &'static str)> = vec![];
 
-		self.eval.in_eval = true;
-		auxtools::instruction_hook::hear_all();
+		auxtools::internals::instruction_hook::hear_all();
 		for (index, watch) in self.watches.watched.iter().enumerate() {
 			match &watch.place {
-				Place::Pointer(pointer) => match auxtools::pointer::read_raw(pointer) {
+				Place::Pointer(pointer) => match auxtools::internals::pointer::read_raw(pointer) {
 					Some(now) => {
-						if !same(now, watch.last.raw) {
+						if !same(now, watch.last.raw()) {
 							changed.push((index, now));
 						}
 					}
@@ -142,13 +141,13 @@ impl Server {
 						continue;
 					}
 					unsafe {
-						if (*instance).proc != *proc || crate::instruction_hooking::starts_call(ctx) {
+						if (*instance).proc != *proc || self.stepping.starts_call(ctx) {
 							over.push((watch.id, "target proc ended"));
 							continue;
 						}
 						match read_slot(ctx, *slot) {
 							Some(now) => {
-								if !same(now, watch.last.raw) {
+								if !same(now, watch.last.raw()) {
 									changed.push((index, now));
 								}
 							}
@@ -158,8 +157,7 @@ impl Server {
 				}
 			}
 		}
-		self.eval.in_eval = false;
-		self.eval.eval_error = None;
+		Evaluation::forget_error();
 
 		if changed.is_empty() && over.is_empty() {
 			return None;
@@ -168,7 +166,7 @@ impl Server {
 		let mut changes = vec![];
 		for (index, now) in changed {
 			let watch = &mut self.watches.watched[index];
-			let now = unsafe { Value::from_raw(now) };
+			let now = unsafe { Value::from_raw_borrowed(now) };
 			let before = std::mem::replace(&mut watch.last, now.clone());
 			changes.push((watch.id, before, now));
 		}
@@ -205,8 +203,7 @@ impl Server {
 						if !std::mem::replace(&mut watch.told, true) {
 							let client = watch.client;
 							let message = format!(
-								"Data breakpoint on {}: condition `{}` failed: {}. Changes where the condition fails are skipped. This message is \
-								 shown once.",
+								"Data breakpoint on {}: condition `{}` failed: {}. Changes where the condition fails are skipped.",
 								name, condition, error
 							);
 							self.tell(client, Response::ConditionFailed { message });
@@ -236,36 +233,54 @@ impl Server {
 	}
 
 	pub(super) fn refresh_watches(&mut self) {
+		if let Some(state) = self.pause.state.as_mut() {
+			state.invalidate_stacks();
+		}
 		if self.watches.watched.is_empty() {
 			return;
 		}
-		let frames: Vec<(u32, *mut raw_types::procs::ExecutionContext)> = match &self.pause.state {
-			Some(state) => {
-				let asleep = state.suspended.get().map(|stacks| stacks.iter().flatten());
-				state
+		let need_slots = self.watches.watched.iter().any(|watch| matches!(watch.place, Place::Slot { .. }));
+		let frames: Vec<(u32, *mut raw_types::procs::ExecutionContext)> = match (&self.pause.state, need_slots) {
+			(Some(state), true) => {
+				let active: Vec<_> = state
 					.active()
 					.iter()
-					.chain(asleep.into_iter().flatten())
 					.map(|frame| (unsafe { instance_id(frame.instance) }, frame.context))
-					.collect()
+					.collect();
+				let missing_slot = self.watches.watched.iter().any(|watch| match watch.place {
+					Place::Slot { instance, .. } => !active.iter().any(|(id, _)| *id == instance),
+					Place::Pointer(_) => false
+				});
+				if missing_slot {
+					active
+						.into_iter()
+						.chain(
+							state
+								.suspended()
+								.iter()
+								.flatten()
+								.map(|frame| (unsafe { instance_id(frame.instance) }, frame.context))
+						)
+						.collect()
+				} else {
+					active
+				}
 			}
-			None => vec![]
+			_ => vec![]
 		};
-		let was_in_eval = std::mem::replace(&mut self.eval.in_eval, true);
-		auxtools::instruction_hook::hear_all();
+		auxtools::internals::instruction_hook::hear_all();
 		for watch in &mut self.watches.watched {
 			let now = match &watch.place {
-				Place::Pointer(pointer) => auxtools::pointer::read_raw(pointer),
+				Place::Pointer(pointer) => auxtools::internals::pointer::read_raw(pointer),
 				Place::Slot { instance, slot, .. } => frames
 					.iter()
 					.find(|(frame, _)| frame == instance)
 					.and_then(|(_, ctx)| unsafe { read_slot(*ctx, *slot) })
 			};
 			if let Some(now) = now {
-				watch.last = unsafe { Value::from_raw(now) };
+				watch.last = unsafe { Value::from_raw_borrowed(now) };
 			}
 		}
-		self.eval.in_eval = was_in_eval;
 	}
 
 	pub fn note_unwinding(&mut self, ctx: *mut raw_types::procs::ExecutionContext) {
@@ -282,7 +297,7 @@ impl Server {
 			return;
 		}
 		let unwound = std::mem::take(&mut self.watches.unwinding);
-		let asleep: Vec<_> = (debug::CallStacks::suspended_instances().into_iter())
+		let asleep: Vec<_> = (debug::CallStacks::suspended_instances(crate::byond()).into_iter())
 			.flat_map(|instance| unsafe { frames_from((*instance).context) })
 			.collect();
 		let ended: Vec<u32> = (self.watches.watched.iter())
@@ -333,7 +348,7 @@ impl Server {
 	}
 
 	fn pointer_to(&mut self, frame_id: Option<u32>, expression: &str, given: Vec<(String, Value)>) -> Result<Value, String> {
-		if !auxtools::pointer::readable() {
+		if !auxtools::internals::pointer::readable() {
 			return Err("pointer reads are unavailable in this BYOND build".to_owned());
 		}
 		let expression = format!("&({})", expression);
@@ -346,8 +361,8 @@ impl Server {
 			state.invalidate_stacks();
 		}
 		let pointer = pointer?;
-		let names_something = pointer.raw.tag == ValueTag::Pointer && pointer.to_string().is_ok_and(|text| !text.is_empty());
-		if !names_something || auxtools::pointer::read_raw(&pointer).is_none() {
+		let names_something = pointer.raw().tag == ValueTag::Pointer && pointer.format().is_ok_and(|text| !text.is_empty());
+		if !names_something || auxtools::internals::pointer::read_raw(&pointer).is_none() {
 			return Err(
 				"expression does not refer to a persistent target for a data breakpoint. Select an object variable, a list entry, or a global"
 					.to_owned()
@@ -359,7 +374,7 @@ impl Server {
 	fn watched_place(&mut self, place: &WatchPlace) -> Result<(Place, String, Value), String> {
 		const ITS_VARS: &str = "select a variable of this value to set a data breakpoint";
 		let pointed = |pointer: Value, name: String| -> Result<(Place, String, Value), String> {
-			let now = auxtools::pointer::read(&pointer).ok_or("data breakpoint target cannot be read")?;
+			let now = auxtools::internals::pointer::read(&pointer).ok_or("data breakpoint target cannot be read")?;
 			Ok((Place::Pointer(pointer), name, now))
 		};
 
@@ -371,8 +386,9 @@ impl Server {
 					if expression == "src" || expression == "usr" {
 						return Err(ITS_VARS.to_owned());
 					}
+					let asleep = self.pause.frame_asleep(*frame_id);
 					let frame = self.pause.get_stack_frame(*frame_id).ok_or("frame no longer exists")?;
-					if let Some(slot) = Watches::slot_of(frame, expression)? {
+					if let Some(slot) = Watches::slot_of(frame, asleep, expression)? {
 						let (place, now) = Watches::slot_place(frame, slot)?;
 						return Ok((place, expression.to_owned(), now));
 					}
@@ -399,8 +415,9 @@ impl Server {
 						if name == "src" || name == "usr" {
 							return Err(ITS_VARS.to_owned());
 						}
+						let asleep = self.pause.frame_asleep(frame);
 						let frame = self.pause.get_stack_frame(frame).ok_or("frame no longer exists")?;
-						let slot = Watches::slot_of(frame, name)?.ok_or_else(|| format!("frame has no local or argument named {}", name))?;
+						let slot = Watches::slot_of(frame, asleep, name)?.ok_or_else(|| format!("frame has no local or argument named {}", name))?;
 						let (place, now) = Watches::slot_place(frame, slot)?;
 						Ok((place, name.clone(), now))
 					}
@@ -409,13 +426,16 @@ impl Server {
 						pointed(pointer, name.clone())
 					}
 					Variables::Builtins => Err("BYOND built-in constants do not change".to_owned()),
-					Variables::ObjectVars(object, holder, _) => {
+					Variables::ObjectVars { object, expr: holder, .. } => {
 						let pointer = self.pointer_to(None, &format!("{}.{}", HOLDER, name), vec![(HOLDER.to_owned(), object)])?;
 						pointed(pointer, within(&holder, format!(".{}", name)))
 					}
-					Variables::ListContents(list, holder, _) => {
+					Variables::ListContents { list, expr: holder, .. } => {
+						if values::image_listed_by_name(&list).is_some() {
+							return Err(values::IMAGE_VARS_BY_POSITION.to_owned());
+						}
 						let number = values::entry_number(name).ok_or_else(|| format!("the list has no entry {}", name))?;
-						let runtime = |e: Runtime| format!("runtime error: {}", e.message);
+						let runtime = |e: Error| format!("runtime error: {}", e.message());
 						let entries = List::from_value(&list).map_err(runtime)?;
 						let key = if entries.is_alist() {
 							let (key, _) = entries
@@ -426,8 +446,9 @@ impl Server {
 								.ok_or("the list has changed")?;
 							Some(key)
 						} else {
-							let key = entries.get(number).map_err(runtime)?;
-							let has_value = key.raw.tag != ValueTag::Number && entries.get(&key).is_ok_and(|of_key| of_key.raw.tag != ValueTag::Null);
+							let key = crate::entry(&entries, number).map_err(runtime)?;
+							let has_value = key.raw().tag != ValueTag::Number
+								&& crate::entry(&entries, &key).is_ok_and(|of_key| of_key.raw().tag != ValueTag::Null);
 							has_value.then_some(key)
 						};
 						let pointer = match key {
@@ -449,7 +470,9 @@ impl Server {
 						])?;
 						pointed(pointer, entry.unwrap_or_else(|| name.clone()))
 					}
-					Variables::Pointee(pointer, holder, _) => pointed(pointer, within(&holder, String::new()).trim_start_matches('*').to_owned())
+					Variables::Pointee { pointer, expr: holder, .. } => {
+						pointed(pointer, within(&holder, String::new()).trim_start_matches('*').to_owned())
+					}
 				}
 			}
 		}

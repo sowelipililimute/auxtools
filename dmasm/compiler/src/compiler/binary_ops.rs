@@ -152,6 +152,7 @@ pub(super) fn emit(
     rhs: Expression,
 ) -> Result<EvalKind, CompileError> {
     let mul_lhs = std::mem::take(&mut compiler.mul_lhs);
+    let value_discarded = std::mem::take(&mut compiler.value_discarded);
     let associative = matches!(
         op,
         BinaryOp::Add | BinaryOp::Mul | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
@@ -202,8 +203,9 @@ pub(super) fn emit(
                     compiler.cache = None;
                 }
                 let only = operands.pop().unwrap();
-                let kind = compiler.emit_expr(only)?;
-                return compiler.emit_move_to_stack(kind);
+                compiler.value_discarded = value_discarded;
+                let kind = compiler.emit_expr_or_flag(only)?;
+                return compiler.emit_move_to_stack_or_flag(kind);
             }
 
             let label = format!("LAB_{:0>4X}", compiler.label_count);
@@ -297,6 +299,11 @@ pub(super) fn emit(
                 }
             }
 
+            if op == BinaryOp::Eq {
+                compiler.emit_ins(Instruction::Teq);
+                compiler.emit_ins(Instruction::Pop);
+                return Ok(EvalKind::Flag { after_pop: true });
+            }
             match op {
                 BinaryOp::Add => compiler.emit_ins(Instruction::Add),
                 BinaryOp::Sub => compiler.emit_ins(Instruction::Sub),
@@ -304,11 +311,6 @@ pub(super) fn emit(
                 BinaryOp::Div => compiler.emit_ins(Instruction::Div),
                 BinaryOp::Pow => compiler.emit_ins(Instruction::Pow),
                 BinaryOp::Mod => compiler.emit_ins(Instruction::Mod),
-                BinaryOp::Eq => {
-                    compiler.emit_ins(Instruction::Teq);
-                    compiler.emit_ins(Instruction::Pop);
-                    compiler.emit_ins(Instruction::GetFlag);
-                }
                 BinaryOp::NotEq => compiler.emit_ins(Instruction::Tne),
                 BinaryOp::Less => compiler.emit_ins(Instruction::Tl),
                 BinaryOp::LessEq => compiler.emit_ins(Instruction::Tle),
@@ -347,8 +349,7 @@ pub(super) fn emit(
                 }
             }
 
-            compiler.emit_ins(Instruction::GetFlag);
-            EvalKind::Stack
+            EvalKind::Flag { after_pop: false }
         }
 
         BinaryOp::To => {

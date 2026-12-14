@@ -1,5 +1,9 @@
 const NAME = /[A-Za-z_][A-Za-z0-9_]*/y;
 const KEYWORD = /^(var|proc|verb|if|else|for|while|do|switch|return|new|del|in|to|as|set|try|catch|throw|goto|break|continue|spawn|step|null|global|static|const|tmp)$/;
+const CALL_OPEN = /^\s*\(/;
+const NUMBER_DOT_PREFIX = /(^|[^A-Za-z0-9_])[0-9][A-Za-z0-9_]*\.$/;
+const ROOT_SCOPE_PREFIX = /(^|[^A-Za-z0-9_\])"])::$/;
+const MEMBER_JOIN = /\s*(\?\.|\?:|\.|:)\s*$/;
 
 function nameAt(line, column) {
 	let start = column;
@@ -33,9 +37,9 @@ function inTextOrComment(line, position) {
 	return quoted;
 }
 
-function brackets(line) {
+function openingBracketByClose(line) {
 	const opened = [];
-	const opens = new Map();
+	const byClose = new Map();
 	let quoted = false;
 	for (let i = 0; i < line.length; i++) {
 		const c = line[i];
@@ -52,17 +56,67 @@ function brackets(line) {
 		} else if (c === "]" || c === ")") {
 			const open = opened.pop();
 			if (open !== undefined && line[open] === (c === "]" ? "[" : "(")) {
-				opens.set(i, open);
+				byClose.set(i, open);
 			}
 		}
 	}
-	return opens;
+	return byClose;
 }
 
-function operandStart(line, end, opens) {
+function separates(line, colon, ternaryOpen) {
+	const before = line[colon - 1];
+	if (before === undefined || /\s/.test(before)) {
+		return true;
+	}
+	if (before === ":") {
+		return false;
+	}
+	const word = /(::)?([A-Za-z0-9_]+)$/.exec(line.slice(0, colon));
+	if (word && !word[1] && !/^[0-9]/.test(word[2])) {
+		return false;
+	}
+	return ternaryOpen();
+}
+
+function ternaryOpenAt(line, colon) {
+	const unclosed = [0];
+	const open = () => unclosed[unclosed.length - 1] > 0;
+	let quoted = false;
+	for (let i = 0; i < colon; i++) {
+		const c = line[i];
+		if (quoted) {
+			if (c === "\\") {
+				i++;
+			} else if (c === '"') {
+				quoted = false;
+			}
+		} else if (c === '"') {
+			quoted = true;
+		} else if (c === "[" || c === "(") {
+			unclosed.push(0);
+		} else if ((c === "]" || c === ")") && unclosed.length > 1) {
+			unclosed.pop();
+		} else if (c === "?") {
+			if (line[i + 1] === "." || line[i + 1] === ":") {
+				i++;
+			} else if (line[i + 1] !== "[") {
+				unclosed[unclosed.length - 1]++;
+			}
+		} else if (c === ":") {
+			if (line[i + 1] === ":") {
+				i++;
+			} else if (separates(line, i, open) && open()) {
+				unclosed[unclosed.length - 1]--;
+			}
+		}
+	}
+	return open();
+}
+
+function operandStart(line, end, openingByClose) {
 	let at = end;
-	while (line[at - 1] === "]" && opens.has(at - 1)) {
-		at = opens.get(at - 1);
+	while (line[at - 1] === "]" && openingByClose.has(at - 1)) {
+		at = openingByClose.get(at - 1);
 		if (line[at - 1] === "?") {
 			at--;
 		}
@@ -72,15 +126,15 @@ function operandStart(line, end, opens) {
 }
 
 function expressionAt(line, column) {
-	const opens = brackets(line);
+	const openingByClose = openingBracketByClose(line);
 	let start;
 	let end;
-	if (line[column] === "]" && opens.has(column)) {
+	if (line[column] === "]" && openingByClose.has(column)) {
 		if (inTextOrComment(line, column)) {
 			return undefined;
 		}
 		end = column + 1;
-		start = operandStart(line, end, opens);
+		start = operandStart(line, end, openingByClose);
 		if (start === undefined) {
 			return undefined;
 		}
@@ -90,27 +144,28 @@ function expressionAt(line, column) {
 			return undefined;
 		}
 		[start, end] = name;
-		if (/^\s*\(/.test(line.slice(end))) {
+		if (CALL_OPEN.test(line.slice(end))) {
 			return undefined;
 		}
 		if (KEYWORD.test(line.slice(start, end))) {
 			return undefined;
 		}
-		if (/(^|[^A-Za-z0-9_])[0-9][A-Za-z0-9_]*\.$/.test(line.slice(0, start))) {
+		if (NUMBER_DOT_PREFIX.test(line.slice(0, start))) {
 			return undefined;
 		}
 	}
 
+	const separatesAt = (colon) => separates(line, colon, () => ternaryOpenAt(line, colon));
 	for (;;) {
-		if (/(^|[^A-Za-z0-9_\])"])::$/.test(line.slice(0, start))) {
+		if (ROOT_SCOPE_PREFIX.test(line.slice(0, start))) {
 			start -= 2;
 			break;
 		}
-		const joined = /\s*(\?\.|\?:|\.|:)\s*$/.exec(line.slice(0, start));
-		if (!joined || (/:$/.test(joined[1]) && /\s:\s*$/.test(line.slice(0, start)))) {
+		const joined = MEMBER_JOIN.exec(line.slice(0, start));
+		if (!joined || (joined[1] === ":" && separatesAt(joined.index + joined[0].indexOf(":")))) {
 			break;
 		}
-		const before = operandStart(line, joined.index, opens);
+		const before = operandStart(line, joined.index, openingByClose);
 		if (before === undefined) {
 			return undefined;
 		}

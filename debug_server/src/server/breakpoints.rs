@@ -28,6 +28,11 @@ pub(super) struct Breakpoints {
 	pub(super) claims: Claims
 }
 
+struct Removal {
+	success: bool,
+	skipped: u32
+}
+
 impl Breakpoints {
 	pub(super) fn new() -> Self {
 		Self { claims: HashMap::new() }
@@ -41,29 +46,83 @@ impl Breakpoints {
 		}
 	}
 
-	pub(super) fn expression_error(proc: &Proc, condition: &str) -> Option<String> {
-		let mut names = vec![".".to_owned(), "usr".to_owned(), "src".to_owned()];
+	pub(super) fn proc_owner(proc: &Proc) -> Option<&str> {
+		let path = proc.path();
+		if let Some(ty) = path.strip_suffix(" (init)") {
+			return ty.starts_with('/').then_some(ty);
+		}
+		let (owner, _) = path.rsplit_once('/')?;
+		let owner = owner.strip_suffix("/proc").or_else(|| owner.strip_suffix("/verb")).unwrap_or(owner);
+		(!owner.is_empty()).then_some(owner)
+	}
+
+	fn unresolved_global_call(nodes: &[dmasm::Node]) -> Option<String> {
+		for node in nodes {
+			let dmasm::Node::Instruction(instruction, _) = node else {
+				continue;
+			};
+			let path = match instruction {
+				dmasm::Instruction::CallGlob(_, proc) | dmasm::Instruction::CallGlobalArgList(proc) => &proc.0,
+				_ => continue
+			};
+			if crate::assemble_env::AssembleEnv::proc_index(path).is_none() {
+				return Some(path.clone());
+			}
+		}
+		None
+	}
+
+	fn expression_error(proc: &Proc, condition: &str, receiver: &std::cell::OnceCell<std::sync::Arc<hot_reload::ReceiverMembers>>) -> Option<String> {
+		let mut names = vec![
+			".".to_owned(),
+			"usr".to_owned(),
+			"src".to_owned(),
+			"args".to_owned(),
+			eval::GLOBALS.to_owned(),
+		];
 		names.extend(proc.parameter_names().iter().map(String::from));
 		names.extend(proc.local_names().iter().map(String::from));
 		let names: Vec<&str> = names.iter().map(String::as_str).collect();
-		let condition = match crate::macros::expand(condition) {
+		let condition = match crate::macros::expand(condition, crate::macros::Place {
+			file: Some(""),
+			line: Some(0)
+		}) {
 			Ok(condition) => condition,
 			Err(e) => return Some(e)
 		};
-		dmasm::compiler::compile_expr_for(&condition, &names, crate::world_byond())
-			.err()
-			.map(|e| e.to_string())
+		let owner = Self::proc_owner(proc);
+		let members = || {
+			receiver.get_or_init(|| {
+				owner.map(hot_reload::receiver_members).unwrap_or_else(|| {
+					std::sync::Arc::new(hot_reload::ReceiverMembers::Known {
+						vars: std::collections::HashSet::new(),
+						procs: std::collections::HashSet::new()
+					})
+				})
+			})
+		};
+		let has_src_var = |name: &str| owner.is_some() && members().has_var(name);
+		let has_src_proc = |name: &str| owner.is_some() && members().has_proc(name);
+		let compiled = eval::with_expr_scope(Some(proc), &has_src_var, &has_src_proc, |scope| {
+			dmasm::compiler::compile_expr_in(&condition, &names, Some(scope), crate::world_byond())
+		});
+		let nodes = match compiled {
+			Ok(nodes) => nodes,
+			Err(e) => return Some(eval::CodeError::compiled(e).into_message())
+		};
+		Self::unresolved_global_call(&nodes)
+			.map(|path| eval::CodeError::assembled(dmasm::assembler::AssembleError::ProcNotFound(path)).into_message())
 	}
 
 	fn trigger_error(proc: &Proc, condition: Option<&str>, log: Option<&[LogPart]>) -> Option<String> {
+		let receiver = std::cell::OnceCell::new();
 		let condition_error = condition
-			.and_then(|condition| Self::expression_error(proc, condition))
+			.and_then(|condition| Self::expression_error(proc, condition, &receiver))
 			.map(|e| format!("condition failed to compile: {}", e));
 		condition_error.or_else(|| {
 			log.into_iter().flatten().find_map(|part| match part {
-				LogPart::Expr(expression) => {
-					Self::expression_error(proc, expression).map(|e| format!("log message expression {{{}}} failed to compile: {}", expression, e))
-				}
+				LogPart::Expr(expression) => Self::expression_error(proc, expression, &receiver)
+					.map(|e| format!("log message expression {{{}}} failed to compile: {}", expression, e)),
 				LogPart::Text(_) => None
 			})
 		})
@@ -75,15 +134,15 @@ impl Breakpoints {
 			.find_map(|(&at, claims)| claims.keys().find(|who| who.client == client && who.id == id).map(|&who| (at, who)))
 	}
 
-	fn remove(&mut self, (key, who): ((raw_types::procs::ProcId, u16), Claimant)) -> (bool, u32) {
+	fn remove(&mut self, (key, who): ((raw_types::procs::ProcId, u16), Claimant)) -> Removal {
 		let claims = self.claims.entry(key).or_default();
 		let skipped = claims.remove(&who).map_or(0, |claim| claim.skipped);
 		if !claims.is_empty() {
-			return (true, skipped);
+			return Removal { success: true, skipped };
 		}
 		self.claims.remove(&key);
-		let unhooked = Proc::from_id(key.0).is_some_and(|proc| unhook_instruction(&proc, key.1.into()).is_ok());
-		(unhooked, skipped)
+		let success = crate::proc_by_id(key.0).is_some_and(|proc| unhook_instruction(&proc, key.1.into()).is_ok());
+		Removal { success, skipped }
 	}
 
 	pub(super) fn forget_client(&mut self, id: ClientId) {
@@ -96,7 +155,7 @@ impl Breakpoints {
 		}
 		for (proc, offset) in unclaimed {
 			self.claims.remove(&(proc, offset));
-			if let Some(proc) = Proc::from_id(proc) {
+			if let Some(proc) = crate::proc_by_id(proc) {
 				let _ = unhook_instruction(&proc, offset as u32);
 			}
 		}
@@ -127,9 +186,9 @@ impl Server {
 			});
 			return;
 		};
-		let on_entry = !exact && instruction.offset == 0;
+		let on_entry = !exact && instruction.offset_words == 0;
 		if !exact {
-			instruction.offset = Breakpoints::breakpoint_offset(&proc, instruction.offset);
+			instruction.offset_words = Breakpoints::breakpoint_offset(&proc, instruction.offset_words);
 		}
 
 		if let Some(reason) = Breakpoints::trigger_error(&proc, condition.as_deref(), log.as_deref()) {
@@ -139,15 +198,15 @@ impl Server {
 			return;
 		}
 		if let Some(old) = self.breakpoints.find(client, id) {
-			self.breakpoints.remove(old);
+			let _ = self.breakpoints.remove(old);
 		}
-		if hook_instruction(&proc, instruction.offset).is_err() {
+		if hook_instruction(&proc, instruction.offset_words).is_err() {
 			self.answer(Response::BreakpointSet {
 				result: BreakpointSetResult::Failed
 			});
 			return;
 		}
-		let key = (proc.id, instruction.offset as u16);
+		let key = (proc.id(), instruction.offset_words as u16);
 		self.breakpoints
 			.claims
 			.entry(key)
@@ -171,7 +230,7 @@ impl Server {
 			line,
 			at: InstructionRef {
 				proc: unnamed::proc_ref(proc),
-				offset: offset.into()
+				offset_words: offset.into()
 			},
 			file
 		}
@@ -185,7 +244,7 @@ impl Server {
 			});
 			return;
 		};
-		let Some(proc) = Proc::from_id(proc_id) else {
+		let Some(proc) = crate::proc_by_id(proc_id) else {
 			self.answer(Response::BreakpointSet {
 				result: BreakpointSetResult::Failed
 			});
@@ -222,7 +281,7 @@ impl Server {
 			self.answer(Response::BreakpointUnset { success: false, skipped: 0 });
 			return;
 		};
-		let (success, skipped) = self.breakpoints.remove((key, who));
+		let Removal { success, skipped } = self.breakpoints.remove((key, who));
 		self.answer(Response::BreakpointUnset { success, skipped });
 	}
 
@@ -230,18 +289,18 @@ impl Server {
 		let client = self.sessions.requester();
 		let mut placed = vec![];
 		for (&(proc, offset), claims) in &self.breakpoints.claims {
-			let Some(proc) = Proc::from_id(proc) else {
+			let Some(proc) = crate::proc_by_id(proc) else {
 				continue;
 			};
 			let named = unnamed::proc_ref(&proc);
-			let unlinked = unnamed::find(&named.path, named.override_id).is_none_or(|found| found.id != proc.id);
+			let unlinked = unnamed::find(&named.path, named.override_id).is_none_or(|found| found.id() != proc.id());
 			for who in claims.keys().filter(|who| Some(who.client) == client) {
 				let (file, line) = Codes::breakpoint_place(&proc, offset.into());
 				placed.push(PlacedBreakpoint {
 					id: who.id,
 					at: InstructionRef {
 						proc: named.clone(),
-						offset: offset.into()
+						offset_words: offset.into()
 					},
 					file,
 					line,
@@ -259,11 +318,13 @@ impl Server {
 			match part {
 				LogPart::Text(text) => message.push_str(text),
 				LogPart::Expr(expression) => {
-					match self.eval_expr_plain(EvalRequest::new(Some(0), expression)).value {
-						Ok(value) => message.push_str(&value.as_string().unwrap_or_else(|_| values::stringify(&value))),
+					match self.eval_expr(EvalRequest::new(Some(0), expression)).value {
+						Ok(value) => message.push_str(&value.to_string_lossy().unwrap_or_else(|_| values::stringify(&value))),
 						Err(error) => message.push_str(&format!("{{{}: {}}}", expression, error))
 					}
-					self.pause.state.as_mut().unwrap().invalidate_stacks();
+					if let Some(state) = self.pause.state.as_mut() {
+						state.invalidate_stacks();
+					}
 				}
 			}
 		}
@@ -303,7 +364,9 @@ impl Server {
 					.value
 					.map(|result| result.is_truthy());
 
-				self.pause.state.as_mut().unwrap().invalidate_stacks();
+				if let Some(state) = self.pause.state.as_mut() {
+					state.invalidate_stacks();
+				}
 				match passed {
 					Ok(true) => {}
 					Ok(false) => continue,
@@ -333,7 +396,7 @@ impl Server {
 				.as_ref()
 				.and_then(|state| state.active().get(1))
 				.map(|frame| self.codes.frame_info(frame, 1, false));
-			let logged = Proc::from_id(proc).map(|proc| {
+			let logged = crate::proc_by_id(proc).map(|proc| {
 				let place = unnamed::proc_ref(&proc);
 				let (file, line) = Codes::place_of(&proc, offset as u32);
 				Response::Log {
@@ -361,7 +424,7 @@ impl Server {
 		if std::mem::replace(&mut claim.told, true) {
 			return;
 		}
-		let place = match Proc::from_id(key.0) {
+		let place = match crate::proc_by_id(key.0) {
 			Some(proc) => match Codes::place_of(&proc, key.1 as u32) {
 				(Some(file), Some(line)) => format!(" at {}:{}", file, line),
 				_ => format!(" in {}", unnamed::proc_name(&proc))
@@ -369,7 +432,7 @@ impl Server {
 			None => String::new()
 		};
 		let message = format!(
-			"Breakpoint{}: condition `{}` failed: {}. Hits where the condition fails are skipped. This message is shown once.",
+			"Breakpoint{}: condition `{}` failed: {}. Hits where the condition fails are skipped.",
 			place, condition, error
 		);
 		self.tell(client.client, Response::ConditionFailed { message });

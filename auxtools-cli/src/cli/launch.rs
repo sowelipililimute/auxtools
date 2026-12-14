@@ -63,11 +63,7 @@ pub fn start_detached(args: &args::Launch, replaces_args: bool) -> Result<Detach
 fn options(args: &args::Launch, replaces_args: bool) -> Result<Options> {
 	let dmb = absolute(&args.dmb)?;
 	if !dmb.is_file() {
-		return Err(format!(
-			"{} does not exist. The launcher does not build the .dmb, so compile it first.",
-			dmb.display()
-		)
-		.into());
+		return Err(format!("{} does not exist. Compile the .dmb first.", dmb.display()).into());
 	}
 
 	let program = match &args.server {
@@ -206,8 +202,9 @@ fn run(options: &Options, detached: bool) -> Result<()> {
 		coverage: options.lcov.is_some() || options.cobertura.is_some()
 	})));
 
-	interrupts::listen(inputs.clone(), printer.clone());
-	adapter::serve(out, inputs, &receiver, Default::default());
+	let leaving = Arc::new(AtomicBool::new(false));
+	interrupts::listen(inputs.clone(), printer.clone(), leaving.clone());
+	adapter::serve(out, inputs, &receiver, leaving);
 	interrupts::done();
 
 	let outcome = outcome.lock().unwrap();
@@ -413,7 +410,7 @@ mod interrupts {
 	static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 	static DONE: AtomicBool = AtomicBool::new(false);
 
-	pub fn listen(inputs: mpsc::Sender<Input>, printer: Arc<Printer>) {
+	pub fn listen(inputs: mpsc::Sender<Input>, printer: Arc<Printer>, leaving: Arc<AtomicBool>) {
 		catch();
 		std::thread::spawn(move || {
 			let mut seen = 0;
@@ -423,13 +420,14 @@ mod interrupts {
 				if now == seen {
 					continue;
 				}
-				let asked = if seen == 0 {
+				let asked = if seen == 0 && now == 1 {
 					printer.line("Interrupted: requesting graceful shutdown. Interrupt again to terminate the world.");
 					Ask::Stop
 				} else {
 					printer.line("Interrupted again: terminating the world");
 					Ask::Kill
 				};
+				leaving.store(true, Ordering::Relaxed);
 				seen = now;
 				if inputs.send(Input::Asked(asked)).is_err() {
 					return;
@@ -470,11 +468,8 @@ mod interrupts {
 			}
 			1
 		}
-		extern "system" {
-			fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
-		}
 		unsafe {
-			SetConsoleCtrlHandler(Some(interrupted), 1);
+			winapi::um::consoleapi::SetConsoleCtrlHandler(Some(interrupted), 1);
 		}
 	}
 }

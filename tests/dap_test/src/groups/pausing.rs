@@ -60,12 +60,10 @@ pub fn run() {
 
 	world.eval_global("idle_ticks = 30");
 	world.wait_output("dap: idling");
-	loop {
-		let ticks = world.eval_global("ticks");
-		std::thread::sleep(Duration::from_millis(30));
-		if world.eval_global("ticks") == ticks {
-			break;
-		}
+	let deadline = std::time::Instant::now() + test_support::dap::TIMEOUT;
+	while world.eval_global("world.time > idle_from") != "1" {
+		assert!(std::time::Instant::now() < deadline, "the world's clock stopped while idling");
+		std::thread::sleep(Duration::from_millis(10));
 	}
 	world.request("pause", json!({ "threadId": 0 }));
 	let stop = world.stopped("pause");
@@ -179,6 +177,7 @@ pub fn run() {
 	ok("multiple sleeping threads");
 
 	world.eval_global("many = 150");
+	world.eval_global("auxtools_keepalive()");
 	world.break_on(&["leaf_1"]);
 	world.run("many");
 	world.stop_on("breakpoint", "/leaf", "leaf_1");

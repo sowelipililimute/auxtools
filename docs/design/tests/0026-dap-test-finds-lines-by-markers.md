@@ -1,16 +1,13 @@
 # Locating test lines in `dap_test` with `// @name` markers
 
-`dap_test` sets breakpoints and expects stops on many lines of its host world. Hard-coding line
-numbers in the tests would break whenever the host world is edited, so each target line ends with a
-`// @name` comment instead.
+`dap_test` locates its target lines with `// @name` comments at the end of host-world lines instead
+of hard-coded line numbers, so editing the host does not break the tests.
 
-`Marks::place` searches the `.dm` files under the host directory in sorted order, with
-subdirectories after files, and returns the first line ending with the requested marker. Because the
-first match wins, each marker name must appear only once across all host files:
-
-- These comments are test anchors rather than documentation. Removing comments from the host world
-  must preserve every `// @name` marker or replace the lookup.
-- Reusing a marker name makes the tests target whichever line `Marks::place` finds first.
+- These comments are test anchors, not documentation. Removing comments from the host world must
+  keep every `// @name` marker or replace the lookup.
+- `Marks::place` returns the first matching line and does not reject duplicates. Each marker name
+  must be unique across every `.dm` file under the host directory, because reusing one makes the
+  tests target whichever line is found first.
 
 ## Applies to
 

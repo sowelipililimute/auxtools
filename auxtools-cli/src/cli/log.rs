@@ -27,11 +27,7 @@ pub fn log(world: &mut World, args: &args::Log) -> Result<()> {
 		other => return Err(unexpected(&other))
 	};
 	if let Some(since) = args.since.filter(|since| first > since + 1) {
-		eprintln!(
-			"entries {} to {} are no longer in the journal (only the latest 4,000 entries are retained)",
-			since + 1,
-			first - 1
-		);
+		eprintln!("entries {} to {} are no longer in the journal", since + 1, first - 1);
 	}
 	let entries: Vec<&JournalEntry> = entries.iter().filter(|entry| shown(entry)).collect();
 	let skip = args.last.map_or(0, |last| entries.len().saturating_sub(last as usize));
@@ -294,8 +290,8 @@ pub fn block(entry: &JournalEntry) -> String {
 	let mut text = format!(
 		"#{} {} (world.time {}) {}",
 		entry.number,
-		clock(entry.time),
-		number(entry.world_time),
+		clock(entry.unix_ms),
+		number(entry.world_time_ds),
 		what
 	);
 	for line in more {
@@ -307,7 +303,7 @@ pub fn block(entry: &JournalEntry) -> String {
 
 pub fn describe(event: &JournalEvent) -> (String, Vec<String>) {
 	match event {
-		JournalEvent::Runtime { message, caught, stack } => {
+		JournalEvent::Runtime { message, caught, stack, .. } => {
 			let kind = if *caught { "caught runtime error" } else { "runtime error" };
 			(format!("{}: {}", kind, message), stack.iter().map(frame).collect())
 		}
@@ -397,12 +393,18 @@ pub fn clock(ms: u64) -> String {
 
 pub fn to_json(entry: &JournalEntry) -> serde_json::Value {
 	let mut value = match &entry.event {
-		JournalEvent::Runtime { message, caught, stack } => {
+		JournalEvent::Runtime {
+			message,
+			caught,
+			stack,
+			spawn
+		} => {
 			let top = stack.first();
 			json!({
 				"kind": "runtime",
 				"message": message,
 				"caught": caught,
+				"spawn": spawn,
 				"proc": top.map(|frame| &frame.proc),
 				"file": top.and_then(|frame| frame.file.as_ref()),
 				"line": top.and_then(|frame| frame.line),
@@ -436,8 +438,8 @@ pub fn to_json(entry: &JournalEntry) -> serde_json::Value {
 		})
 	};
 	value["number"] = entry.number.into();
-	value["time"] = entry.time.into();
-	value["world_time"] = entry.world_time.into();
+	value["time"] = entry.unix_ms.into();
+	value["world_time"] = entry.world_time_ds.into();
 	value
 }
 
@@ -450,8 +452,8 @@ mod tests {
 	fn runtime() -> JournalEntry {
 		JournalEntry {
 			number: 7,
-			time: 86_400_000 + 3_723_004,
-			world_time: 45.0,
+			unix_ms: 86_400_000 + 3_723_004,
+			world_time_ds: 45.0,
 			event: JournalEvent::Runtime {
 				message: "cannot read from list".to_owned(),
 				caught: false,
@@ -466,7 +468,8 @@ mod tests {
 						file: None,
 						line: None
 					},
-				]
+				],
+				spawn: None
 			}
 		}
 	}
@@ -497,6 +500,10 @@ mod tests {
 		let value = to_json(&runtime());
 		assert_eq!(value["kind"], "runtime");
 		assert_eq!(value["number"], 7);
+		assert_eq!(value["time"], 86_400_000 + 3_723_004);
+		assert_eq!(value["world_time"], 45.0);
+		assert!(value.get("unix_ms").is_none());
+		assert!(value.get("world_time_ds").is_none());
 		assert_eq!(
 			(&value["proc"], &value["file"], &value["line"]),
 			(&"/fail".into(), &"code.dm".into(), &30.into())

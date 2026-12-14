@@ -1,19 +1,34 @@
-//! Unchecked bindings to BYOND's internal data layouts and function entry
-//! points for supported builds.
+//! BYOND's raw value layout.
 //!
-//! Everything in this module is for BYOND's thread only. In `funcs`, each
-//! `extern "C"` wrapper calls BYOND and returns `1` on success or `0` if BYOND
-//! raised a runtime error, without taking or releasing references beyond what
-//! BYOND itself does. The `*_byond` function pointers and table pointers remain
-//! null until the library's first initialization.
-//!
-//! `procs::ExecutionContext` varies in layout across BYOND builds and must be
-//! read through its accessor methods rather than direct field access.
+//! [`values::Value`] pairs a [`values::ValueTag`] with a 4-byte
+//! [`values::ValueData`] payload. Because it is `Copy` and holds no BYOND
+//! reference, a raw value can outlive the object it names and is meaningful
+//! only within the world that produced it. Raw values are passed to the
+//! `unsafe` constructors on [`Value`](crate::Value) and received by
+//! [`RawProcHook`](crate::RawProcHook)s.
 
-pub mod funcs;
-pub mod lists;
-pub mod misc;
-pub mod procs;
-pub mod strings;
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) mod funcs;
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) mod lists;
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) mod misc;
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) mod procs;
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) mod strings;
 pub mod values;
-pub mod variables;
+
+pub(crate) const unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+	if ptr.is_null() || len == 0 {
+		return &[];
+	}
+	unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+pub(crate) const unsafe fn slice_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
+	if ptr.is_null() || len == 0 {
+		return &mut [];
+	}
+	unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+}

@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use dreammaker::ast::{
-    Expression, Follow, PropertyAccessKind, Spanned, Statement, Term, VarStatement,
+    Expression, Follow, PropertyAccessKind, Spanned, Statement, Term, VarStatement, VarType,
 };
 use dreammaker::objtree::TypeRef;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use dreammaker::{FileId, Location};
 use super::retargeted::Retargeted;
 use super::{const_value, value_location, var_constant, ConstValue, ProcReload, Refusal, Snapshot};
 use crate::diagnostic::{Diagnostic, Id};
-use crate::operands::{DMString, GlobalVar, Label, StaticScope, Variable};
+use crate::operands::{DMString, GlobalVar, Label, StaticScope, Value, Variable};
 use crate::{syntax, Instruction, Node};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,8 +22,6 @@ pub struct GlobalInit {
     #[cfg_attr(feature = "serde", serde(default))]
     pub table: usize,
     #[cfg_attr(feature = "serde", serde(default))]
-    pub proc_statics: BTreeMap<String, BTreeMap<String, usize>>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub owners: Vec<Option<StaticOwner>>,
 }
 
@@ -30,6 +29,194 @@ pub struct GlobalInit {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StaticOwner {
     pub proc: super::ProcKey,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub new: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltStatic {
+    pub name: String,
+    pub kind: BuiltStaticKind,
+    pub constant: bool,
+    pub computed: bool,
+    pub literal: Option<BuiltStaticValue>,
+    pub init_hash: Option<u64>,
+    pub init_reads: Vec<(String, Option<u32>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BuiltStaticValue {
+    Null,
+    Number(u32),
+    String(String),
+    Path(String),
+    Resource(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BuiltStaticKind {
+    Global,
+    Type(String),
+    Proc { proc: super::ProcKey, nth: u32 },
+}
+
+fn number_bits(n: f32) -> u32 {
+    if n == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        n.to_bits()
+    }
+}
+
+fn literal_from_const(value: &ConstValue) -> BuiltStaticValue {
+    match value {
+        ConstValue::Null => BuiltStaticValue::Null,
+        ConstValue::Number(n) => BuiltStaticValue::Number(number_bits(*n)),
+        ConstValue::String(s) => BuiltStaticValue::String(s.clone()),
+        ConstValue::Path(p) => BuiltStaticValue::Path(p.clone()),
+        ConstValue::Resource(r) => BuiltStaticValue::Resource(r.clone()),
+    }
+}
+
+fn literal_from_node(node: &Node) -> Option<BuiltStaticValue> {
+    match node {
+        Node::Instruction(Instruction::PushInt(n), _) => {
+            Some(BuiltStaticValue::Number(number_bits(*n as f32)))
+        }
+        Node::Instruction(Instruction::PushVal(Value::Null), _) => Some(BuiltStaticValue::Null),
+        Node::Instruction(Instruction::PushVal(Value::Number(n)), _) => {
+            Some(BuiltStaticValue::Number(number_bits(*n)))
+        }
+        Node::Instruction(Instruction::PushVal(Value::DMString(s)), _) => Some(
+            BuiltStaticValue::String(String::from_utf8_lossy(&s.0).into_owned()),
+        ),
+        Node::Instruction(Instruction::PushVal(Value::Path(p)), _) => {
+            Some(BuiltStaticValue::Path(p.clone()))
+        }
+        Node::Instruction(Instruction::PushVal(Value::Resource(r)), _) => {
+            Some(BuiltStaticValue::Resource(r.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn compiled_value_nodes(snapshot: &Snapshot, init: &Initializer<'_>) -> Option<Vec<Node>> {
+    let code = compiled(snapshot, init)?;
+    let mut value: Vec<Node> = code
+        .nodes
+        .into_iter()
+        .filter(|node| {
+            !matches!(
+                node,
+                Node::Comment(_)
+                    | Node::Instruction(Instruction::DbgFile(_) | Instruction::DbgLine(_), _)
+            )
+        })
+        .collect();
+    if matches!(
+        value[..],
+        [
+            ..,
+            Node::Instruction(Instruction::Ret, _),
+            Node::Instruction(Instruction::End, _)
+        ]
+    ) {
+        value.truncate(value.len() - 2);
+        Some(value)
+    } else {
+        None
+    }
+}
+
+pub fn init_fingerprint<D>(
+    nodes: &[Node<D>],
+    resolve_raw: impl Fn(u8, u32) -> Option<String>,
+) -> u64 {
+    fn feed(hash: &mut u64, bytes: &[u8]) {
+        for &byte in bytes {
+            *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+
+    let mut label_ids: HashMap<String, u32> = HashMap::new();
+    for node in nodes {
+        if let Node::Label(label) = node {
+            let next = label_ids.len() as u32;
+            label_ids.entry(label.to_string()).or_insert(next);
+        }
+    }
+
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    for node in nodes {
+        match node {
+            Node::Comment(_) => {}
+            Node::Label(label) => {
+                if let Some(&id) = label_ids.get(&label.to_string()) {
+                    feed(&mut hash, b"L:");
+                    feed(&mut hash, &id.to_le_bytes());
+                    feed(&mut hash, &[0]);
+                }
+            }
+            Node::Instruction(Instruction::DbgFile(_) | Instruction::DbgLine(_), _) => {}
+            Node::Instruction(Instruction::PushInt(n), _) => {
+                feed(&mut hash, b"Num:");
+                feed(&mut hash, &f64::from(*n).to_bits().to_le_bytes());
+                feed(&mut hash, &[0]);
+            }
+            Node::Instruction(Instruction::PushVal(Value::Number(x)), _) => {
+                let value = if *x == 0.0 { 0.0f64 } else { f64::from(*x) };
+                feed(&mut hash, b"Num:");
+                feed(&mut hash, &value.to_bits().to_le_bytes());
+                feed(&mut hash, &[0]);
+            }
+            Node::Instruction(Instruction::PushVal(Value::Path(path)), _) => {
+                feed(&mut hash, b"Path:");
+                feed(&mut hash, path.as_bytes());
+                feed(&mut hash, &[0]);
+            }
+            Node::Instruction(Instruction::PushVal(Value::Raw { tag: 0x20, data }), _) => {
+                if let Some(path) = resolve_raw(0x20, *data) {
+                    feed(&mut hash, b"Path:");
+                    feed(&mut hash, path.as_bytes());
+                } else {
+                    feed(&mut hash, b"Raw20:");
+                    feed(&mut hash, &data.to_le_bytes());
+                }
+                feed(&mut hash, &[0]);
+            }
+            Node::Instruction(
+                Instruction::PushVal(Value::Raw { tag: 0x29, .. } | Value::Prefab { .. }),
+                _,
+            ) => {
+                feed(&mut hash, b"Prefab");
+                feed(&mut hash, &[0]);
+            }
+            Node::Instruction(Instruction::PushVal(Value::Resource(path)), _) => {
+                let base = path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(path)
+                    .to_ascii_lowercase();
+                feed(&mut hash, b"Res:");
+                feed(&mut hash, base.as_bytes());
+                feed(&mut hash, &[0]);
+            }
+            Node::Instruction(ins, _) => {
+                let mut normalized = ins.clone();
+                for label in crate::compiler::labels_mut(&mut normalized) {
+                    let mapped = match label_ids.get(&label.to_string()) {
+                        Some(&id) => format!("L{id}"),
+                        None => "L?".to_owned(),
+                    };
+                    *label = Label::Named(mapped);
+                }
+                feed(&mut hash, normalized.to_string().as_bytes());
+                feed(&mut hash, &[0]);
+            }
+        }
+    }
+    hash
 }
 
 fn owners<'a>(
@@ -37,31 +224,16 @@ fn owners<'a>(
     world_key: impl Fn(&super::ProcKey) -> Option<super::ProcKey>,
 ) -> Vec<Option<StaticOwner>> {
     set.map(|init| {
-        let proc = world_key(init.proc.as_ref()?)?;
-        Some(StaticOwner { proc })
+        let key = init.proc.as_ref()?;
+        match world_key(key) {
+            Some(proc) => Some(StaticOwner { proc, new: false }),
+            None => Some(StaticOwner {
+                proc: key.clone(),
+                new: true,
+            }),
+        }
     })
     .collect()
-}
-
-fn proc_statics<'a>(
-    set: impl Iterator<Item = &'a Initializer<'a>>,
-) -> BTreeMap<String, BTreeMap<String, usize>> {
-    let mut procs: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-    for init in set {
-        let Some(path) = &init.proc_path else {
-            continue;
-        };
-        let count = init
-            .proc_static_names
-            .iter()
-            .filter(|s| **s == init.name)
-            .count();
-        procs
-            .entry(path.clone())
-            .or_default()
-            .insert(init.name.clone(), count);
-    }
-    procs
 }
 
 struct Initializer<'a> {
@@ -76,10 +248,11 @@ struct Initializer<'a> {
     proc_path: Option<String>,
     proc_static_names: Vec<String>,
     visible: Vec<(String, u32, String)>,
-    sized_list: bool,
+    later: Vec<(String, String)>,
     params: Vec<(String, String)>,
     scoped_late: bool,
     absolute: bool,
+    is_const: bool,
 }
 
 impl Initializer<'_> {
@@ -144,7 +317,7 @@ fn bound_statics<'v>(
 }
 
 impl Snapshot {
-    fn initializers(&self, procs: bool) -> Vec<Initializer<'_>> {
+    fn initializers(&self, procs: bool, include_consts: bool) -> Vec<Initializer<'_>> {
         let mut statics: Statics<'_> = HashMap::new();
         for (key, (_, name, index)) in self.procs.iter().filter(|_| procs) {
             let Some((ty, value)) = self.find(key) else {
@@ -164,18 +337,17 @@ impl Snapshot {
                 .iter()
                 .map(|p| (p.name.to_string(), p.var_type.type_path.to_string()))
                 .collect();
-            let proc_static_names: Vec<String> = found
-                .iter()
-                .map(|(_, var)| var.name.as_str().to_owned())
-                .collect();
+            let proc_static_names: Vec<String> =
+                found.iter().map(|(_, var)| var.name.to_owned()).collect();
             let declared = super::locals::declared(code);
             let mut seen: Vec<&str> = vec![];
             let proc_name = name;
             for (location, var) in found {
-                let name = var.name.as_str();
+                let name = var.name;
                 let number = seen.iter().filter(|n| **n == name).count();
                 seen.push(name);
-                if var.var_type.flags.is_const() {
+                let is_const = var.var_type.flags.is_const();
+                if is_const && !include_consts {
                     continue;
                 }
                 let nowhere = Location {
@@ -183,13 +355,17 @@ impl Snapshot {
                     line: 0,
                     column: 0,
                 };
-                let constant = match &var.value {
-                    None => Some(ConstValue::Null),
-                    Some(value) => value
-                        .simple_evaluate(nowhere)
-                        .ok()
-                        .as_ref()
-                        .and_then(const_value),
+                let constant = if is_const {
+                    Some(ConstValue::Null)
+                } else {
+                    match var.value {
+                        None => Some(ConstValue::Null),
+                        Some(value) => value
+                            .simple_evaluate(nowhere)
+                            .ok()
+                            .as_ref()
+                            .and_then(const_value),
+                    }
                 };
                 statics
                     .entry((ty.index().index(), proc_name.to_owned(), *index))
@@ -204,31 +380,25 @@ impl Snapshot {
                         location,
                         ty,
                         declared: var.var_type.type_path.to_string(),
-                        expression: var.value.as_ref(),
+                        expression: var.value,
                         constant,
                         proc_path: Some(proc_path.clone()),
                         proc_static_names: proc_static_names.clone(),
                         visible: super::visible_statics(&declared, name, number as u32),
-                        sized_list: false,
+                        later: super::later_statics(&declared, name, number as u32),
                         params: params.clone(),
                         scoped_late: false,
                         absolute: false,
+                        is_const,
                     });
             }
         }
         let mut computed = HashSet::new();
-        let mut declared: HashMap<FileId, Vec<u32>> = HashMap::new();
         for t in self.tree.iter_types() {
             for (name, var) in t.get().vars.iter() {
                 let Some(declaration) = &var.declaration else {
                     continue;
                 };
-                if procs && declaration.location.file != FileId::BUILTINS {
-                    declared
-                        .entry(declaration.location.file)
-                        .or_default()
-                        .push(declaration.location.line);
-                }
                 let flags = declaration.var_type.flags;
                 if declaration.location.file != FileId::BUILTINS
                     && !flags.is_const()
@@ -252,8 +422,8 @@ impl Snapshot {
         let mut walk = Walk {
             chains: self.include_chains(procs),
             computed,
-            declared,
             track_defaults: procs,
+            include_consts,
             ..Walk::default()
         };
         walk.ty(self, self.tree.root(), &mut statics);
@@ -338,8 +508,134 @@ impl Snapshot {
         chains
     }
 
+    pub fn built_statics(&self) -> Vec<BuiltStatic> {
+        let mut proc_names: HashSet<&str> = HashSet::new();
+        for key in self.procs() {
+            if let Some(code) = self.proc_code(key) {
+                for local in super::locals::declared(code) {
+                    proc_names.insert(local.name);
+                }
+            }
+        }
+        if proc_names.is_empty() {
+            return vec![];
+        }
+        let all = self.initializers(true, true);
+        let mut out = vec![];
+        for init in all {
+            if !proc_names.contains(init.name.as_str()) {
+                continue;
+            }
+            let kind = match &init.scope {
+                StaticScope::Global => BuiltStaticKind::Global,
+                StaticScope::Type(path) => BuiltStaticKind::Type(path.clone()),
+                StaticScope::Proc { nth, .. } => {
+                    let Some(proc) = init.proc.clone() else {
+                        continue;
+                    };
+                    BuiltStaticKind::Proc { proc, nth: *nth }
+                }
+            };
+            let mut computed = !init.is_const && init.constant.is_none();
+            let mut literal = None;
+            let (init_hash, init_reads) = if computed {
+                match compiled_value_nodes(self, &init) {
+                    Some(value) => {
+                        let folded = matches!(
+                            value.as_slice(),
+                            [Node::Instruction(
+                                Instruction::PushInt(_)
+                                    | Instruction::PushVal(
+                                        Value::Null
+                                            | Value::Number(_)
+                                            | Value::DMString(_)
+                                            | Value::Path(_)
+                                            | Value::Resource(_)
+                                            | Value::File
+                                    ),
+                                _
+                            )]
+                        );
+                        if folded {
+                            computed = false;
+                            literal = literal_from_node(&value[0]);
+                            (None, vec![])
+                        } else {
+                            let mut reads = vec![];
+                            for node in &value {
+                                let Node::Instruction(ins, _) = node else {
+                                    continue;
+                                };
+                                for var in ins.variables() {
+                                    for global in var.globals() {
+                                        let name =
+                                            String::from_utf8_lossy(&global.name.0).into_owned();
+                                        let own = match &global.scope {
+                                            Some(StaticScope::Proc { nth, .. }) => Some(*nth),
+                                            _ => None,
+                                        };
+                                        reads.push((name, own));
+                                    }
+                                }
+                            }
+                            (Some(init_fingerprint(&value, |_, _| None)), reads)
+                        }
+                    }
+                    None => (None, vec![]),
+                }
+            } else {
+                literal = if init.expression.is_none() {
+                    Some(BuiltStaticValue::Null)
+                } else if !init.is_const {
+                    init.constant.as_ref().map(literal_from_const)
+                } else {
+                    compiled_value_nodes(self, &init)
+                        .and_then(|nodes| {
+                            (nodes.len() == 1)
+                                .then(|| literal_from_node(&nodes[0]))
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            init.ty
+                                .get()
+                                .vars
+                                .get(init.name.as_str())
+                                .and_then(var_constant)
+                                .as_ref()
+                                .map(literal_from_const)
+                        })
+                        .or_else(|| {
+                            let nowhere = Location {
+                                file: FileId::UNKNOWN,
+                                line: 0,
+                                column: 0,
+                            };
+                            init.expression?
+                                .simple_evaluate(nowhere)
+                                .ok()
+                                .as_ref()
+                                .and_then(const_value)
+                                .as_ref()
+                                .map(literal_from_const)
+                        })
+                };
+                (None, vec![])
+            };
+            out.push(BuiltStatic {
+                name: init.name,
+                kind,
+                constant: init.is_const,
+                computed,
+                literal,
+                init_hash,
+                init_reads,
+            });
+        }
+        out
+    }
+
     pub fn global_init_proc(&self) -> Result<GlobalInit, String> {
-        let all = self.initializers(true);
+        let all = self.initializers(true, false);
         let (nodes, locals) = build(
             self,
             all.iter()
@@ -360,7 +656,6 @@ impl Snapshot {
                 warnings: vec![],
             },
             table: 0,
-            proc_statics: proc_statics(all.iter().filter(|i| i.constant.is_none())),
             owners: owners(all.iter().filter(|i| i.constant.is_none()), |key| {
                 Some(key.clone())
             }),
@@ -375,7 +670,7 @@ impl Snapshot {
             let mut statics = vec![];
             static_statements(code, None, &mut statics);
             statics.iter().any(|(_, var)| {
-                var.value.as_ref().is_some_and(|value| {
+                var.value.is_some_and(|value| {
                     let mut found = false;
                     syntax::walk_expression(value, &mut |node| found |= reads(node));
                     found
@@ -430,6 +725,7 @@ fn compiled(s: &Snapshot, init: &Initializer<'_>) -> Option<ProcReload> {
         value_location(expression, init.location),
         init.proc_path.as_deref(),
         &init.visible,
+        &init.later,
     )
     .ok()
 }
@@ -615,7 +911,9 @@ const LATE_TYPES: &[&str] = &[
 
 fn visited_late(byond: crate::ByondVersion, t: TypeRef) -> bool {
     let path = t.get().path.as_str();
-    if CORE_TYPES.contains(&path) || super::reparent::builtin_base(t).as_deref() != Some(path) {
+    if CORE_TYPES.contains(&path)
+        || super::reparent::builtin_base(byond, t).as_deref() != Some(path)
+    {
         return false;
     }
     if path == "/mutable_appearance" {
@@ -633,17 +931,15 @@ struct Walk<'a> {
     finishing: bool,
     last_pass: bool,
     track_defaults: bool,
+    include_consts: bool,
     defaults_waiting: HashMap<usize, usize>,
     computed: HashSet<(StaticScope, String)>,
     set: HashSet<(StaticScope, String)>,
     passed: HashSet<(StaticScope, String)>,
-    declared: HashMap<FileId, Vec<u32>>,
-    blocks: HashMap<FileId, HashMap<u32, Vec<u32>>>,
     types: HashSet<usize>,
     procs: HashSet<(usize, String)>,
     first: HashMap<usize, Option<Vec<u32>>>,
     chains: HashMap<FileId, Vec<u32>>,
-    texts: HashMap<FileId, Vec<String>>,
 }
 
 impl<'a> Walk<'a> {
@@ -656,32 +952,71 @@ impl<'a> Walk<'a> {
         at
     }
 
-    fn var_at(&mut self, snapshot: &Snapshot, location: Location) -> Vec<u32> {
-        if !self.blocks.contains_key(&location.file) {
-            self.line(snapshot, location);
-            let blocks = match (
-                self.texts.get(&location.file),
-                self.declared.get(&location.file),
-            ) {
-                (Some(lines), Some(declared)) => var_blocks(lines, declared),
-                _ => HashMap::new(),
-            };
-            self.blocks.insert(location.file, blocks);
-        }
-        let mut at = match self.chains.get(&location.file) {
-            Some(chain) => chain.clone(),
-            None => vec![u32::MAX],
-        };
-        if let Some(place) = self.blocks[&location.file].get(&location.line) {
-            at.extend(place);
-        }
-        at.extend([location.line, location.column as u32]);
+    fn at_ordered(&self, location: Location, order: u32) -> Vec<u32> {
+        let mut at = self.at(location);
+        at.push(order);
         at
     }
 
-    fn absolute_order(&mut self, snapshot: &Snapshot, root: TypeRef<'a>) -> HashMap<&'a str, u32> {
+    fn block_prefixes<'b>(
+        &self,
+        t: TypeRef<'b>,
+    ) -> HashMap<(dreammaker::objtree::VarBlock, Vec<&'b str>), Vec<u32>> {
+        let mut first: HashMap<(dreammaker::objtree::VarBlock, Vec<&'b str>), Vec<u32>> =
+            HashMap::new();
+        for var in t.get().vars.values() {
+            let Some(declaration) = &var.declaration else {
+                continue;
+            };
+            if declaration.location.file == FileId::BUILTINS
+                || (t.is_root() && declaration.syntax.absolute)
+            {
+                continue;
+            }
+            let Some(block) = declaration.syntax.block else {
+                continue;
+            };
+            let path = &declaration.syntax.path;
+            for n in 0..path.len() {
+                let prefix: Vec<&'b str> =
+                    path[..=n].iter().map(|(part, _)| part.as_str()).collect();
+                let at = self.at_ordered(path[n].1, declaration.syntax.parse_order);
+                first
+                    .entry((block, prefix))
+                    .and_modify(|seen| {
+                        if at < *seen {
+                            *seen = at.clone();
+                        }
+                    })
+                    .or_insert(at);
+            }
+        }
+        first
+    }
+
+    fn var_at(
+        &self,
+        declaration: &dreammaker::objtree::VarDeclaration,
+        block_prefixes: &HashMap<(dreammaker::objtree::VarBlock, Vec<&str>), Vec<u32>>,
+    ) -> Vec<u32> {
+        let Some(block) = declaration.syntax.block else {
+            return self.at_ordered(declaration.location, declaration.syntax.parse_order);
+        };
+        let mut at = self.at_ordered(block.location, block.parse_order);
+        let path = &declaration.syntax.path;
+        for n in 0..path.len() {
+            let prefix: Vec<&str> = path[..=n].iter().map(|(part, _)| part.as_str()).collect();
+            if let Some(first) = block_prefixes.get(&(block, prefix)) {
+                at.extend_from_slice(first);
+            }
+        }
+        at.extend(self.at_ordered(declaration.location, declaration.syntax.parse_order));
+        at
+    }
+
+    fn absolute_order(&self, root: TypeRef<'a>) -> HashMap<&'a str, u32> {
         enum Entry<'n> {
-            Node(String, Vec<Entry<'n>>),
+            Node(&'n str, Vec<Entry<'n>>),
             Var(&'n str),
         }
         fn number<'n>(entries: &[Entry<'n>], order: &mut HashMap<&'n str, u32>) {
@@ -695,31 +1030,25 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        let mut declared: Vec<(Vec<u32>, Vec<String>, &'a str)> = vec![];
+        let mut declared: Vec<(Vec<u32>, Vec<&'a str>, &'a str)> = vec![];
         for (name, var) in root.get().vars.iter() {
             let Some(declaration) = &var.declaration else {
                 continue;
             };
-            if declaration.location.file == FileId::BUILTINS
-                || !self.absolute(snapshot, declaration.location)
-            {
+            if declaration.location.file == FileId::BUILTINS || !declaration.syntax.absolute {
                 continue;
             }
-            let line = self
-                .line(snapshot, declaration.location)
-                .unwrap_or_default();
-            let text = line.trim_start();
-            let end = text
-                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '/'))
-                .unwrap_or(text.len());
-            let mut parts: Vec<String> = text[..end]
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .skip(1)
-                .map(str::to_owned)
+            let parts = declaration
+                .syntax
+                .path
+                .iter()
+                .map(|(part, _)| part.as_str())
                 .collect();
-            parts.pop();
-            declared.push((self.at(declaration.location), parts, name.as_str()));
+            declared.push((
+                self.at_ordered(declaration.location, declaration.syntax.parse_order),
+                parts,
+                name.as_str(),
+            ));
         }
         declared.sort();
         let mut tree: Vec<Entry<'a>> = vec![];
@@ -756,16 +1085,17 @@ impl<'a> Walk<'a> {
         }
         let mut items: Vec<(Vec<u32>, Item<'a>)> = vec![];
         let absolute = if t.is_root() {
-            self.absolute_order(snapshot, t)
+            self.absolute_order(t)
         } else {
             HashMap::new()
         };
+        let block_prefixes = self.block_prefixes(t);
         for (name, var) in t.get().vars.iter() {
             if let Some(declaration) = &var.declaration {
                 if declaration.location.file != FileId::BUILTINS {
                     let at = match absolute.get(name.as_str()) {
                         Some(place) => vec![0, *place],
-                        None => self.var_at(snapshot, declaration.location),
+                        None => self.var_at(declaration, &block_prefixes),
                     };
                     items.push((at, Item::Var(name.as_str(), var)));
                 }
@@ -820,7 +1150,12 @@ impl<'a> Walk<'a> {
                         StaticScope::Type(t.get().path.clone())
                     };
                     self.passed.insert((scope.clone(), name.to_owned()));
-                    if !flags.is_const() && (t.is_root() || flags.is_static()) {
+                    let allocate = if self.include_consts {
+                        t.is_root() || flags.is_static() || flags.is_const()
+                    } else {
+                        !flags.is_const() && (t.is_root() || flags.is_static())
+                    };
+                    if allocate {
                         let init = Initializer {
                             scope,
                             name: name.to_owned(),
@@ -829,14 +1164,19 @@ impl<'a> Walk<'a> {
                             ty: t,
                             declared: declaration.var_type.type_path.to_string(),
                             expression: var.value.expression.as_ref(),
-                            constant: var_constant(var),
+                            constant: if flags.is_const() {
+                                Some(ConstValue::Null)
+                            } else {
+                                var_constant(var)
+                            },
                             proc_path: None,
                             proc_static_names: vec![],
                             visible: vec![],
-                            sized_list: false,
+                            later: vec![],
                             params: vec![],
                             scoped_late: false,
-                            absolute: t.is_root() && self.absolute(snapshot, declaration.location),
+                            absolute: t.is_root() && declaration.syntax.absolute,
+                            is_const: flags.is_const(),
                         };
                         self.add(snapshot, init);
                     } else {
@@ -904,10 +1244,12 @@ impl<'a> Walk<'a> {
     }
 
     fn add(&mut self, snapshot: &'a Snapshot, mut init: Initializer<'a>) {
-        init.sized_list = self
-            .line(snapshot, init.location)
-            .is_some_and(|line| line.contains(&format!("{}[", init.name)));
-        if init.constant.is_some() || self.is_ready(snapshot, &init) {
+        let ready = if self.include_consts {
+            init.expression.is_none_or(literal) || self.is_ready(snapshot, &init)
+        } else {
+            init.constant.is_some() || self.is_ready(snapshot, &init)
+        };
+        if ready {
             self.run(init);
         } else {
             if let Some(expression) = init.expression {
@@ -936,7 +1278,14 @@ impl<'a> Walk<'a> {
         if init.scoped_late && !self.last_pass {
             return false;
         }
-        self.declared_ready(snapshot, &init.declared)
+        let sized = init.expression.is_some_and(|e| {
+            matches!(
+                e,
+                Expression::Base { term, follow }
+                    if follow.is_empty() && matches!(term.elem, Term::SizedList(_))
+            )
+        });
+        (sized || self.declared_ready(snapshot, &init.declared))
             && init
                 .expression
                 .is_none_or(|e| self.ready(snapshot, init, e))
@@ -974,10 +1323,11 @@ impl<'a> Walk<'a> {
             proc_path: None,
             proc_static_names: vec![],
             visible: vec![],
-            sized_list: false,
+            later: vec![],
             params: vec![],
             scoped_late: false,
             absolute: false,
+            is_const: false,
         };
         if !self.is_ready(snapshot, &init) {
             *self.defaults_waiting.entry(t.index().index()).or_default() += 1;
@@ -1095,7 +1445,11 @@ impl<'a> Walk<'a> {
     fn static_set(&self, scope: StaticScope, name: &str, finishing: bool) -> bool {
         let key = (scope, name.to_owned());
         (finishing || self.passed.contains(&key))
-            && (!self.computed.contains(&key) || self.set.contains(&key))
+            && if self.include_consts {
+                self.set.contains(&key)
+            } else {
+                !self.computed.contains(&key) || self.set.contains(&key)
+            }
     }
 
     fn chain_statics_set<'f>(
@@ -1151,7 +1505,11 @@ impl<'a> Walk<'a> {
                         nth: *number,
                     };
                     let key = (scope, name.to_owned());
-                    return !self.computed.contains(&key) || self.set.contains(&key);
+                    return if self.include_consts {
+                        self.set.contains(&key)
+                    } else {
+                        !self.computed.contains(&key) || self.set.contains(&key)
+                    };
                 }
                 if init.proc_static_names.iter().any(|s| s == name) {
                     return finishing && !self.computed.iter().any(|(scope, n)| {
@@ -1166,43 +1524,28 @@ impl<'a> Walk<'a> {
                 .filter(|d| !t.is_root() && !d.ty().is_root())
             {
                 let flags = declaration.get().var_type.flags;
-                return !flags.is_static()
-                    || flags.is_const()
-                    || set(StaticScope::Type(declaration.ty().get().path.clone()));
+                return if self.include_consts {
+                    !(flags.is_static() || flags.is_const())
+                        || set(StaticScope::Type(declaration.ty().get().path.clone()))
+                } else {
+                    !flags.is_static()
+                        || flags.is_const()
+                        || set(StaticScope::Type(declaration.ty().get().path.clone()))
+                };
             }
         }
         match t.tree().root().get().vars.get(name) {
             Some(var)
-                if var.declaration.is_some() && var.value.location.file != FileId::BUILTINS =>
+                if var
+                    .declaration
+                    .as_ref()
+                    .is_some_and(|d| d.location.file != FileId::BUILTINS)
+                    && var.value.location.file != FileId::BUILTINS =>
             {
                 set(StaticScope::Global)
             }
             _ => true,
         }
-    }
-
-    fn absolute(&mut self, snapshot: &Snapshot, location: Location) -> bool {
-        self.line(snapshot, location)
-            .is_some_and(|line| line.trim_start().starts_with("/var/"))
-    }
-
-    fn line(&mut self, snapshot: &Snapshot, location: Location) -> Option<&str> {
-        let lines = self.texts.entry(location.file).or_insert_with(|| {
-            let Some(root) = &snapshot.root else {
-                return vec![];
-            };
-            std::fs::read(root.join(snapshot.file_name(location.file)))
-                .map(|text| {
-                    String::from_utf8_lossy(&text)
-                        .lines()
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
-        lines
-            .get(location.line.saturating_sub(1) as usize)
-            .map(String::as_str)
     }
 
     fn first(&mut self, t: TypeRef<'a>) -> Option<Vec<u32>> {
@@ -1272,9 +1615,6 @@ impl<'a> Walk<'a> {
                     }
                     at = ty.parent_type();
                 }
-                return true;
-            }
-            if !proc && ty == "/list" && init.sized_list {
                 return true;
             }
             match snapshot.tree.find(ty.trim_end_matches('/')) {
@@ -1376,6 +1716,11 @@ impl<'a> Walk<'a> {
                 Term::__TYPE__ => self.types.contains(&t.index().index()),
                 Term::Ident(name) => self.value_set(init, name, false, finishing),
                 Term::GlobalIdent(name) => self.value_set(init, name, true, finishing),
+                Term::NewMiniExpr { expr, .. }
+                    if expr.ident.as_str() == "__IMPLIED_TYPE__" && expr.fields.is_empty() =>
+                {
+                    self.declared_ready(snapshot, declared)
+                }
                 Term::NewMiniExpr { expr, .. } => {
                     self.value_set(init, &expr.ident, false, finishing)
                         && self.chain_statics_set(
@@ -1407,92 +1752,6 @@ impl<'a> Walk<'a> {
         });
         ready
     }
-}
-
-type Declared = (u32, u32, Vec<(String, u32)>);
-
-fn var_blocks(lines: &[String], declared: &[u32]) -> HashMap<u32, Vec<u32>> {
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let path = |line: &str| -> (Vec<String>, bool) {
-        let text = line.trim_start();
-        let end = text
-            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '/'))
-            .unwrap_or(text.len());
-        let rest = text[end..].trim_start();
-        let parts = text[..end]
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect();
-        (parts, rest.is_empty() || rest.starts_with("//"))
-    };
-    let mut found: Vec<Declared> = vec![];
-    for &line in declared {
-        let Some(own) = lines.get(line.saturating_sub(1) as usize) else {
-            continue;
-        };
-        let (mut parts, _) = path(own);
-        parts.pop();
-        if parts.iter().any(|part| part == "var") {
-            continue;
-        }
-        let mut parts: Vec<(String, u32)> = parts.into_iter().map(|part| (part, line)).collect();
-        let mut within = indent(own);
-        let mut root = None;
-        for above in (0..line.saturating_sub(1) as usize).rev() {
-            if within == 0 {
-                break;
-            }
-            let text = lines[above].trim();
-            if text.is_empty()
-                || text.starts_with('#')
-                || text.starts_with("//")
-                || text.starts_with("/*")
-                || text.starts_with('*')
-                || indent(&lines[above]) >= within
-            {
-                continue;
-            }
-            let (header, alone) = path(&lines[above]);
-            if !alone || header.is_empty() {
-                continue;
-            }
-            within = indent(&lines[above]);
-            let number = above as u32 + 1;
-            let var = header.iter().position(|part| part == "var");
-            let below = match var {
-                Some(var) => &header[var + 1..],
-                None => &header[..],
-            };
-            parts.splice(0..0, below.iter().map(|part| (part.clone(), number)));
-            if var.is_some() {
-                root = Some(number);
-                break;
-            }
-        }
-        if let Some(root) = root {
-            found.push((line, root, parts));
-        }
-    }
-    let mut first: HashMap<(u32, Vec<&str>), u32> = HashMap::new();
-    for (_, root, parts) in &found {
-        for n in 0..parts.len() {
-            let node: Vec<&str> = parts[..=n].iter().map(|(part, _)| part.as_str()).collect();
-            let at = first.entry((*root, node)).or_insert(parts[n].1);
-            *at = (*at).min(parts[n].1);
-        }
-    }
-    found
-        .iter()
-        .map(|(line, root, parts)| {
-            let mut place = vec![*root];
-            for n in 0..parts.len() {
-                let node: Vec<&str> = parts[..=n].iter().map(|(part, _)| part.as_str()).collect();
-                place.push(first[&(*root, node)]);
-            }
-            (*line, place)
-        })
-        .collect()
 }
 
 fn literal(expression: &Expression) -> bool {
@@ -1604,27 +1863,44 @@ pub(super) fn static_initializers(
     found
         .into_iter()
         .map(|(_, var)| {
-            let name = var.name.as_str();
+            let name = var.name;
             let nth = seen.iter().filter(|had| **had == name).count() as u32;
             seen.push(name);
             let declared_type = var.var_type.type_path.to_string();
-            let made = (var.value.as_ref())
+            let made = var
+                .value
                 .and_then(|value| super::constructed_type(&declared_type, value))
                 .map(str::to_owned);
             let visible = super::visible_statics(&declared, name, nth);
-            let bound = bound_statics(var.value.as_ref(), &visible)
+            let bound = bound_statics(var.value, &visible)
                 .into_iter()
                 .map(|(name, nth, ty)| (name.to_owned(), nth, ty.to_owned()))
                 .collect();
-            (name, made, var.value.as_ref(), bound)
+            (name, made, var.value, bound)
         })
         .collect()
+}
+
+pub(super) struct StaticStatement<'a> {
+    name: &'a str,
+    var_type: Cow<'a, VarType>,
+    value: Option<&'a Expression>,
+}
+
+impl<'a> From<&'a VarStatement> for StaticStatement<'a> {
+    fn from(var: &'a VarStatement) -> Self {
+        StaticStatement {
+            name: var.name.as_str(),
+            var_type: Cow::Borrowed(&var.var_type),
+            value: var.value.as_ref(),
+        }
+    }
 }
 
 pub(super) fn static_statements<'a>(
     block: &'a [Spanned<Statement>],
     at: Option<Location>,
-    out: &mut Vec<(Location, &'a VarStatement)>,
+    out: &mut Vec<(Location, StaticStatement<'a>)>,
 ) {
     for statement in block {
         one_statement(&statement.elem, at.unwrap_or(statement.location), out);
@@ -1634,15 +1910,16 @@ pub(super) fn static_statements<'a>(
 fn one_statement<'a>(
     statement: &'a Statement,
     location: Location,
-    out: &mut Vec<(Location, &'a VarStatement)>,
+    out: &mut Vec<(Location, StaticStatement<'a>)>,
 ) {
-    let is_static =
-        |var: &VarStatement| var.var_type.flags.is_static() || var.var_type.flags.is_const();
+    let is_static = |var_type: &VarType| var_type.flags.is_static() || var_type.flags.is_const();
     match statement {
-        Statement::Var(var) if is_static(var) => out.push((location, var)),
-        Statement::Vars(vars) => {
-            out.extend(vars.iter().filter(|v| is_static(v)).map(|v| (location, v)))
-        }
+        Statement::Var(var) if is_static(&var.var_type) => out.push((location, (&**var).into())),
+        Statement::Vars(vars) => out.extend(
+            vars.iter()
+                .filter(|v| is_static(&v.var_type))
+                .map(|v| (location, v.into())),
+        ),
         Statement::While { block, .. }
         | Statement::DoWhile { block, .. }
         | Statement::ForInfinite { block }
@@ -1680,10 +1957,22 @@ fn one_statement<'a>(
         }
         Statement::TryCatch {
             try_block,
+            catch_params,
             catch_block,
-            ..
         } => {
             static_statements(try_block, None, out);
+            for var in syntax::catch_declarations(catch_params) {
+                if is_static(&var.var_type) {
+                    out.push((
+                        location,
+                        StaticStatement {
+                            name: var.name.as_str(),
+                            var_type: Cow::Borrowed(&var.var_type),
+                            value: None,
+                        },
+                    ));
+                }
+            }
             static_statements(catch_block, None, out);
         }
         _ => {}
@@ -1726,6 +2015,7 @@ where
             location,
             init.proc_path.as_deref(),
             &init.visible,
+            &init.later,
         ) {
             Ok(code) => code,
             Err(e) => {
@@ -1750,9 +2040,7 @@ where
                 Node::Instruction(Instruction::End, _)
             ]
         ) {
-            return Err(format!(
-                "{shown}: failed to compile initializer: generated code does not end with a return"
-            ));
+            return Err(format!("{shown}: failed to compile initializer"));
         }
         value.truncate(value.len() - 2);
         let own = |label: &mut Label| {
@@ -1838,15 +2126,15 @@ pub(super) fn compare(
             .any(|key| old.has_statics(key) || new.has_statics(key));
     if !statics
         && differences(
-            (old, &old.initializers(false)),
-            (new, &new.initializers(false)),
+            (old, &old.initializers(false, false)),
+            (new, &new.initializers(false, false)),
             r,
         )
         .is_none()
     {
         return;
     }
-    let (mut before, after) = (old.initializers(true), new.initializers(true));
+    let (mut before, after) = (old.initializers(true, false), new.initializers(true, false));
     renumber_old_statics(old, new, r, &mut before);
     let Some(table) = differences((old, &before), (new, &after), r) else {
         return;
@@ -1861,12 +2149,6 @@ pub(super) fn compare(
         .about("(global init)")
     };
 
-    let proc_statics = proc_statics(
-        table
-            .iter()
-            .map(|(init, _)| *init)
-            .chain(after.iter().filter(|i| i.constant.is_none())),
-    );
     let owners = owners(
         table
             .iter()
@@ -1905,7 +2187,6 @@ pub(super) fn compare(
             warnings: vec![],
         },
         table: table_vars,
-        proc_statics,
         owners,
     });
 }

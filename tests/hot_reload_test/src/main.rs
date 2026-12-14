@@ -1,7 +1,7 @@
 use std::{
 	collections::HashSet,
 	path::{Path, PathBuf},
-	sync::atomic::{AtomicBool, Ordering},
+	sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 	time::{Duration, Instant}
 };
 
@@ -96,7 +96,11 @@ impl Source {
 		let edited: HashSet<PathBuf> = [Path::new(file).to_owned()].into_iter().collect();
 		let changes = diff(&old, self.snapshot.as_ref().unwrap(), Some(&edited));
 		assert!(changes.refused.is_empty(), "the edit was refused: {:?}", changes.refused);
-		Edit { changes, before: old }
+		Edit {
+			changes,
+			before: old,
+			after: auxtools_cli::reload::source_globals(self.snapshot.as_ref().unwrap())
+		}
 	}
 
 	fn move_code(&mut self, code: &str, from: &str, to: &str) -> Edit {
@@ -109,13 +113,18 @@ impl Source {
 		let edited: HashSet<PathBuf> = [Path::new(from).to_owned(), Path::new(to).to_owned()].into_iter().collect();
 		let changes = diff(&old, self.snapshot.as_ref().unwrap(), Some(&edited));
 		assert!(changes.refused.is_empty(), "the edit was refused: {:?}", changes.refused);
-		Edit { changes, before: old }
+		Edit {
+			changes,
+			before: old,
+			after: auxtools_cli::reload::source_globals(self.snapshot.as_ref().unwrap())
+		}
 	}
 }
 
 struct Edit {
 	changes: Changes,
-	before: Snapshot
+	before: Snapshot,
+	after: SourceGlobals
 }
 
 impl std::ops::Deref for Edit {
@@ -127,7 +136,14 @@ impl std::ops::Deref for Edit {
 }
 
 fn reload_request(edit: &Edit) -> Request {
-	Request::HotReload(Box::new(auxtools_cli::reload::request(&edit.changes, &edit.before, false)))
+	let shadowing = auxtools_cli::reload::shadowing_procs(&edit.before);
+	Request::HotReload(Box::new(auxtools_cli::reload::request(
+		&edit.changes,
+		&edit.before,
+		shadowing,
+		edit.after.clone(),
+		false
+	)))
 }
 
 fn resource_id(reference: &str) -> u32 {
@@ -147,7 +163,13 @@ fn reload_resources(client: &mut Client, source: &Source, files: &[(&str, &str, 
 	let current = source.snapshot.as_ref().unwrap();
 	let changes = current.resource_users(&names);
 	assert!(changes.refused.is_empty(), "the resource reload was refused: {:?}", changes.refused);
-	let mut request = auxtools_cli::reload::request(&changes, current, false);
+	let mut request = auxtools_cli::reload::request(
+		&changes,
+		current,
+		auxtools_cli::reload::shadowing_procs(current),
+		auxtools_cli::reload::source_globals(current),
+		false
+	);
 	request.resources = files
 		.iter()
 		.map(|(file, _, ids)| HotReloadResource {
@@ -160,9 +182,19 @@ fn reload_resources(client: &mut Client, source: &Source, files: &[(&str, &str, 
 	result
 }
 
+const TEXT2PATH_STALE: &str = "cannot update BYOND's text2path() cache on this build: text2path() will keep returning null for new types or procs \
+                               looked up before hot reload added them, until you restart from a rebuilt .dmb";
+
+static TEXT2PATH_STALE_WARNINGS: AtomicUsize = AtomicUsize::new(0);
+
 fn expect_reload_result(response: Response) -> HotReloadResult {
 	match response {
-		Response::HotReload(result) => result,
+		Response::HotReload(mut result) => {
+			let before = result.warnings.len();
+			result.warnings.retain(|warning| warning != TEXT2PATH_STALE);
+			TEXT2PATH_STALE_WARNINGS.fetch_add(before - result.warnings.len(), Ordering::Relaxed);
+			result
+		}
 		other => panic!("expected the result of a hot reload, got {:?}", other)
 	}
 }
@@ -173,6 +205,12 @@ fn reload(client: &mut Client, changes: &Edit) -> HotReloadResult {
 	result
 }
 
+const WINDOWS_BUILD_WHERE_IN_MISSES_VARS: &str = "1660";
+
+fn in_finds_vars(client: &mut Client) -> bool {
+	!(cfg!(windows) && eval(client, "world.byond_build") == WINDOWS_BUILD_WHERE_IN_MISSES_VARS)
+}
+
 fn eval(client: &mut Client, command: &str) -> String {
 	match client.request(Request::Eval {
 		frame_id: None,
@@ -181,6 +219,17 @@ fn eval(client: &mut Client, command: &str) -> String {
 	}) {
 		Response::Eval(Ok(eval)) => eval.value,
 		other => panic!("expected the result of {:?}, got {:?}", command, other)
+	}
+}
+
+fn eval_error(client: &mut Client, command: &str) -> String {
+	match client.request(Request::Eval {
+		frame_id: None,
+		command: command.to_owned(),
+		ending: false
+	}) {
+		Response::Eval(Err(why)) => why.message,
+		other => panic!("expected {:?} to fail, got {:?}", command, other)
 	}
 }
 
@@ -240,7 +289,7 @@ fn paused_offset(client: &mut Client) -> (String, u32) {
 	}) {
 		Response::StackFrames { frames, .. } => {
 			let frame = frames.into_iter().next().expect("paused with no frames");
-			(frame.instruction.proc.path, frame.instruction.offset)
+			(frame.instruction.proc.path, frame.instruction.offset_words)
 		}
 		other => panic!("expected StackFrames, got {:?}", other)
 	}
@@ -254,7 +303,9 @@ fn offset_of(client: &mut Client, proc: &str, line: u32) -> u32 {
 		},
 		line
 	}) {
-		Response::Offset { offset: Some(offset) } => offset,
+		Response::Offset {
+			offset_words: Some(offset_words)
+		} => offset_words,
 		other => panic!("no offset for line {} of {}: {:?}", line, proc, other)
 	}
 }
@@ -287,6 +338,7 @@ const SECTIONS: &[(&str, fn(Built))] = &[
 	("definitions", definitions),
 	("types", types),
 	("declarations", declarations),
+	("bounds", bounds),
 	("dependents", dependents::dependents),
 	("statics", statics::statics),
 	("resources", resources)
@@ -329,6 +381,44 @@ struct Built {
 
 fn build(section: &str) -> Built {
 	let source = Source::copy_host(section);
+	if section == "declarations" {
+		let reload_dm = source.text("reload.dm");
+		assert_eq!(reload_dm.matches("/proc/first_def()\n").count(), 1);
+		std::fs::write(
+			source.dir.join("reload.dm"),
+			reload_dm.replace(
+				"/proc/first_def()\n",
+				"/obj/hr_ba\n\tbound_x = 1\n\tbound_y = 2\n\tbound_width = 12\n\tbound_height = 14\n\tstep_x = 3\n\tstep_y = 4\n\tstep_size = \
+				 11\n\n/obj/hr_bb\n\tbound_x = 5\n\tbound_y = 6\n\tbound_width = 20\n\tbound_height = 22\n\tstep_x = 7\n\tstep_y = 8\n\tstep_size = \
+				 15\n\n/proc/first_def()\n"
+			)
+		)
+		.unwrap();
+	}
+	if section == "bounds" {
+		let main = source.text("main.dm");
+		assert_eq!(main.matches("\tfps = 100\n").count(), 1);
+		std::fs::write(
+			source.dir.join("main.dm"),
+			main.replace("\tfps = 100\n", "\tfps = 100\n\ticon_size = \"48x16\"\n")
+		)
+		.unwrap();
+		let reload_dm = source.text("reload.dm");
+		assert_eq!(reload_dm.matches("/proc/first_def()\n").count(), 1);
+		std::fs::write(
+			source.dir.join("reload.dm"),
+			reload_dm.replace(
+				"/proc/first_def()\n",
+				"/obj/ns_a\n\tbound_x = 2\n\tbound_y = 3\n\tbound_width = 10\n\tbound_height = 12\n\tstep_x = 1\n\tstep_y = 2\n\tstep_size = \
+				 9\n\n/obj/ns_b\n\tbound_x = 4\n\tbound_y = 5\n\tbound_width = 20\n\tbound_height = 24\n\tstep_x = 6\n\tstep_y = 7\n\tstep_size = \
+				 13\n\n/obj/ns_pair\n\tparent_type = /obj/ns_a\n\tbounds = \"64,48\"\n\n/obj/ns_colon\n\tparent_type = /obj/ns_a\n\tbounds = \
+				 \"2:5,3:9 to 4:20,5:24\"\n\n/obj/ns_wxh\n\tparent_type = /obj/ns_a\n\tbounds = \"64x48\"\n\n/obj/ns_null\n\tparent_type = \
+				 /obj/ns_a\n\tbounds = null\n\n/obj/ns_num\n\tparent_type = /obj/ns_a\n\tbounds = 18\n\n/obj/ns_inherit\n\tparent_type = \
+				 /obj/ns_a\n\n/proc/first_def()\n"
+			)
+		)
+		.unwrap();
+	}
 	paths::compile(&source.dme());
 	let world = World::start(&source.dir.join("hot_reload_test_host.dmb"), &[]);
 	Built { world, source }
@@ -339,6 +429,7 @@ static VERSION_SHOWN: AtomicBool = AtomicBool::new(false);
 fn start(built: Built) -> (Source, World, Client, Client) {
 	let Built { world, mut source } = built;
 
+	TEXT2PATH_STALE_WARNINGS.store(0, Ordering::Relaxed);
 	let mut client = world.connect();
 	client.send(Request::CatchRuntimes {
 		uncaught: Some(Default::default()),
@@ -407,6 +498,244 @@ fn procs(built: Built) {
 	assert_eq!(eval(&mut client, "counter()"), "12");
 	println!("ok: static local value preservation");
 
+	let changes = source.edit_many("reload.dm", &[
+		(
+			"/proc/catch_into_var()\n\treturn caught",
+			"/proc/catch_into_var()\n\ttry\n\t\tthrow \"var\"\n\tcatch(caught)\n\treturn caught"
+		),
+		(
+			"/proc/catch_into_targets()\n\treturn \"none\"",
+			"/proc/catch_into_targets()\n\tvar/e = \"none\"\n\ttry\n\t\tthrow \"local\"\n\tcatch(e)\n\ttry\n\t\tthrow \
+			 \"global\"\n\tcatch(catch_global)\n\tvar/datum/catch_holder/holder = new\n\treturn \"[e] [catch_global] [holder.catch_into_var()]\""
+		)
+	]);
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "catch_into_targets()"),
+		"\"local global var\"",
+		"what `catch` without `var/` stored in an existing local, a global and a variable of src"
+	);
+	println!("ok: catch without var stores the exception in an existing variable");
+
+	assert_eq!(eval(&mut client, "catch_into_static(5)"), "5");
+	assert_eq!(eval(&mut client, "catch_into_static(0)"), "5");
+	let changes = source.edit("reload.dm", "\treturn kept\n", "\treturn kept * 10\n");
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "catch_into_static(0)"),
+		"50",
+		"the static DreamMaker's code caught into, read by reloaded code"
+	);
+	assert_eq!(eval(&mut client, "catch_into_static(7)"), "70");
+	assert_eq!(eval(&mut client, "catch_into_static(0)"), "70", "the static reloaded code caught into");
+	println!("ok: catch into a static declaration stores the exception in the static");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/deref_fields()\n\treturn 0",
+		&[
+			"/proc/deref_fields()",
+			"var/x = 5",
+			"var/datum/deref_box/a = new",
+			"a.v = &x",
+			"*a.v = *a.v + 1",
+			"return x"
+		]
+		.join("\n\t")
+	);
+	reload(&mut watcher, &changes);
+	assert_eq!(eval(&mut client, "deref_fields()"), "6", "x after reloaded code adds 1 through *a.v");
+	println!("ok: writing through *a.v updates the referenced variable");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/deref_scoped_static()\n\treturn 0",
+		&[
+			"/proc/deref_scoped_static()",
+			"var/x = 5",
+			"var/datum/deref_box/a = new",
+			"/datum/deref_box::sv = &x",
+			"*a::sv = *a::sv + 2",
+			"return x"
+		]
+		.join("\n\t")
+	);
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "deref_scoped_static()"),
+		"7",
+		"x after reloaded code adds 2 through *a::sv"
+	);
+	println!("ok: writing through a dereferenced :: static updates the referenced variable");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/deref_postfix()\n\treturn 0",
+		&[
+			"/proc/deref_postfix()",
+			"var/x = 5",
+			"var/p = &x",
+			"var/datum/deref_box/a = new",
+			"a.v = &x",
+			"var/r = *p++",
+			"r += *a.v--",
+			"return \"[r] [*p] [*a.v]\""
+		]
+		.join("\n\t")
+	);
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "deref_postfix()"),
+		"\"10 5 5\"",
+		"sum of *p++ and *a.v-- followed by *p and *a.v afterward"
+	);
+	println!("ok: reloaded *p++ and *a.v-- read through the pointers without modifying them, matching DreamMaker");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/deref_safe_chain()\n\treturn 0",
+		&[
+			"/proc/deref_safe_chain()",
+			"var/x = 5",
+			"var/datum/deref_box/none",
+			"var/datum/deref_box/a = new",
+			"a.v = &x",
+			"*none?.v = 1",
+			"*none?.v += 1",
+			"(*none?.v)++",
+			"*none?.v ||= 1",
+			"var/r = *none?.v",
+			"*a?.v += 2",
+			"return \"[isnull(r)] [x] [*a?.v]\""
+		]
+		.join("\n\t")
+	);
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "deref_safe_chain()"),
+		"\"1 7 7\"",
+		"null check on *none?.v followed by x and *a?.v"
+	);
+	println!("ok: dereferencing through a null safe chain skips reads and writes without error");
+
+	let build: u32 = eval(&mut client, "world.byond_build").parse().unwrap();
+	let body = if build >= 1668 {
+		[
+			"/proc/deref_safe_inc_write()",
+			"var/x = 5",
+			"var/y = 10",
+			"var/z = 0",
+			"var/list/counts = list(0, 0)",
+			"var/list/l = list(88)",
+			"var/datum/deref_box/none",
+			"var/datum/deref_box/a = new",
+			"var/datum/deref_box/b = new",
+			"b.v = 123",
+			"a.v = &x",
+			"*deref_box_eval(a, counts)?.v++ = deref_rhs_eval(counts, 40)",
+			"var/after_eq = \"[x]:[a.v]:[counts[1]]:[counts[2]]\"",
+			"*deref_box_eval(none, counts)?.v++ = deref_rhs_eval(counts, 99)",
+			"var/datum/deref_stepper/step = new",
+			"step.ptr = &y",
+			"a.v = step",
+			"*++a?.v = 50",
+			"a.v = &y",
+			"*a?.v++ += 7",
+			"a.v = &z",
+			"*a?.v++ ||= l[1]",
+			"a.v = &z",
+			"*a?.v++ ||= deref_rhs_eval(counts, 77)",
+			"a.v = &z",
+			"var/r = (*a?.v++)++",
+			"*none?.v++ += deref_rhs_eval(counts, 1)",
+			"*none?.v++ ||= deref_rhs_eval(counts, 1)",
+			"var/rn = (*none?.v++)++",
+			"a.v = &x",
+			"*a?.v++ = b.v",
+			"return \"[after_eq] [y]:[z]:[r]:[isnull(rn)]:[step.steps]:[counts[1]]:[counts[2]] [x]:[a.v]:[b.v]\""
+		]
+		.join("\n\t")
+	} else {
+		[
+			"/proc/deref_safe_inc_write()",
+			"var/x = 5",
+			"var/list/counts = list(0, 0)",
+			"var/datum/deref_box/none",
+			"var/datum/deref_box/a = new",
+			"a.v = &x",
+			"*a?.v++ = 40",
+			"*none?.v++ = deref_rhs_eval(counts, 99)",
+			"return \"[x] [*a.v] [counts[2]]\""
+		]
+		.join("\n\t")
+	};
+	let changes = source.edit("reload.dm", "/proc/deref_safe_inc_write()\n\treturn 0", &body);
+	reload(&mut watcher, &changes);
+	let expected = if build >= 1668 {
+		"\"40:1:1:1 57:89:88:1:1:2:1 123:1:123\""
+	} else {
+		"\"40 40 0\""
+	};
+	assert_eq!(
+		eval(&mut client, "deref_safe_inc_write()"),
+		expected,
+		"writes through safe increment dereference results"
+	);
+	println!("ok: writing through safe increment dereferences updates targets and preserves receivers");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/del_computed()\n\treturn 0",
+		&[
+			"/proc/del_computed()",
+			"del_seen = \"\"",
+			"var/datum/del_holder/a = new",
+			"a.d = new /datum/del_victim",
+			"a.d.owner = a",
+			"del a.g().d",
+			"var/datum/del_holder/b = new",
+			"b.d = new /datum/del_victim",
+			"b.d.owner = b",
+			"a.l = list(b)",
+			"del a.l[1].d",
+			"return \"[del_seen][a.calls]\""
+		]
+		.join("\n\t")
+	);
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "del_computed()"),
+		"\"cleared cleared 2\"",
+		"field state seen in each Del() followed by the g() call count"
+	);
+	println!("ok: del through a call or list element clears the field before Del() by re-evaluating the chain");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/initial_chains()\n\treturn 0",
+		&[
+			"/proc/initial_chains()",
+			"var/datum/init_box/a = new /datum/init_box/sub",
+			"a.o = new /datum/init_box",
+			"/datum/init_box::s = new /datum/init_box",
+			"var/r = \"[initial(a?.o::s.x)] [initial(a.o::s.x)] [issaved(a?.x)] [initial(a?.o::n)]\"",
+			"var/datum/init_box/none",
+			"try",
+			"\tr += \" [initial(none?.o::n)]\"",
+			"catch",
+			"\tr += \" caught\"",
+			"return r"
+		]
+		.join("\n\t")
+	);
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "initial_chains()"),
+		"\"9 0 1 4 caught\"",
+		"four initial() and issaved() results followed by whether initial(none?.o::n) raised a runtime error"
+	);
+	println!("ok: initial() and issaved() through ?. and :: statics match DreamMaker, including the receiver quirk and null error");
+
 	eval(&mut client, "sleeper_release = FALSE");
 	eval(&mut client, "start_sleeper()");
 	wait_for(&mut client, "sleeper_state", "\"sleeping\"");
@@ -461,7 +790,7 @@ fn debugger(built: Built) {
 			path: "/breakpoint_target".to_owned(),
 			override_id: 0
 		},
-		offset: old_offset
+		offset_words: old_offset
 	};
 	let response = client.request(Request::BreakpointSet {
 		id: breakpoint_id(&old_at, false),
@@ -531,7 +860,7 @@ fn debugger(built: Built) {
 			path: "/caught_target".to_owned(),
 			override_id: 0
 		},
-		offset
+		offset_words: offset
 	};
 	let response = client.request(Request::BreakpointSet {
 		id: breakpoint_id(&at, false),
@@ -568,7 +897,7 @@ fn debugger(built: Built) {
 			path: "/breakpoint_target".to_owned(),
 			override_id: 0
 		},
-		offset
+		offset_words: offset
 	};
 	let response = client.request(Request::BreakpointSet {
 		id: breakpoint_id(&at, false),
@@ -663,7 +992,7 @@ fn debugger(built: Built) {
 	let after = located(&mut client, "reload.dm", line + 1);
 	assert_eq!(after.len(), 1, "{:?}", after);
 	assert_eq!(after[0].proc, before[0].proc);
-	assert!(after[0].offset > before[0].offset, "{:?} isn't after {:?}", after, before);
+	assert!(after[0].offset_words > before[0].offset_words, "{:?} isn't after {:?}", after, before);
 	stops_on(&mut client, &after[0], line + 1);
 	println!("ok: lines are located in a proc's new code");
 
@@ -693,13 +1022,13 @@ fn debugger(built: Built) {
 	assert_eq!(lines_with_code(&mut client, "reload.dm", line - 1, line + 5), [line - 1, line, line + 1]);
 	println!("ok: lines are located where a reload moved them");
 
-	let breakpoint = |client: &mut Client, offset: u32, set: bool| {
+	let breakpoint = |client: &mut Client, offset_words: u32, set: bool| {
 		let instruction = InstructionRef {
 			proc: ProcRef {
 				path: "/breakpoint_target".to_owned(),
 				override_id: 0
 			},
-			offset
+			offset_words
 		};
 		match client.request(if set {
 			Request::BreakpointSet {
@@ -764,12 +1093,12 @@ fn debugger(built: Built) {
 
 	let line = source.line_of("resources.dm", "\treturn \"last [");
 	let old_offset = offset_of(&mut client, "/last_in_file", line);
-	let last_in_file = |offset: u32| InstructionRef {
+	let last_in_file = |offset_words: u32| InstructionRef {
 		proc: ProcRef {
 			path: "/last_in_file".to_owned(),
 			override_id: 0
 		},
-		offset
+		offset_words
 	};
 	let set = |client: &mut Client, offset: u32| {
 		let response = client.request(Request::BreakpointSet {
@@ -840,7 +1169,7 @@ fn debugger(built: Built) {
 		.iter()
 		.position(|at| at.text.starts_with("DbgFile") && at.text.contains(".dme"))
 		.unwrap_or_else(|| panic!("/last_in_file has no .dme record: {:?}", instructions));
-	let after_dme_line = instructions[dme_at + 2].offset as u32;
+	let after_dme_line = instructions[dme_at + 2].offset_words as u32;
 	match client.request(Request::BreakpointSet {
 		id: breakpoint_id(&last_in_file(after_dme_line), true),
 		instruction: last_in_file(after_dme_line),
@@ -908,7 +1237,7 @@ fn debugger(built: Built) {
 	let changes = source.edit(
 		"reload.dm",
 		"/proc/runtime_target()\n",
-		"/datum/cache_probe/proc/probe()\n\treturn 1\n\n/datum/cache_probe/sub\n\tvar/extra = 5\n\n/proc/runtime_target()\n"
+		"/datum/cache_probe/proc/probe()\n\treturn 1\n\n/datum/cache_probe/sub\n\tvar/extra = 5\n\tvar/cache_global = 3\n\n/proc/runtime_target()\n"
 	);
 	reload(&mut watcher, &changes);
 	let line = source.line_of("reload.dm", "/datum/cache_probe/proc/probe()") + 1;
@@ -917,7 +1246,7 @@ fn debugger(built: Built) {
 			path: "/datum/cache_probe/probe".to_owned(),
 			override_id: 0
 		},
-		offset: offset_of(&mut client, "/datum/cache_probe/probe", line)
+		offset_words: offset_of(&mut client, "/datum/cache_probe/probe", line)
 	};
 	let response = client.request(Request::BreakpointSet {
 		id: breakpoint_id(&instruction, false),
@@ -946,17 +1275,22 @@ fn debugger(built: Built) {
 			other => panic!("expected a log message, got {:?}", other)
 		}
 	};
-	let sub = logged(&mut client, "/datum/cache_probe/sub");
-	assert!(sub.starts_with("extra 5, global {cache_global: "), "{}", sub);
+	assert_eq!(logged(&mut client, "/datum/cache_probe/sub"), "extra 5, global 3");
 	let base = logged(&mut client, "/datum/cache_probe");
-	assert!(base.starts_with("extra {extra: "), "{}", base);
+	assert!(
+		base.starts_with("extra {extra: ") && base.contains(", global {cache_global: "),
+		"{}",
+		base
+	);
 	let changes = source.edit(
 		"reload.dm",
 		"/datum/cache_probe/sub\n",
 		"var/cache_global = 7\n\n/datum/cache_probe/sub\n"
 	);
 	reload(&mut watcher, &changes);
-	assert_eq!(logged(&mut client, "/datum/cache_probe/sub"), "extra 5, global 7");
+	assert_eq!(logged(&mut client, "/datum/cache_probe/sub"), "extra 5, global 3");
+	let base = logged(&mut client, "/datum/cache_probe");
+	assert!(base.starts_with("extra {extra: ") && base.ends_with(", global 7"), "{}", base);
 	println!("ok: logpoint expressions compiled once, for each type of src and reload");
 
 	let changes = source.edit(
@@ -1038,6 +1372,88 @@ fn debugger(built: Built) {
 	]);
 	println!("ok: removals the world never had");
 
+	let refs = |client: &mut Client, texts: [&str; 2]| texts.map(|text| eval(client, &format!("#string-refs {}", text)));
+	for _ in 0..3 {
+		assert_eq!(
+			eval_error(
+				&mut client,
+				"var/text = \"failed_text\"\nvar/static/unlisted_static\nreturn text + unlisted_static"
+			),
+			"variable not found: unlisted_static"
+		);
+	}
+	assert_eq!(
+		refs(&mut client, ["failed_text", "unlisted_static"]),
+		["0", "0"],
+		"after three evaluations that failed to assemble"
+	);
+	println!("ok: an evaluation that fails to assemble releases its strings");
+
+	let same = |client: &mut Client| {
+		assert_eq!(eval(client, "length(\"same_text\")"), "9");
+		eval(client, "#string-refs same_text")
+	};
+	let first = same(&mut client);
+	same(&mut client);
+	assert_eq!(same(&mut client), first, "after evaluating the same text three times");
+	println!("ok: evaluating the same text again adds no reference");
+
+	assert_eq!(eval(&mut client, "length(\"finished_text\")"), "13");
+	let finished: u32 = eval(&mut client, "#string-refs finished_text").parse().unwrap();
+	let woke = ". = list(7)\nwhile (!eval_release)\n\tsleep(1)\neval_woke = length(\"woke_text\")\nreturn 5";
+	assert!(sleeps(&mut client, woke), "an evaluation that set . to a list and slept gave a result");
+	assert_eq!(
+		eval(&mut client, "#string-refs woke_text"),
+		(finished + 1).to_string(),
+		"a sleeping evaluation's string, against a finished one's"
+	);
+	assert_eq!(eval(&mut client, "spawn(1)\n\teval_spawned = length(\"spawned_text\")\nreturn 1"), "1");
+	assert_eq!(eval(&mut client, "#string-refs spawned_text"), (finished + 1).to_string());
+	wait_for(&mut client, "eval_spawned", "12");
+	for n in 0..260 {
+		assert_eq!(eval(&mut client, &format!("{} + 0", n)), n.to_string());
+	}
+	assert_eq!(
+		refs(&mut client, ["woke_text", "finished_text"]),
+		["1", "0"],
+		"after the cache of compiled evaluations was emptied"
+	);
+	assert_eq!(eval(&mut client, "#string-refs spawned_text"), "1");
+	assert_eq!(eval(&mut client, "eval_release = TRUE"), "1");
+	wait_for(&mut client, "eval_woke", "9");
+	println!("ok: an evaluation that sleeps or spawns holds its strings until the world ends");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/labelled()\n\treturn 0",
+		"/proc/labelled()\n\treturn length(\"labelled_text\") + unlisted()\n\n/proc/unlisted()\n\treturn 1"
+	);
+	for _ in 0..3 {
+		let mut unassembled = reload_request(&changes);
+		if let Request::HotReload(reload) = &mut unassembled {
+			reload.plan.new_procs.clear();
+		}
+		let result = expect_reload_result(client.request(unassembled));
+		assert!(!result.applied, "a reload whose code calls a missing proc was applied: {:?}", result);
+		assert!(result.errors.iter().any(|e| e.contains("unlisted")), "{:?}", result.errors);
+	}
+	assert_eq!(
+		refs(&mut client, ["labelled_text", "unlisted"]),
+		["0", "0"],
+		"after three reloads that failed to assemble"
+	);
+	reload(&mut client, &changes);
+	assert_eq!(eval(&mut client, "labelled()"), "14");
+	let changes = source.edit("reload.dm", "+ unlisted()", "+ unlisted() + 1");
+	reload(&mut client, &changes);
+	assert_eq!(eval(&mut client, "labelled()"), "15");
+	assert_eq!(
+		eval(&mut client, "#string-refs labelled_text"),
+		"1",
+		"after two reloads of code that uses the string"
+	);
+	println!("ok: reloaded code holds one reference to each string it uses, and a reload that fails to assemble releases them");
+
 	assert_eq!(eval(&mut client, "#fail-reload append"), "the next reload fails at Append");
 	let changes = source.edit(
 		"reload.dm",
@@ -1057,7 +1473,13 @@ fn debugger(built: Built) {
 		"new entries remain allocated but unused: 1 variable"
 	]);
 	assert_eq!(eval(&mut client, "answer()"), "4");
-	assert_eq!(eval(&mut client, "(\"unadded_var\" in global.vars)"), "0");
+	assert_eq!(
+		eval(&mut client, "var/list/globals = global.vars\nreturn globals.Find(\"unadded_var\") > 0"),
+		"0"
+	);
+	if in_finds_vars(&mut client) {
+		assert_eq!(eval(&mut client, "(\"unadded_var\" in global.vars)"), "0");
+	}
 	reload(&mut client, &changes);
 	assert_eq!(eval(&mut client, "answer()"), "6");
 	assert_eq!(eval(&mut client, "global.vars[\"unadded_var\"]"), "6");
@@ -1071,12 +1493,35 @@ fn debugger(built: Built) {
 	assert_eq!(changes.plan.builtin_defaults.len(), 1, "{:?}", changes.plan.builtin_defaults);
 	let result = reload(&mut client, &changes);
 	assert_eq!(result.failures, ["could not set built-in variable: requested by #fail-reload"]);
-	assert_eq!(result.warnings, [
-		"verb and built-in variable changes apply only to new instances. Existing instances keep their current values"
-	]);
+	assert_eq!(result.warnings, ["verb and built-in variable changes apply only to new instances"]);
 	assert_eq!(eval(&mut client, "answer()"), "7");
 	assert_eq!(eval(&mut client, "(new /obj/crate).density"), "0");
 	println!("ok: a step that fails after others changed the world is a failure, not a note");
+
+	let changes = source.edit("reload.dm", "\treturn 7", "\treturn 8");
+	let Request::HotReload(mut request) = reload_request(&changes) else {
+		unreachable!()
+	};
+	request.plan.builtin_inherited.push(dmasm::reload::BuiltinInherited {
+		var: "contents".to_owned(),
+		types: vec!["/obj/crate".to_owned()]
+	});
+	request.plan.builtin_defaults.push(dmasm::reload::VarDefault {
+		var: "sight".to_owned(),
+		value: dmasm::reload::ConstValue::Number(1.0),
+		types: vec!["/obj/crate".to_owned()]
+	});
+	let result = expect_reload_result(client.request(Request::HotReload(request)));
+	assert!(!result.applied, "a reload with built-ins it cannot write was applied: {:?}", result);
+	assert_eq!(result.errors, [
+		"/obj/crate: sight: built-in variable exists only on mob types",
+		"/obj/crate: contents: built-in variable cannot be changed by hot reload"
+	]);
+	assert_eq!(eval(&mut client, "answer()"), "7");
+	reload(&mut client, &changes);
+	assert_eq!(eval(&mut client, "answer()"), "8");
+	reload(&mut client, &source.edit("reload.dm", "\treturn 8", "\treturn 7"));
+	println!("ok: built-ins that cannot be inherited or set on the type are refused before the world changes");
 
 	twin_breakpoints(&mut client, &source, 1);
 	println!("ok: procs that DreamMaker gave the same code have separate breakpoints");
@@ -1165,12 +1610,12 @@ fn debugger(built: Built) {
 	);
 	reload(&mut watcher, &changes);
 	let line = source.line_of("reload.dm", "\ttwin_runs += claimed_step");
-	let claimed = |offset: u32| InstructionRef {
+	let claimed = |offset_words: u32| InstructionRef {
 		proc: ProcRef {
 			path: "/claimed_target".to_owned(),
 			override_id: 0
 		},
-		offset
+		offset_words
 	};
 	let on_line: Vec<u32> = line_instructions(&mut client, "/claimed_target", line)
 		.into_iter()
@@ -1279,12 +1724,12 @@ fn debugger(built: Built) {
 	};
 	let before = after_assignment(&mut client);
 	assert!(before > offset_of(&mut client, "/exact_target", line), "twin_runs++ starts line {}", line);
-	let exact = |offset: u32| InstructionRef {
+	let exact = |offset_words: u32| InstructionRef {
 		proc: ProcRef {
 			path: "/exact_target".to_owned(),
 			override_id: 0
 		},
-		offset
+		offset_words
 	};
 	let response = client.request(Request::BreakpointSet {
 		id: breakpoint_id(&exact(before), true),
@@ -1547,9 +1992,9 @@ fn debugger(built: Built) {
 		"a line move that needed a copy of 65,535 words was applied: {:?}",
 		result
 	);
-	assert_eq!(result.errors, ["/big_proc: updated line numbers match existing bytecode with different \
-	                            local or parameter names, and a 65535-word proc cannot be copied. \
-	                            Rebuild to apply the change"]);
+	assert_eq!(result.errors, [
+		"/big_proc: cannot update a 65535-word proc whose local or parameter names differ. Rebuild to apply the change"
+	]);
 	println!("ok: a line move refuses a 65,535-word proc's old code that has other names");
 }
 
@@ -1576,7 +2021,7 @@ fn line_instructions(client: &mut Client, proc: &str, line: u32) -> Vec<(u32, St
 	};
 	(disassembly.instructions.into_iter())
 		.filter(|at| at.line == Some(line) && !at.text.starts_with("Dbg"))
-		.map(|at| (at.offset as u32, at.text))
+		.map(|at| (at.offset_words as u32, at.text))
 		.collect()
 }
 
@@ -1713,7 +2158,7 @@ fn twin_breakpoints(client: &mut Client, source: &Source, step: u32) {
 		.rev()
 		.find(|at| at.text.contains("twin_runs"))
 		.unwrap_or_else(|| panic!("/twin_a has no instruction with twin_runs: {:?}", disassembly.instructions))
-		.offset as u32;
+		.offset_words as u32;
 
 	let waiting = twin_number(client, "twin_waiting");
 	eval(client, "twin_hold = TRUE");
@@ -1737,13 +2182,13 @@ fn twin_breakpoints(client: &mut Client, source: &Source, step: u32) {
 	twin_run(client, "twin_b", line, step, false);
 }
 
-fn twin_breakpoint(client: &mut Client, twin: &str, offset: u32, set: bool) {
+fn twin_breakpoint(client: &mut Client, twin: &str, offset_words: u32, set: bool) {
 	let instruction = InstructionRef {
 		proc: ProcRef {
 			path: format!("/{}", twin),
 			override_id: 0
 		},
-		offset
+		offset_words
 	};
 	match client.request(if set {
 		Request::BreakpointSet {
@@ -1766,7 +2211,7 @@ fn twin_breakpoint(client: &mut Client, twin: &str, offset: u32, set: bool) {
 		other => panic!(
 			"couldn't {} the breakpoint at {} in {}: {:?}",
 			if set { "set" } else { "take away" },
-			offset,
+			offset_words,
 			twin,
 			other
 		)
@@ -1807,7 +2252,7 @@ fn definitions(built: Built) {
 		},
 		line: source.line_of("reload.dm", "\treturn 7")
 	});
-	assert!(matches!(response, Response::Offset { offset: Some(_) }), "{:?}", response);
+	assert!(matches!(response, Response::Offset { offset_words: Some(_) }), "{:?}", response);
 	println!("ok: new global proc");
 
 	let changes = source.edit(
@@ -1857,16 +2302,31 @@ fn definitions(built: Built) {
 	assert_eq!(eval(&mut client, "old_puppy.join_herd()"), "\"2 calm 1 12\"");
 	assert_eq!(eval(&mut client, "old_dog.herd"), "2");
 	assert_eq!(eval(&mut client, "flock_size"), "12");
-	assert_eq!(eval(&mut client, "(\"tail\" in old_dog.vars)"), "1");
+	assert_eq!(eval(&mut client, "(old_dog.vars.Find(\"tail\") > 0)"), "1");
+	if in_finds_vars(&mut client) {
+		assert_eq!(eval(&mut client, "(\"tail\" in old_dog.vars)"), "1");
+	}
 	println!("ok: new variables");
 
-	assert_eq!(eval(&mut client, "(\"flock_size\" in global.vars)"), "1");
+	assert_eq!(
+		eval(&mut client, "var/list/globals = global.vars\nreturn globals.Find(\"flock_size\") > 0"),
+		"1"
+	);
+	if in_finds_vars(&mut client) {
+		assert_eq!(eval(&mut client, "(\"flock_size\" in global.vars)"), "1");
+	}
 	assert_eq!(eval(&mut client, "global.vars[\"flock_size\"]"), "12");
 	assert_eq!(eval(&mut client, "global.vars[\"flock_size\"] = 13"), "13");
 	assert_eq!(eval(&mut client, "flock_size"), "13");
 	assert_eq!(eval(&mut client, "flock_size = old_dog ? flock_size + 1 : 0"), "14");
 	assert_eq!(eval(&mut client, "global.flock_size + 1"), "15");
-	assert_eq!(eval(&mut client, "(\"herd\" in global.vars)"), "0");
+	assert_eq!(
+		eval(&mut client, "var/list/globals = global.vars\nreturn globals.Find(\"herd\") > 0"),
+		"0"
+	);
+	if in_finds_vars(&mut client) {
+		assert_eq!(eval(&mut client, "(\"herd\" in global.vars)"), "0");
+	}
 	println!("ok: new global in global.vars");
 
 	let changes = source.edit("reload.dm", "\tvar/tail = 1\n", "\tvar/tail = 2\n");
@@ -2214,9 +2674,15 @@ fn definitions(built: Built) {
 	println!("ok: code dmasm can't compile that names a declaration left in place stays");
 
 	assert_eq!(eval(&mut client, "tallies()"), "\"none 101\"");
+	if in_finds_vars(&mut client) {
+		assert_eq!(eval(&mut client, "tally_listed_by_in()"), "0");
+	}
 	let changes = source.edit("reload.dm", "/datum/tallied\n", "/datum/tallied\n\tvar/hr_tally = 0\n");
 	reload(&mut watcher, &changes);
 	assert_eq!(eval(&mut client, "tallies()"), "\"1 101\"");
+	if in_finds_vars(&mut client) {
+		assert_eq!(eval(&mut client, "tally_listed_by_in()"), "1");
+	}
 	println!("ok: a new member var takes an unchanged proc's use of a global's name");
 
 	assert_eq!(eval(&mut client, "(new /datum/asking/child).ask()"), "\"global\"");
@@ -2326,7 +2792,13 @@ fn types(built: Built) {
 	assert_eq!(eval(&mut client, "sought_maker()"), "1");
 	assert_eq!(eval(&mut client, "istype(new /datum/sought, /datum/sought)"), "1");
 	let build: u32 = eval(&mut client, "world.byond_build").parse().unwrap();
-	if build >= if cfg!(windows) { 1641 } else { 1644 } {
+	let recaches = build >= if cfg!(windows) { 1641 } else { 1644 };
+	assert_eq!(
+		TEXT2PATH_STALE_WARNINGS.load(Ordering::Relaxed),
+		usize::from(!recaches),
+		"reloads that add types or procs should warn once that text2path() may miss them, and only on builds where auxtools cannot update its cache"
+	);
+	if recaches {
 		assert_eq!(eval(&mut client, "text2path(\"/datum/sought\")"), "/datum/sought");
 		assert_eq!(eval(&mut client, "text2path(\"/proc/sought_maker\")"), "/proc/sought_maker");
 		assert_eq!(eval(&mut client, "call(text2path(\"/proc/sought_maker\"))()"), "1");
@@ -2458,6 +2930,25 @@ fn types(built: Built) {
 		"\"/mob/helper/small small 4 2 1 1 Wave Hello:,Greet:Friends\""
 	);
 	println!("ok: new mob types");
+
+	let movable_override = "/atom/movable\n\tplane = 5\n\n";
+	let mob_override = "/mob\n\tlayer = 9\n\tsee_in_dark = 5\n\tplane = 7\n\n/proc/first_def()\n";
+	let changes = source.edit("reload.dm", "/proc/first_def()\n", &format!("{movable_override}{mob_override}"));
+	reload(&mut watcher, &changes);
+	let small = |client: &mut Client| {
+		eval(
+			client,
+			"\"[(new /mob/helper/small).layer] [(new /mob/helper/small).see_in_dark] [(new /mob/helper/small).plane]\""
+		)
+	};
+	assert_eq!(small(&mut client), "\"9 5 7\"");
+	let changes = source.edit("reload.dm", mob_override, "/proc/first_def()\n");
+	reload(&mut watcher, &changes);
+	assert_eq!(small(&mut client), "\"4 2 5\"", "after /mob stopped setting them");
+	let changes = source.edit("reload.dm", movable_override, "");
+	reload(&mut watcher, &changes);
+	assert_eq!(small(&mut client), "\"4 2 0\"", "after /atom/movable stopped setting plane");
+	println!("ok: a built-in type that stops setting a built-in gets BYOND's default or its parent's value");
 
 	let changes = source.edit(
 		"reload.dm",
@@ -2743,23 +3234,77 @@ fn types(built: Built) {
 	let changes = source.edit(
 		"reload.dm",
 		"/proc/first_def()\n",
-		"/obj/crate/retried\n\tdesc = \"first try\"\n\n/proc/retried_maker()\n\treturn new /obj/crate/retried\n\n/proc/first_def()\n"
+		"/obj/crate/retried\n\tdesc = \"first try\"\n\ticon_state = \"first\"\n\n/proc/retried_maker()\n\treturn new \
+		 /obj/crate/retried\n\n/proc/first_def()\n"
 	);
 	let result = expect_reload_result(watcher.request(reload_request(&changes)));
 	assert!(!result.applied, "a reload whose proc wasn't added was applied: {:?}", result);
+	let kept = "var/T = text2path(\"/obj/crate/retried\")\nplaced_crate = new T\nreturn \"[placed_crate.desc]|[placed_crate.icon_state]\"";
+	assert_eq!(eval(&mut client, kept), "\"first try|first\"");
 	source.snapshot = Some(changes.before);
-	let changes = source.edit("reload.dm", "\"first try\"", "\"second try\"");
+	let changes = source.edit_many("reload.dm", &[("\"first try\"", "\"second try\""), ("\ticon_state = \"first\"\n", "")]);
+	assert_eq!(changes.plan.new_types.len(), 1, "{:?}", changes.plan);
+	let result = reload(&mut watcher, &changes);
+	assert!(
+		result.warnings.iter().any(|w| w.contains("apply only to new instances")),
+		"a reset type gave no warning about existing instances: {:?}",
+		result.warnings
+	);
+	let made = "var/obj/crate/c = retried_maker()\nreturn \"[c.desc]|[c.icon_state]\"";
+	assert_eq!(eval(&mut client, made), "\"second try|\"");
+	assert_eq!(
+		eval(&mut client, "\"[placed_crate.desc]|[placed_crate.icon_state]\""),
+		"\"first try|first\""
+	);
+	println!("ok: a retried reload sets other values for a type that a failed reload added");
+
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/first_def()\n",
+		"/obj/crate/logged\n\tvar/list/sub_log = list(\"sub\")\n\n/proc/added_plain()\n\treturn 1\n\n/proc/first_def()\n"
+	);
+	assert_eq!(changes.plan.init_procs.len(), 1, "{:?}", changes.plan);
+	let (empty, before) = locals_references(&mut client, "/obj/crate/proc/describe_crate");
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		locals_references(&mut client, "/obj/crate/proc/describe_crate"),
+		(empty, before + 4),
+		"the empty table after two new entries named it for their locals and parameters"
+	);
+	let logs = "var/obj/crate/logged/c = new\nreturn \"[c.contents_log[1]] [c.sub_log[1]]\"";
+	assert_eq!(eval(&mut client, logs), "\"empty sub\"");
+	let entry = |client: &mut Client, proc: &str| eval(client, &format!("#proc-entry {}", proc));
+	assert_eq!(
+		entry(&mut client, "/obj/crate/logged/proc/(init)"),
+		entry(&mut client, "/obj/crate/proc/(init)"),
+		"the new type's init proc against the one DreamMaker built for its parent"
+	);
+	let settings = |entry: String| entry.split(" name=").next().unwrap().to_owned();
+	assert_eq!(
+		settings(entry(&mut client, "/proc/added_plain")),
+		settings(entry(&mut client, "/obj/crate/proc/describe_crate")),
+		"a new proc against one DreamMaker built"
+	);
+	println!("ok: new proc entries match DreamMaker's and reference the empty table, and a new type's init proc has its own path");
+
+	let moved = "/obj/crate/moved\n\tdesc = \"moved\"\n\n/proc/moved_maker()\n\treturn new /obj/crate/moved\n\n";
+	assert_eq!(eval(&mut client, "#fail-reload append"), "the next reload fails at Append");
+	let changes = source.edit("reload.dm", "/proc/first_def()\n", &format!("{}/proc/first_def()\n", moved));
+	let result = expect_reload_result(watcher.request(reload_request(&changes)));
+	assert!(!result.applied, "a reload whose proc wasn't added was applied: {:?}", result);
+	source.snapshot = Some(changes.before);
+	let changes = source.edit("reload.dm", "\tdesc = \"moved\"\n", "\tparent_type = /obj\n\tdesc = \"moved\"\n");
 	assert_eq!(changes.plan.new_types.len(), 1, "{:?}", changes.plan);
 	let result = expect_reload_result(watcher.request(reload_request(&changes)));
-	assert!(!result.applied, "a reload that kept a failed reload's desc was applied: {:?}", result);
-	assert_eq!(result.errors, ["/obj/crate/retried: an earlier failed reload already added this type \
-	                            with a different parent or built-in values. Revert those changes, or \
-	                            rebuild the .dmb and restart the world"]);
+	assert!(!result.applied, "a reload that moved a failed reload's type was applied: {:?}", result);
+	assert_eq!(result.errors, ["/obj/crate/moved: cannot change the parent of a type added by an \
+	                            earlier failed reload. Revert the parent change, or rebuild the .dmb \
+	                            and restart the world"]);
 	source.snapshot = Some(changes.before);
-	let changes = source.edit("reload.dm", "\"second try\"", "\"first try\"");
+	let changes = source.edit("reload.dm", "\tparent_type = /obj\n", "");
 	reload(&mut watcher, &changes);
-	assert_eq!(eval(&mut client, "retried_maker().desc"), "\"first try\"");
-	println!("ok: a retried reload refuses other values for a type that a failed reload added");
+	assert_eq!(eval(&mut client, "moved_maker().desc"), "\"moved\"");
+	println!("ok: a retried reload refuses another parent for a type that a failed reload added");
 
 	let orphan = "/obj/crate/orphan\n\n/proc/orphan_maker()\n\treturn new /obj/crate/orphan\n\n";
 	assert_eq!(eval(&mut client, "#fail-reload append"), "the next reload fails at Append");
@@ -2771,27 +3316,21 @@ fn types(built: Built) {
 		"/obj/crate\n\tname = \"crate\"\n",
 		"/obj/crate\n\tname = \"crate\"\n\tdesc = \"parent_desc\"\n"
 	);
-	let changes = source.edit_many("reload.dm", &[(orphan, ""), crate_desc]);
+	let capacity = ("\tvar/capacity = 4\n", "\tvar/capacity = 6\n");
+	let changes = source.edit_many("reload.dm", &[(orphan, ""), crate_desc, capacity]);
 	assert!(changes.plan.new_types.is_empty(), "{:?}", changes.plan);
 	reload(&mut watcher, &changes);
 	let changes = source.edit("reload.dm", "/proc/first_def()\n", &format!("{}/proc/first_def()\n", orphan));
 	assert_eq!(changes.plan.new_types.len(), 1, "{:?}", changes.plan);
-	let result = expect_reload_result(watcher.request(reload_request(&changes)));
-	assert!(
-		!result.applied,
-		"a reload that kept a desc the type inherited before its parent's changed was applied: {:?}",
-		result
+	reload(&mut watcher, &changes);
+	assert_eq!(
+		eval(&mut client, "\"[orphan_maker().desc] [orphan_maker().capacity]\""),
+		"\"parent_desc 6\""
 	);
-	assert_eq!(result.errors, ["/obj/crate/orphan: an earlier failed reload already added this type, \
-	                            and its inherited values have changed since. Revert those changes, or \
-	                            rebuild the .dmb and restart the world"]);
-	source.snapshot = Some(changes.before);
-	let changes = source.edit_many("reload.dm", &[(orphan, ""), (crate_desc.1, crate_desc.0)]);
+	let changes = source.edit_many("reload.dm", &[(crate_desc.1, crate_desc.0), (capacity.1, capacity.0)]);
 	reload(&mut watcher, &changes);
-	let changes = source.edit("reload.dm", "/proc/first_def()\n", &format!("{}/proc/first_def()\n", orphan));
-	reload(&mut watcher, &changes);
-	assert_eq!(eval(&mut client, "orphan_maker().desc"), "null");
-	println!("ok: a retried reload refuses a type whose parent changed after a failed reload added it");
+	assert_eq!(eval(&mut client, "\"[orphan_maker().desc] [orphan_maker().capacity]\""), "\" 4\"");
+	println!("ok: a retried reload gives a type that a failed reload added what its parent has now");
 
 	let changes = source.edit(
 		"reload.dm",
@@ -2821,6 +3360,12 @@ fn types(built: Built) {
 	);
 	reload(&mut watcher, &changes);
 	assert_eq!(eval(&mut client, "prefab_report()"), "\"custom 11 11 crate 3 1\"");
+	let entry = |client: &mut Client, proc: &str| eval(client, &format!("#proc-entry {}", proc));
+	assert_eq!(
+		entry(&mut client, "/obj/crate/proc/(map_init)"),
+		entry(&mut client, "/obj/crate/proc/(init)"),
+		"a new prefab's init proc against the init proc DreamMaker built"
+	);
 	println!("ok: new prefabs");
 
 	let changes = source.edit(
@@ -2995,6 +3540,131 @@ fn declarations(built: Built) {
 	assert_eq!(eval(&mut client, "(new /datum/hr_t).hr_own"), "1");
 	println!("ok: parent type change");
 
+	assert_bounds_block(&mut client, "/obj/hr_ba", [1, 2, 12, 14], [3.0, 4.0, 11.0]);
+	assert_bounds_block(&mut client, "/obj/hr_bb", [5, 6, 20, 22], [7.0, 8.0, 15.0]);
+	let changes = source.edit(
+		"reload.dm",
+		"/proc/first_def()\n",
+		"/obj/hr_b_pair\n\tparent_type = /obj/hr_ba\n\tbounds = \"64,48\"\n\n/obj/hr_b_pair/sub\n\n/obj/hr_b_pair/override\n\tbound_height = \
+		 10\n\n/obj/hr_b_range\n\tparent_type = /obj/hr_ba\n\tbounds = \"20,24 to 5,9\"\n\n/obj/hr_b_colon\n\tparent_type = /obj/hr_ba\n\tbounds = \
+		 \"1:1,1:1 to 2:32,2:32\"\n\n/obj/hr_b_num\n\tparent_type = /obj/hr_ba\n\tbounds = 24\n\n/obj/hr_b_invalid\n\tparent_type = \
+		 /obj/hr_ba\n\tbounds = \"64x48\"\n\n/obj/hr_b_null\n\tparent_type = /obj/hr_ba\n\tbounds = null\n\n/obj/hr_b_order\n\tparent_type = \
+		 /obj/hr_ba\n\tbounds = \"5,9 to 20,24\"\n\tbound_x = 11\n\tbound_height = 99\n\n/obj/hr_b_order_before\n\tparent_type = \
+		 /obj/hr_ba\n\tbound_x = 11\n\tbound_height = 99\n\tbounds = \"5,9 to 20,24\"\n\n/obj/hr_b_unsupported\n\tparent_type = \
+		 /obj/hr_ba\n\tbounds = \"NORTH,WEST\"\n\nvar/obj/hr_b_pair/hr_b_kept\n\n/proc/hr_b_keep()\n\thr_b_kept = \
+		 new\n\n/proc/hr_b_fields(obj/o)\n\treturn \"[o.bound_x] [o.bound_y] [o.bound_width] [o.bound_height] [o.step_x] \
+		 [o.step_y]\"\n\n/proc/hr_b_state(path)\n\treturn hr_b_fields(new path)\n\n/proc/first_def()\n"
+	);
+	reload(&mut watcher, &changes);
+	eval(&mut client, "hr_b_keep()");
+	assert_eq!(eval(&mut client, "istype(hr_b_kept, /obj/hr_ba)"), "1");
+	assert_eq!(eval(&mut client, "hr_b_fields(hr_b_kept)"), "\"0 0 64 48 3 4\"");
+	let changes = source.edit_many("reload.dm", &[
+		(
+			"/obj/hr_b_pair\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_pair\n\tparent_type = /obj/hr_bb\n"
+		),
+		(
+			"/obj/hr_b_range\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_range\n\tparent_type = /obj/hr_bb\n"
+		),
+		(
+			"/obj/hr_b_colon\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_colon\n\tparent_type = /obj/hr_bb\n"
+		),
+		(
+			"/obj/hr_b_num\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_num\n\tparent_type = /obj/hr_bb\n"
+		),
+		(
+			"/obj/hr_b_invalid\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_invalid\n\tparent_type = /obj/hr_bb\n"
+		),
+		(
+			"/obj/hr_b_null\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_null\n\tparent_type = /obj/hr_bb\n"
+		),
+		(
+			"/obj/hr_b_order\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_order\n\tparent_type = /obj/hr_bb\n"
+		),
+		(
+			"/obj/hr_b_order_before\n\tparent_type = /obj/hr_ba\n",
+			"/obj/hr_b_order_before\n\tparent_type = /obj/hr_bb\n"
+		)
+	]);
+	assert_eq!(changes.plan.reparented.len(), 8, "{:?}", changes.plan.reparented);
+	let result = reload(&mut watcher, &changes);
+	assert!(
+		!result
+			.warnings
+			.iter()
+			.any(|w| w.contains("unsupported bounds") || w.contains("world.icon_size")),
+		"unexpected bounds warning: {:?}",
+		result.warnings
+	);
+	assert_eq!(eval(&mut client, "istype(hr_b_kept, /obj/hr_bb)"), "1");
+	assert_eq!(eval(&mut client, "hr_b_fields(hr_b_kept)"), "\"0 0 64 48 3 4\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_pair)"), "\"0 0 64 48 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_pair/sub)"), "\"0 0 64 48 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_pair/override)"), "\"0 0 64 10 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_range)"), "\"4 8 16 16 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_colon)"), "\"0 0 2 2 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_num)"), "\"0 0 24 24 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_invalid)"), "\"0 0 32 32 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_null)"), "\"0 0 32 32 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_order)"), "\"11 8 16 99 7 8\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_order_before)"), "\"4 8 16 16 7 8\"");
+	let bb_steps = [7.0, 8.0, 15.0];
+	assert_bounds_block(&mut client, "/obj/hr_b_pair", [0, 0, 64, 48], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_pair/sub", [0, 0, 64, 48], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_pair/override", [0, 0, 64, 10], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_range", [4, 8, 16, 16], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_colon", [0, 0, 2, 2], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_num", [0, 0, 24, 24], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_invalid", [0, 0, 32, 32], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_null", [0, 0, 32, 32], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_order", [11, 8, 16, 99], bb_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_order_before", [4, 8, 16, 16], bb_steps);
+	let changes = source.edit(
+		"reload.dm",
+		"/obj/hr_b_pair\n\tparent_type = /obj/hr_bb\n",
+		"/obj/hr_b_pair\n\tparent_type = /obj/hr_ba\n"
+	);
+	let result = reload(&mut watcher, &changes);
+	assert!(
+		!result
+			.warnings
+			.iter()
+			.any(|w| w.contains("unsupported bounds") || w.contains("world.icon_size")),
+		"unexpected bounds warning: {:?}",
+		result.warnings
+	);
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_pair)"), "\"0 0 64 48 3 4\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_pair/sub)"), "\"0 0 64 48 3 4\"");
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_pair/override)"), "\"0 0 64 10 3 4\"");
+	let ba_steps = [3.0, 4.0, 11.0];
+	assert_bounds_block(&mut client, "/obj/hr_b_pair", [0, 0, 64, 48], ba_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_pair/sub", [0, 0, 64, 48], ba_steps);
+	assert_bounds_block(&mut client, "/obj/hr_b_pair/override", [0, 0, 64, 10], ba_steps);
+	let changes = source.edit(
+		"reload.dm",
+		"/obj/hr_b_unsupported\n\tparent_type = /obj/hr_ba\n",
+		"/obj/hr_b_unsupported\n\tparent_type = /obj/hr_bb\n"
+	);
+	let result = reload(&mut watcher, &changes);
+	assert!(
+		result
+			.warnings
+			.iter()
+			.any(|w| w.contains("/obj/hr_b_unsupported: unsupported bounds \"NORTH,WEST\"")),
+		"{:?}",
+		result.warnings
+	);
+	assert_bounds_block(&mut client, "/obj/hr_b_unsupported", [5, 6, 20, 22], bb_steps);
+	assert_eq!(eval(&mut client, "hr_b_state(/obj/hr_b_unsupported)"), "\"-1 -1 2 2 7 8\"");
+	println!("ok: bounds on parent type change");
+
 	let changes = source.edit(
 		"reload.dm",
 		"/proc/first_def()\n",
@@ -3036,10 +3706,7 @@ fn declarations(built: Built) {
 	);
 	let result = reload(&mut watcher, &changes);
 	assert!(
-		result
-			.warnings
-			.iter()
-			.any(|w| w.contains("subtypes keep their declarations, values, and variable IDs")),
+		result.warnings.iter().any(|w| w.contains("subtypes keep their declarations and values")),
 		"{:?}",
 		result.warnings
 	);
@@ -3154,7 +3821,7 @@ fn declarations(built: Built) {
 				},
 				line
 			}),
-			Response::Offset { offset: Some(_) }
+			Response::Offset { offset_words: Some(_) }
 		)
 	};
 	assert!(definition_at(&mut client, 1, source.line_of("main.dm", "\treturn ..() + \"2\"")));
@@ -3219,7 +3886,7 @@ fn declarations(built: Built) {
 				},
 				line
 			}),
-			Response::Offset { offset: Some(_) }
+			Response::Offset { offset_words: Some(_) }
 		)
 	};
 	assert_eq!(eval(&mut client, "verb_chain.speak()"), "\"ac\"");
@@ -3244,7 +3911,11 @@ fn declarations(built: Built) {
 	assert_eq!(eval(&mut client, "verb_names(new /mob/chain_verbs)"), "\"speak,speak,other,speak\"");
 	assert_eq!(eval(&mut client, "world.chant()"), "\"xyz\"");
 	assert_eq!(eval(&mut client, "solo()"), "\"declared\"");
-	assert!(result.warnings.iter().all(|w| w.contains("Existing instances")), "{:?}", result.warnings);
+	assert!(
+		result.warnings.iter().all(|w| w.contains("apply only to new instances")),
+		"{:?}",
+		result.warnings
+	);
 	for (path, needle) in [
 		("/mob/chain_verbs/speak", "\treturn ..() + \"c\""),
 		("/world/chant", "\treturn ..() + \"z\""),
@@ -3301,12 +3972,21 @@ fn resources(built: Built) {
 	);
 	println!("ok: world/Del source override numbering");
 
+	let assert_no_tree_warning = |result: &HotReloadResult| {
+		assert!(
+			result.warnings.iter().all(|w| !w.contains("appearance-tree validation failed")),
+			"{:?}",
+			result.warnings
+		);
+	};
+
 	assert_eq!(eval(&mut client, "make_lamps()"), "\"made\"");
 	assert_eq!(eval(&mut client, "lamp_states()"), "\"on,off\"");
 	let built_lamp = resource_id(&eval(&mut client, "lamp_ref()"));
 	const LAMP_CHOICES: &str = "#in-list /mob/lamp_chooser/verb/choose_lamp_state state";
 	assert_eq!(eval(&mut client, LAMP_CHOICES), "on,off");
 	let result = reload_resource(&mut watcher, &source, "lamp.dmi", "lamp_edited.dmi", vec![built_lamp]);
+	assert_no_tree_warning(&result);
 	let lamp = result.resources.first().unwrap_or_else(|| panic!("no resource in {:?}", result));
 	assert_ne!(lamp.id, built_lamp, "the edited file kept its resource");
 	assert!(lamp.appearances >= 3, "only {} appearances changed", lamp.appearances);
@@ -3315,7 +3995,12 @@ fn resources(built: Built) {
 	assert_eq!(eval(&mut client, "states_of(placed_lamp.icon)"), "\"on,off,new\"");
 	assert_eq!(eval(&mut client, "new_lamp_states()"), "\"on,off,new\"");
 	assert_eq!(eval(&mut client, "overlay_states()"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "underlay_states()"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "nested_overlay_states()"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "nested_underlay_states()"), "\"on,off,new\"");
 	assert_eq!(resource_id(&eval(&mut client, "\"\\ref[placed_lamp.mouse_over_pointer]\"")), lamp.id);
+	assert_eq!(resource_id(&eval(&mut client, "\"\\ref[placed_lamp.mouse_drag_pointer]\"")), lamp.id);
+	assert_eq!(resource_id(&eval(&mut client, "\"\\ref[placed_lamp.mouse_drop_pointer]\"")), lamp.id);
 	println!("ok: resource reload of an icon");
 	assert_eq!(
 		eval(&mut client, LAMP_CHOICES),
@@ -3340,16 +4025,21 @@ fn resources(built: Built) {
 		("lamp.dmi", "lamp_third.dmi", vec![built_lamp, lamp.id]),
 		("crate.dmi", "crate_edited.dmi", vec![built_crate])
 	]);
+	assert_no_tree_warning(&result);
 	assert_eq!(result.resources.len(), 2, "{:?}", result);
 	assert!(result.resources.iter().all(|r| r.appearances >= 1), "{:?}", result);
 	let crate_id = result.resources[1].id;
 	assert_eq!(eval(&mut client, "states_of(placed_lamp.icon)"), "\"on,off,third\"");
 	assert_eq!(eval(&mut client, "overlay_states()"), "\"on,off,third\"");
+	assert_eq!(eval(&mut client, "underlay_states()"), "\"on,off,third\"");
+	assert_eq!(eval(&mut client, "nested_overlay_states()"), "\"on,off,third\"");
+	assert_eq!(eval(&mut client, "nested_underlay_states()"), "\"on,off,third\"");
 	assert_eq!(eval(&mut client, "states_of(placed_crate.icon)"), "\"new1\"");
 	assert_eq!(resource_id(&eval(&mut client, held)), built_lamp);
 	println!("ok: resource reload of two files");
 
 	let result = reload_resource(&mut watcher, &source, "crate.dmi", "lamp_built.dmi", vec![crate_id]);
+	assert_no_tree_warning(&result);
 	assert_eq!(result.resources[0].id, built_lamp, "{:?}", result);
 	assert!(
 		result.warnings.iter().any(|w| w.contains("crate.dmi has the same bytes as resource")),
@@ -3407,21 +4097,187 @@ fn resources(built: Built) {
 	assert_eq!(resource_id(&eval(&mut client, "lamp_ref()")), built_lamp);
 	let mut watcher = world.connect_watcher();
 	let result = reload_resource(&mut watcher, &source, "lamp.dmi", "lamp_edited.dmi", vec![built_lamp]);
-	assert!(result.resources.first().is_some_and(|lamp| lamp.appearances >= 3), "{:?}", result);
+	assert_no_tree_warning(&result);
+	let lamp = result.resources.first().unwrap_or_else(|| panic!("no resource in {:?}", result));
+	assert!(lamp.appearances >= 3, "{:?}", result);
 	assert_eq!(eval(&mut client, "lamp_states()"), "\"on,off,new\"");
 	assert_eq!(eval(&mut client, "states_of(placed_lamp.icon)"), "\"on,off,new\"");
 	assert_eq!(eval(&mut client, "overlay_states()"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "underlay_states()"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "nested_overlay_states()"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "nested_underlay_states()"), "\"on,off,new\"");
+	assert_eq!(resource_id(&eval(&mut client, "\"\\ref[placed_lamp.mouse_over_pointer]\"")), lamp.id);
+	assert_eq!(resource_id(&eval(&mut client, "\"\\ref[placed_lamp.mouse_drag_pointer]\"")), lamp.id);
+	assert_eq!(resource_id(&eval(&mut client, "\"\\ref[placed_lamp.mouse_drop_pointer]\"")), lamp.id);
 	println!("ok: resource reload after a reboot");
 
-	let lamp = result.resources[0].id;
+	let lamp = lamp.id;
+	let crate_before = resource_id(&eval(&mut client, "crate_ref()"));
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "crate_edited.dmi", vec![crate_before]);
+	assert_no_tree_warning(&result);
+	let crate_id = result.resources[0].id;
+	assert_eq!(eval(&mut client, "make_dedup_fixtures()"), "\"made\"");
+	let app_id = |client: &mut Client, expr: &str| eval(client, &format!("appearance_id_of({expr})"));
+	let assert_no_dup_warning = |result: &HotReloadResult| {
+		assert!(
+			result
+				.warnings
+				.iter()
+				.all(|w| !w.contains("now duplicates appearance") && !w.contains("remained live")),
+			"{:?}",
+			result.warnings
+		);
+	};
+
+	for (a, b) in [
+		("dedup_obj_a", "dedup_obj_b"),
+		("dedup_mob_a", "dedup_mob_b"),
+		("dedup_area_a", "dedup_area_b"),
+		("dedup_img_a", "dedup_img_b"),
+		("dedup_turf_a1", "dedup_turf_b"),
+		("dedup_turf_a2", "dedup_turf_b"),
+		("dedup_cached_inst_a", "dedup_cached_inst_b"),
+		("dedup_ov_a", "dedup_ov_b"),
+		("dedup_nested_a", "dedup_nested_b"),
+		("dedup_held_a", "dedup_held_b")
+	] {
+		assert_ne!(app_id(&mut client, a), app_id(&mut client, b), "{a} and {b} matched before collision");
+	}
+	assert_eq!(eval(&mut client, "check_dedup_cache_only_equal()"), "0");
+
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "lamp_edited.dmi", vec![crate_id]);
+	assert_no_tree_warning(&result);
+	assert!(result.warnings.iter().all(|w| !w.contains("remained live")), "{:?}", result.warnings);
+	let dup_warnings: Vec<&String> = result.warnings.iter().filter(|w| w.contains("now duplicates appearance")).collect();
+	assert_eq!(
+		dup_warnings.len(),
+		1,
+		"expected exactly one duplicate warning for retained 0x3A appearance, got {:?}",
+		result.warnings
+	);
+	assert!(
+		dup_warnings[0].contains("references accounted for"),
+		"expected unaccounted-ref warning, got {:?}",
+		dup_warnings
+	);
+	for (a, b) in [
+		("dedup_obj_a", "dedup_obj_b"),
+		("dedup_mob_a", "dedup_mob_b"),
+		("dedup_area_a", "dedup_area_b"),
+		("dedup_img_a", "dedup_img_b"),
+		("dedup_turf_a1", "dedup_turf_b"),
+		("dedup_turf_a2", "dedup_turf_b"),
+		("dedup_cached_inst_a", "dedup_cached_inst_b"),
+		("dedup_ov_a", "dedup_ov_b"),
+		("dedup_nested_a", "dedup_nested_b")
+	] {
+		assert_eq!(
+			app_id(&mut client, a),
+			app_id(&mut client, b),
+			"{a} and {b} did not converge to the same appearance ID"
+		);
+	}
+	assert_eq!(eval(&mut client, "check_dedup_cache_only_equal()"), "1");
+	assert_eq!(eval(&mut client, "check_dedup_cached_new_equal()"), "1");
+	assert_ne!(
+		app_id(&mut client, "dedup_held_a"),
+		app_id(&mut client, "dedup_held_b"),
+		"retained 0x3A appearance should not be merged"
+	);
+	assert_eq!(eval(&mut client, "states_of(dedup_held_a.icon)"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "states_of(dedup_held_b.icon)"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "states_of(dedup_saved_appearance:icon)"), "\"on,off,new\"");
+	assert_eq!(eval(&mut client, "churn_dedup_objects()"), "1");
+	println!(
+		"ok: duplicate appearances merge across direct holders, type caches, overlays, underlays, and nested parents while warning on retained DM \
+		 appearance values"
+	);
+
+	eval(&mut client, "dedup_saved_appearance = null");
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "crate_edited.dmi", vec![]);
+	assert_no_tree_warning(&result);
+	let crate_edited = result.resources[0].id;
+	assert_eq!(eval(&mut client, "reset_dedup_a_to_crate()"), "\"reset\"");
+	assert_ne!(app_id(&mut client, "dedup_held_a"), app_id(&mut client, "dedup_held_b"));
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "lamp_edited.dmi", vec![crate_edited]);
+	assert_no_tree_warning(&result);
+	assert_no_dup_warning(&result);
+	for (a, b) in [
+		("dedup_obj_a", "dedup_obj_b"),
+		("dedup_mob_a", "dedup_mob_b"),
+		("dedup_area_a", "dedup_area_b"),
+		("dedup_img_a", "dedup_img_b"),
+		("dedup_turf_a1", "dedup_turf_b"),
+		("dedup_turf_a2", "dedup_turf_b"),
+		("dedup_ov_a", "dedup_ov_b"),
+		("dedup_nested_a", "dedup_nested_b"),
+		("dedup_held_a", "dedup_held_b")
+	] {
+		assert_eq!(
+			app_id(&mut client, a),
+			app_id(&mut client, b),
+			"{a} and {b} did not converge on repeated reload"
+		);
+	}
+	assert_eq!(eval(&mut client, "churn_dedup_objects()"), "1");
+	println!("ok: repeated collision reload converges with zero duplicate warnings and healthy ID reuse");
+
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "crate_edited.dmi", vec![]);
+	assert_no_tree_warning(&result);
+	let crate_3way = result.resources[0].id;
+	assert_eq!(eval(&mut client, "make_dedup_3way()"), "\"made\"");
+	assert_ne!(
+		app_id(&mut client, "dedup_3way_obj"),
+		eval(&mut client, "dedup_3way_survivor_id"),
+		"3-way collision object matched survivor before reload"
+	);
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "lamp_edited.dmi", vec![crate_3way]);
+	assert_no_tree_warning(&result);
+	assert_no_dup_warning(&result);
+	assert_eq!(
+		app_id(&mut client, "dedup_3way_obj"),
+		eval(&mut client, "dedup_3way_survivor_id"),
+		"3-way collision live object did not converge to obsolete-turf survivor"
+	);
+	assert_eq!(eval(&mut client, "states_of(dedup_3way_obj.icon)"), "\"on,off,new\"");
+	assert_eq!(resource_id(&eval(&mut client, "\"\\ref[dedup_3way_obj.mouse_over_pointer]\"")), lamp);
+	println!("ok: three-way collision keeps obsolete-turf survivor pinned for live object owner");
+
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "crate_edited.dmi", vec![]);
+	assert_no_tree_warning(&result);
+	let crate_edited = result.resources[0].id;
+	assert_eq!(eval(&mut client, "reset_dedup_a_to_crate()"), "\"reset\"");
 	assert_eq!(eval(&mut client, "make_many_appearances()"), "\"made\"");
 	let result = reload_resource(&mut watcher, &source, "lamp.dmi", "lamp_third.dmi", vec![lamp]);
+	assert_no_tree_warning(&result);
+	assert_no_dup_warning(&result);
 	assert!(result.resources.first().is_some_and(|lamp| lamp.appearances >= 3), "{:?}", result);
 	assert_eq!(eval(&mut client, "states_of(placed_lamp.icon)"), "\"on,off,third\"");
+	let result = reload_resource(&mut watcher, &source, "crate.dmi", "lamp_third.dmi", vec![crate_edited]);
+	assert_no_tree_warning(&result);
+	assert_no_dup_warning(&result);
+	for (a, b) in [
+		("dedup_obj_a", "dedup_obj_b"),
+		("dedup_mob_a", "dedup_mob_b"),
+		("dedup_area_a", "dedup_area_b"),
+		("dedup_img_a", "dedup_img_b"),
+		("dedup_turf_a1", "dedup_turf_b"),
+		("dedup_turf_a2", "dedup_turf_b"),
+		("dedup_ov_a", "dedup_ov_b"),
+		("dedup_nested_a", "dedup_nested_b"),
+		("dedup_held_a", "dedup_held_b")
+	] {
+		assert_eq!(
+			app_id(&mut client, a),
+			app_id(&mut client, b),
+			"{a} and {b} did not converge past 65,535 appearances"
+		);
+	}
+	assert_eq!(eval(&mut client, "churn_dedup_objects()"), "1");
 	eval(&mut client, "many_appearances = null");
 	watcher.send(Request::Disconnect);
 	watcher.wait_closed();
-	println!("ok: resource reload past 65,535 appearances");
+	println!("ok: resource reload and duplicate merge past 65,535 appearances");
 
 	client.send(Request::Disconnect);
 	client.wait_closed();
@@ -3435,4 +4291,95 @@ fn resources(built: Built) {
 		std::thread::sleep(Duration::from_millis(100));
 	}
 	println!("ok: reload without a debugger");
+}
+
+fn read_bounds_block(client: &mut Client, path: &str) -> ([i16; 4], [f32; 3], [u32; 5]) {
+	let raw_text = eval(client, &format!("#bounds-block {}", path));
+	let words: Vec<u32> = raw_text
+		.split_whitespace()
+		.map(|part| u32::from_str_radix(part, 16).unwrap_or_else(|_| panic!("{}: invalid bounds_block word in {:?}", path, raw_text)))
+		.collect();
+	let words: [u32; 5] = words
+		.try_into()
+		.unwrap_or_else(|_| panic!("{}: expected 5 bounds_block words, got {:?}", path, raw_text));
+	let bounds = [
+		(words[0] & 0xFFFF) as u16 as i16,
+		(words[0] >> 16) as u16 as i16,
+		(words[1] & 0xFFFF) as u16 as i16,
+		(words[1] >> 16) as u16 as i16
+	];
+	let steps = [f32::from_bits(words[2]), f32::from_bits(words[3]), f32::from_bits(words[4])];
+	(bounds, steps, words)
+}
+
+#[track_caller]
+fn assert_bounds_block(client: &mut Client, path: &str, expected_bounds: [i16; 4], expected_steps: [f32; 3]) {
+	let (bounds, steps, raw) = read_bounds_block(client, path);
+	assert_eq!(bounds, expected_bounds, "{}: bounds_block bounds mismatch (raw {:08x?})", path, raw);
+	assert_eq!(
+		steps.map(f32::to_bits),
+		expected_steps.map(f32::to_bits),
+		"{}: bounds_block steps mismatch: got {:?}, expected {:?} (raw {:08x?})",
+		path,
+		steps,
+		expected_steps,
+		raw
+	);
+}
+
+fn bounds(built: Built) {
+	let (mut source, _world, mut client, mut watcher) = start(built);
+	assert_eq!(eval(&mut client, "world.icon_size"), "\"48x16\"");
+	assert_bounds_block(&mut client, "/obj/ns_a", [2, 3, 10, 12], [1.0, 2.0, 9.0]);
+	assert_bounds_block(&mut client, "/obj/ns_b", [4, 5, 20, 24], [6.0, 7.0, 13.0]);
+	let state = |client: &mut Client, path: &str| {
+		eval(
+			client,
+			&format!(
+				"\"[(new {p}).bound_x] [(new {p}).bound_y] [(new {p}).bound_width] [(new {p}).bound_height] [(new {p}).step_x] [(new {p}).step_y]\"",
+				p = path
+			)
+		)
+	};
+	assert_eq!(state(&mut client, "/obj/ns_pair"), "\"0 0 64 48 1 2\"");
+	assert_eq!(state(&mut client, "/obj/ns_colon"), "\"1 2 3 3 1 2\"");
+	assert_eq!(state(&mut client, "/obj/ns_wxh"), "\"0 0 48 16 1 2\"");
+	assert_eq!(state(&mut client, "/obj/ns_null"), "\"0 0 48 16 1 2\"");
+	assert_eq!(state(&mut client, "/obj/ns_num"), "\"0 0 18 18 1 2\"");
+	assert_eq!(state(&mut client, "/obj/ns_inherit"), "\"2 3 10 12 1 2\"");
+	let changes = source.edit_many("reload.dm", &[
+		("/obj/ns_pair\n\tparent_type = /obj/ns_a\n", "/obj/ns_pair\n\tparent_type = /obj/ns_b\n"),
+		("/obj/ns_colon\n\tparent_type = /obj/ns_a\n", "/obj/ns_colon\n\tparent_type = /obj/ns_b\n"),
+		("/obj/ns_wxh\n\tparent_type = /obj/ns_a\n", "/obj/ns_wxh\n\tparent_type = /obj/ns_b\n"),
+		("/obj/ns_null\n\tparent_type = /obj/ns_a\n", "/obj/ns_null\n\tparent_type = /obj/ns_b\n"),
+		("/obj/ns_num\n\tparent_type = /obj/ns_a\n", "/obj/ns_num\n\tparent_type = /obj/ns_b\n"),
+		(
+			"/obj/ns_inherit\n\tparent_type = /obj/ns_a\n",
+			"/obj/ns_inherit\n\tparent_type = /obj/ns_b\n"
+		)
+	]);
+	assert_eq!(changes.plan.reparented.len(), 6, "{:?}", changes.plan.reparented);
+	let result = reload(&mut watcher, &changes);
+	assert!(
+		!result
+			.warnings
+			.iter()
+			.any(|w| w.contains("unsupported bounds") || w.contains("world.icon_size")),
+		"unexpected bounds warning: {:?}",
+		result.warnings
+	);
+	assert_eq!(state(&mut client, "/obj/ns_pair"), "\"0 0 64 48 6 7\"");
+	assert_eq!(state(&mut client, "/obj/ns_colon"), "\"1 2 3 3 6 7\"");
+	assert_eq!(state(&mut client, "/obj/ns_wxh"), "\"0 0 48 16 6 7\"");
+	assert_eq!(state(&mut client, "/obj/ns_null"), "\"0 0 48 16 6 7\"");
+	assert_eq!(state(&mut client, "/obj/ns_num"), "\"0 0 18 18 6 7\"");
+	assert_eq!(state(&mut client, "/obj/ns_inherit"), "\"4 5 20 24 6 7\"");
+	let ns_b_steps = [6.0, 7.0, 13.0];
+	assert_bounds_block(&mut client, "/obj/ns_pair", [0, 0, 64, 48], ns_b_steps);
+	assert_bounds_block(&mut client, "/obj/ns_colon", [1, 2, 3, 3], ns_b_steps);
+	assert_bounds_block(&mut client, "/obj/ns_wxh", [0, 0, 48, 16], ns_b_steps);
+	assert_bounds_block(&mut client, "/obj/ns_null", [0, 0, 48, 16], ns_b_steps);
+	assert_bounds_block(&mut client, "/obj/ns_num", [0, 0, 18, 18], ns_b_steps);
+	assert_bounds_block(&mut client, "/obj/ns_inherit", [4, 5, 20, 24], ns_b_steps);
+	println!("ok: bounds with non-square world.icon_size");
 }

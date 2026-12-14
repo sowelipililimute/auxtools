@@ -2,7 +2,10 @@
 	"private": true,
 	"description": "Pinned vsce and ovsx for Marketplace and Open VSX publishing",
 	"dependencies": {
-		"@vscode/vsce": "4.1.0",
+		"@vscode/vsce": "4.1.1",
 		"ovsx": "1.4.0"
+	},
+	"overrides": {
+		"minimatch": "11.0.9"
 	}
 }

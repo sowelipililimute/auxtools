@@ -16,9 +16,12 @@ mod known_bugs;
 mod procs;
 mod statements;
 
-pub use procs::{call_name, compile_proc_as, labels_mut, new_tree, proc_path};
+pub use procs::{
+    call_name, compile_proc_as, compile_static_value, labels_mut, proc_path, Declared,
+    VisitingOrder,
+};
 pub use procs::{compile_proc, ByondBug, CompiledProc, ProcSource, StaticLocal};
-pub use procs::{definition_order, definition_order_at, resolve_proc_references, type_proc_path};
+pub use procs::{definition_order, definition_order_at, type_proc_path};
 
 mod args;
 mod binary_ops;
@@ -40,9 +43,9 @@ pub fn text_bytes(raw: &str) -> Option<Vec<u8>> {
     Some(strings::parse(raw).ok()?.0)
 }
 
-use chain_builder::ChainBuilder;
+use chain_builder::{ChainBuilder, Field};
 
-fn is_writable(var: &Variable) -> bool {
+fn is_variable(var: &Variable) -> bool {
     matches!(
         var,
         Variable::Usr
@@ -54,7 +57,7 @@ fn is_writable(var: &Variable) -> bool {
             | Variable::Local { .. }
             | Variable::Global { .. }
             | Variable::PtrDeref(_)
-    )
+    ) || matches!(var, Variable::SetCache(..) if unary::is_dereference(var))
 }
 
 fn dynamic_name(ident: &str) -> DMString {
@@ -139,6 +142,9 @@ pub enum CompileError {
     UnsupportedCompilerMacro { name: String },
     UnsupportedStatement(&'static str),
     UndefinedVar(String),
+    ConstantWrite(String),
+    AmbiguousGlobal { name: String, slots: usize },
+    StaticNotFound(String),
     UntypedDestination(String),
     AtLine(u32, Box<CompileError>),
 
@@ -150,6 +156,9 @@ pub enum CompileError {
     IncorrectArgCount(String),
     MissingArgument { proc: String, index: u32 },
     TooManyArguments { proc: String, expected: u32 },
+    TooManyCatchParameters,
+    DuplicateDefinition(String),
+    BuiltinVarRedefined(String),
 }
 
 impl CompileError {
@@ -175,6 +184,9 @@ impl CompileError {
             CompileError::UnsupportedCompilerMacro { .. } => Id::UnsupportedCompilerMacro,
             CompileError::UnsupportedStatement(_) => Id::UnsupportedStatement,
             CompileError::UndefinedVar(_) => Id::UndefinedVar,
+            CompileError::ConstantWrite(_) => Id::ConstantWrite,
+            CompileError::AmbiguousGlobal { .. } => Id::AmbiguousGlobal,
+            CompileError::StaticNotFound(_) => Id::StaticNotFound,
             CompileError::UntypedDestination(_) => Id::ImplicitNewUntyped,
             CompileError::AtLine(_, e) => e.id(),
             CompileError::AmbiguousListConstructor => Id::AmbiguousListConstructor,
@@ -184,6 +196,10 @@ impl CompileError {
             CompileError::IncorrectArgCount(_) => Id::IncorrectArgCount,
             CompileError::MissingArgument { .. } => Id::MissingArgument,
             CompileError::TooManyArguments { .. } => Id::TooManyArguments,
+            CompileError::TooManyCatchParameters => Id::TooManyCatchParameters,
+            CompileError::DuplicateDefinition(_) | CompileError::BuiltinVarRedefined(_) => {
+                Id::DuplicateDefinition
+            }
         }
     }
 
@@ -205,7 +221,12 @@ impl From<CompileError> for Diagnostic {
 
 impl From<strings::StringError> for CompileError {
     fn from(err: strings::StringError) -> Self {
-        Self::StringError(err)
+        match err {
+            strings::StringError::MacroBeforeDigit => {
+                Self::UnsupportedStatement(strings::MACRO_BEFORE_DIGIT)
+            }
+            err => Self::StringError(err),
+        }
     }
 }
 
@@ -227,6 +248,19 @@ impl fmt::Display for CompileError {
             }
 
             CompileError::UndefinedVar(name) => write!(f, "undefined variable: {}", name),
+            CompileError::ConstantWrite(name) => {
+                write!(f, "cannot change constant variable: {}", name)
+            }
+            CompileError::AmbiguousGlobal { name, slots } => write!(
+                f,
+                "ambiguous global variable `{}`: cannot distinguish the global from static variables among {} candidates in the running world",
+                name, slots
+            ),
+            CompileError::StaticNotFound(name) => write!(
+                f,
+                "cannot identify static variable `{}` of the paused proc in the running world",
+                name
+            ),
             CompileError::UntypedDestination(place) => {
                 write!(f, "{}: unknown variable type", place)
             }
@@ -287,6 +321,15 @@ impl fmt::Display for CompileError {
                 "too many arguments for `{}` (expected at most {})",
                 proc, expected
             ),
+            CompileError::TooManyCatchParameters => {
+                write!(f, "`catch` takes at most one parameter")
+            }
+            CompileError::DuplicateDefinition(name) => {
+                write!(f, "duplicate definition of `{}`", name)
+            }
+            CompileError::BuiltinVarRedefined(name) => {
+                write!(f, "local variable `{}` conflicts with a built-in variable", name)
+            }
             CompileError::AtLine(line, err) => write!(f, "line {}: {}", line, err),
             CompileError::UnsupportedStatement(what) => {
                 write!(f, "unsupported: {}", what)
@@ -303,6 +346,7 @@ impl fmt::Display for CompileError {
 }
 
 pub struct ExprScope<'a> {
+    pub static_local: &'a dyn Fn(&str) -> Option<ExprGlobal>,
     pub has_src_var: &'a dyn Fn(&str) -> bool,
     pub has_src_proc: &'a dyn Fn(&str) -> bool,
     pub global: &'a dyn Fn(&str) -> Option<ExprGlobal>,
@@ -318,8 +362,9 @@ pub struct FoundProc {
 }
 
 pub enum ExprGlobal {
-    Listed,
     Id(u32),
+    Ambiguous { slots: usize },
+    NotFound,
 }
 
 pub fn compile_expr(code: &str, params: &[&str]) -> Result<Vec<Node>, CompileError> {
@@ -355,11 +400,13 @@ pub fn compile_expr_warned(
         dreammaker::Location::BUILTINS,
         Statement::Return(Some(expr)),
     )]);
-    let compiled =
-        compile_statements(&value, params, scope, byond, false).map_err(|e| match e {
+    let (tree, order) = builtins_tree(byond);
+    let compiled = compile_statements(&value, tree, order, params, scope, byond, false).map_err(
+        |e| match e {
             CompileError::AtLine(_, e) => *e,
             e => e,
-        })?;
+        },
+    )?;
     Ok((compiled.nodes, compiled.warnings))
 }
 
@@ -376,6 +423,7 @@ fn proc_value(
         next_lines: Box::new([]),
         end_lines: Box::new([]),
         operator_lines: Box::new([]),
+        parse_order: 0,
     }
 }
 
@@ -455,7 +503,8 @@ fn is_statement_builtin(expr: &Expression, byond: ByondVersion) -> bool {
         return false;
     }
     let value = proc_value(vec![]);
-    let source = stub_source(&value, byond);
+    let (tree, order) = builtins_tree(byond);
+    let source = stub_source(&value, tree, order, byond);
     let mut compiler = debugger_compiler(&source, &[], None);
     if !matches!(
         builtin_procs::emit(&mut compiler, name.as_str(), args),
@@ -521,17 +570,20 @@ pub fn compile_body_in(
             .value[0]
             .clone()
     };
-    compile_statements(&value, params, scope, byond, true)
+    let order = VisitingOrder::for_build(&parsed, byond);
+    compile_statements(&value, &parsed, &order, params, scope, byond, true)
 }
 
 fn compile_statements(
     value: &dreammaker::objtree::ProcValue,
+    tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     params: &[&str],
     scope: Option<&ExprScope>,
     byond: ByondVersion,
     lines: bool,
 ) -> Result<CompiledBody, CompileError> {
-    let source = stub_source(value, byond);
+    let source = stub_source(value, tree, order, byond);
     let mut compiler = debugger_compiler(&source, params, scope);
     compiler.emit_ins(Instruction::DbgFile(DMString(
         BODY_FILE.as_bytes().to_vec(),
@@ -597,13 +649,15 @@ fn compile_statements(
     })
 }
 
-fn stub_source(
-    value: &dreammaker::objtree::ProcValue,
+fn stub_source<'a>(
+    value: &'a dreammaker::objtree::ProcValue,
+    tree: &'a dreammaker::objtree::ObjectTree,
+    order: &'a VisitingOrder,
     byond: ByondVersion,
-) -> procs::ProcSource<'_> {
-    let tree = builtins_tree();
+) -> procs::ProcSource<'a> {
     procs::ProcSource {
         tree,
+        order,
         ty: tree.root(),
         name: BODY_PROC,
         value,
@@ -665,7 +719,7 @@ fn parse_body(
     let pp = dreammaker::Preprocessor::from_buffer(&ctx, BODY_FILE.into(), text);
     let mut parser = dreammaker::Parser::new(&ctx, pp);
     parser.enable_procs();
-    let tree = parser.parse_object_tree_without_builtins();
+    let tree = parser.parse_object_tree();
     if let Some(err) = ctx
         .errors()
         .iter()
@@ -694,12 +748,21 @@ fn parse_body(
     Ok(tree)
 }
 
-fn builtins_tree() -> &'static dreammaker::objtree::ObjectTree {
-    static TREE: std::sync::OnceLock<dreammaker::objtree::ObjectTree> = std::sync::OnceLock::new();
-    TREE.get_or_init(|| {
+pub fn builtin_object_tree(byond: ByondVersion) -> &'static dreammaker::objtree::ObjectTree {
+    &builtins_tree(byond).0
+}
+
+fn builtins_tree(byond: ByondVersion) -> &'static (dreammaker::objtree::ObjectTree, VisitingOrder) {
+    type Tree = std::sync::OnceLock<(dreammaker::objtree::ObjectTree, VisitingOrder)>;
+    static TREES: [Tree; ByondVersion::BUILTIN_CONFIG_COUNT] =
+        [const { Tree::new() }; ByondVersion::BUILTIN_CONFIG_COUNT];
+    TREES[byond.builtin_config_index()].get_or_init(|| {
         let ctx = dreammaker::Context::default();
+        byond.read_as(&ctx);
         let pp = dreammaker::Preprocessor::from_buffer(&ctx, BODY_FILE.into(), "");
-        dreammaker::Parser::new(&ctx, pp).parse_object_tree()
+        let tree = dreammaker::Parser::new(&ctx, pp).parse_object_tree();
+        let order = VisitingOrder::for_build(&tree, byond);
+        (tree, order)
     })
 }
 
@@ -739,7 +802,14 @@ enum EvalKind {
 
     Var(Variable),
 
-    Field(ChainBuilder, String),
+    Field(ChainBuilder, Field),
+
+    Flag { after_pop: bool },
+}
+
+struct Place {
+    kind: EvalKind,
+    computed: bool,
 }
 
 impl fmt::Display for EvalKind {
@@ -752,6 +822,7 @@ impl fmt::Display for EvalKind {
             EvalKind::ArgList => write!(f, "arglist"),
             EvalKind::Var(_) => write!(f, "variable"),
             EvalKind::Field(_, _) => write!(f, "field access"),
+            EvalKind::Flag { .. } => write!(f, "test flag"),
         }
     }
 }
@@ -761,23 +832,27 @@ struct Compiler<'a> {
     params: Vec<String>,
     nodes: Vec<Node>,
     label_count: u32,
+    expression_depth: usize,
     short_circuit_labels: Vec<(String, bool)>,
     proc: procs::ProcCtx<'a>,
     expr_scope: Option<&'a ExprScope<'a>>,
     debugger: bool,
-    cache: Option<Vec<Variable>>,
+    cache: Option<Vec<procs::CacheBase>>,
     last_line: Option<u32>,
     implicit_type: Option<Implied>,
     explicit_src: bool,
     debug_info: bool,
     byond: ByondVersion,
-    label_states: std::collections::HashMap<String, (u32, Option<Vec<Variable>>)>,
+    label_states: std::collections::HashMap<String, (u32, Option<Vec<procs::CacheBase>>)>,
     condition_chain: bool,
     mul_lhs: bool,
     regroup_root: bool,
     regroup_chain: bool,
     global_field: bool,
+    parenthesized_postfix: bool,
     call_sites: Vec<CallSite>,
+    cached_values: u32,
+    value_discarded: bool,
     other_file: bool,
     line_pending: bool,
     pub(super) read_on_pending: bool,
@@ -799,6 +874,7 @@ impl<'a> Compiler<'a> {
             params,
             nodes: vec![],
             label_count: 0,
+            expression_depth: 0,
             short_circuit_labels: vec![],
             proc,
             expr_scope: None,
@@ -816,7 +892,10 @@ impl<'a> Compiler<'a> {
             regroup_root: false,
             regroup_chain: false,
             global_field: false,
+            parenthesized_postfix: false,
             call_sites: vec![],
+            cached_values: 0,
+            value_discarded: false,
             other_file: false,
             line_pending: false,
             read_on_pending: false,
@@ -850,6 +929,9 @@ impl<'a> Compiler<'a> {
                 return;
             }
             self.last_line = Some(line);
+        }
+        if ins == Instruction::SetVar(Variable::Cache) {
+            self.cached_values += 1;
         }
         procs::track_cache(&mut self.cache, &mut ins, &mut self.explicit_src);
         if matches!(
@@ -950,7 +1032,7 @@ impl<'a> Compiler<'a> {
             if follow.iter().any(|f| statements::is_safe_follow(&f.elem)));
         if matches!(op, AssignOp::OrAssign | AssignOp::AndAssign)
             && safe
-            && !self.byond.keeps_safe_logical_null_tests()
+            && !self.byond.types_safe_logical_assignment()
         {
             return Implied::Untyped("?.".to_owned());
         }
@@ -1006,6 +1088,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_find_var(&mut self, ident: dreammaker::ast::Ident) -> Result<EvalKind, CompileError> {
+        if procs::is_later_local(self, ident.as_str()) {
+            return Err(CompileError::UnsupportedStatement(LATER_LOCAL));
+        }
         if let Some(kind) = procs::find_var(self, ident.as_str()) {
             return Ok(kind);
         }
@@ -1020,12 +1105,22 @@ impl<'a> Compiler<'a> {
             "src" => EvalKind::Var(Variable::Src),
             "args" => EvalKind::Var(Variable::Args),
             "world" => EvalKind::Var(Variable::World),
+            "caller" | "callee" if !self.byond.has_caller_and_callee() && !self.debugger => {
+                self.warn(Id::CallerOrCalleeBefore516, CALLER_OR_CALLEE_BEFORE_516);
+                match ident.as_str() {
+                    "caller" => EvalKind::Var(Variable::Caller),
+                    _ => EvalKind::Var(Variable::Callee),
+                }
+            }
             "caller" => EvalKind::Var(Variable::Caller),
             "callee" => EvalKind::Var(Variable::Callee),
             "global" => EvalKind::Global,
 
             name => match self.expr_scope {
                 Some(scope) => {
+                    if let Some(found) = (scope.static_local)(name) {
+                        return Self::global_kind(name, found);
+                    }
                     if (scope.has_src_var)(name) {
                         return self.emit_expr(src_member(Follow::Field(
                             dreammaker::ast::PropertyAccessKind::Dot,
@@ -1035,7 +1130,10 @@ impl<'a> Compiler<'a> {
                     return self.emit_global_by_name(name);
                 }
 
-                None => EvalKind::Var(Variable::Global(GlobalVar::named(name.as_bytes(), None))),
+                None if self.debugger => {
+                    EvalKind::Var(Variable::Global(GlobalVar::named(name.as_bytes(), None)))
+                }
+                None => return Err(CompileError::UndefinedVar(name.to_owned())),
             },
         })
     }
@@ -1045,22 +1143,24 @@ impl<'a> Compiler<'a> {
             .expr_scope
             .expect("a global by name outside a debugger's expression");
         match (scope.global)(name) {
-            None => return Err(CompileError::UndefinedVar(name.to_owned())),
-            Some(ExprGlobal::Id(id)) => {
+            None => Err(CompileError::UndefinedVar(name.to_owned())),
+            Some(found) => Self::global_kind(name, found),
+        }
+    }
+
+    fn global_kind(name: &str, found: ExprGlobal) -> Result<EvalKind, CompileError> {
+        match found {
+            ExprGlobal::Ambiguous { slots } => Err(CompileError::AmbiguousGlobal {
+                name: name.to_owned(),
+                slots,
+            }),
+            ExprGlobal::NotFound => Err(CompileError::StaticNotFound(name.to_owned())),
+            ExprGlobal::Id(id) => {
                 let mut global = GlobalVar::named(name.as_bytes(), Some(StaticScope::Global));
                 global.id = Some(id);
-                return Ok(EvalKind::Var(Variable::Global(global)));
+                Ok(EvalKind::Var(Variable::Global(global)))
             }
-            Some(ExprGlobal::Listed) => {}
         }
-        let Some(index) = self.params.iter().rposition(|x| *x == scope.globals) else {
-            return Err(CompileError::UndefinedVar(scope.globals.to_owned()));
-        };
-        self.emit_ins(Instruction::GetVar(Variable::Arg(index as u32)));
-        self.emit_ins(Instruction::PushVal(operands::Value::DMString(DMString(
-            name.as_bytes().to_vec(),
-        ))));
-        Ok(EvalKind::ListRef)
     }
 
     fn emit_move_to_stack(&mut self, kind: EvalKind) -> Result<EvalKind, CompileError> {
@@ -1080,12 +1180,49 @@ impl<'a> Compiler<'a> {
             }
 
             EvalKind::Field(builder, field) => {
-                let var = builder.get_field(DMString(field.into()));
+                let var = builder.get_field(field);
                 self.emit_ins(Instruction::GetVar(var));
             }
+
+            EvalKind::Flag { .. } => self.emit_ins(Instruction::GetFlag),
         }
 
         Ok(EvalKind::Stack)
+    }
+
+    fn is_writable(&self, var: &Variable) -> bool {
+        is_variable(var)
+            && !matches!(var, Variable::Global(global) if procs::is_const_global(self, global))
+    }
+
+    fn written_field(&self, builder: ChainBuilder, field: Field) -> Result<Variable, CompileError> {
+        let field = self.refuse_constant(field)?;
+        Ok(builder.get_field(field))
+    }
+
+    fn refuse_constant(&self, field: Field) -> Result<Field, CompileError> {
+        if !self.is_constant_field(&field) {
+            return Ok(field);
+        }
+        match field {
+            Field::Named(name) | Field::Constant(name) => Err(CompileError::ConstantWrite(name)),
+            field => Ok(field),
+        }
+    }
+
+    fn is_constant_field(&self, field: &Field) -> bool {
+        match field {
+            Field::Constant(_) => true,
+            Field::Named(name) => procs::is_builtin_const_var(self, name),
+            Field::Static(_) => false,
+        }
+    }
+
+    fn emit_move_to_stack_or_flag(&mut self, kind: EvalKind) -> Result<EvalKind, CompileError> {
+        match kind {
+            EvalKind::Flag { .. } => Ok(kind),
+            kind => self.emit_move_to_stack(kind),
+        }
     }
 
     fn short_circuit(&mut self) -> String {
@@ -1149,6 +1286,7 @@ impl<'a> Compiler<'a> {
         let root = std::mem::take(&mut self.regroup_root);
         let place = std::mem::take(&mut self.place);
         let safe_place = std::mem::take(&mut self.safe_place);
+        let value_discarded = std::mem::take(&mut self.value_discarded);
         if let Some(line) = self.read_on_line(&expr).filter(|_| !place) {
             if self.read_to.is_some_and(|r| line < r) && self.last_line == self.read_to {
                 self.emit_ins(Instruction::DbgLine(line));
@@ -1186,6 +1324,14 @@ impl<'a> Compiler<'a> {
         if self.emit_folded(folded) {
             return Ok(EvalKind::Stack);
         }
+        let expr = match expr {
+            Expression::Base { term, follow } => {
+                let (term, follow) = unary::as_dreammaker_dereferences(self, term, follow);
+                unary::refuse_unsupported_deref(self, &follow)?;
+                Expression::Base { term, follow }
+            }
+            expr => expr,
+        };
         match expr {
             Expression::TernaryOp { cond, if_, else_ } if fold::value(self, &cond).is_some() => {
                 let chosen = if fold::value(self, &cond).unwrap().truthy() {
@@ -1203,12 +1349,14 @@ impl<'a> Compiler<'a> {
                         self.emit_ins(Instruction::DbgLine(line));
                     }
                 }
-                let kind = self.emit_expr(*chosen)?;
-                self.emit_move_to_stack(kind)
+                self.value_discarded = value_discarded;
+                let kind = self.emit_expr_or_flag(*chosen)?;
+                self.emit_move_to_stack_or_flag(kind)
             }
             Expression::TernaryOp { cond, if_, else_ } => ternary::emit(self, *cond, *if_, *else_),
             Expression::BinaryOp { op, lhs, rhs } => {
                 self.regroup_chain = root;
+                self.value_discarded = value_discarded;
                 binary_ops::emit(self, op, *lhs, *rhs)
             }
             Expression::AssignOp { op, lhs, rhs } => assignment::emit(self, op, *lhs, *rhs),
@@ -1238,7 +1386,8 @@ impl<'a> Compiler<'a> {
                     )),
                     follow,
                 };
-                self.emit_expr(Expression::BinaryOp {
+                self.value_discarded = value_discarded;
+                self.emit_expr_or_flag(Expression::BinaryOp {
                     op: dreammaker::ast::BinaryOp::In,
                     lhs: Box::new(locate),
                     rhs,
@@ -1246,12 +1395,17 @@ impl<'a> Compiler<'a> {
             }
             Expression::Base { term, follow }
                 if match follow.first().map(|f| &f.elem) {
-                    Some(Follow::Unary(dreammaker::ast::UnaryOp::Reference)) => true,
+                    Some(Follow::Unary(
+                        dreammaker::ast::UnaryOp::Reference
+                        | dreammaker::ast::UnaryOp::PreIncr
+                        | dreammaker::ast::UnaryOp::PostIncr
+                        | dreammaker::ast::UnaryOp::PreDecr
+                        | dreammaker::ast::UnaryOp::PostDecr,
+                    )) => true,
                     Some(Follow::Unary(dreammaker::ast::UnaryOp::Dereference)) => matches!(
                         &term.elem,
-                        dreammaker::ast::Term::Expr(inner) if matches!(&**inner,
-                            Expression::Base { follow, .. }
-                                if !follow.iter().any(|f| matches!(f.elem, Follow::Unary(_))))
+                        dreammaker::ast::Term::Expr(inner)
+                            if unary::is_flattenable_deref_operand(inner)
                     ),
                     _ => false,
                 } && matches!(&term.elem, dreammaker::ast::Term::Expr(inner)
@@ -1267,8 +1421,10 @@ impl<'a> Compiler<'a> {
                 else {
                     unreachable!()
                 };
-                let follow = inner_follow.iter().chain(follow.iter()).cloned().collect();
-                self.emit_expr(Expression::Base {
+                let follow: Box<[_]> = inner_follow.iter().chain(follow.iter()).cloned().collect();
+                self.parenthesized_postfix = unary::has_postfix_under_deref(&follow);
+                self.value_discarded = value_discarded;
+                self.emit_expr_or_flag(Expression::Base {
                     term: inner_term,
                     follow,
                 })
@@ -1300,13 +1456,21 @@ impl<'a> Compiler<'a> {
                             Some(StaticScope::of_type(&scope)),
                         )));
                         let ty = procs::declared_type(self, &decl.get().var_type);
+                        let rest = unspanned_follows[at + 1..].to_vec();
+                        if follow::rewrites_scoped_static(self, place, &rest) {
+                            let holder = Expression::Base {
+                                term,
+                                follow: follow[..at].to_vec().into_boxed_slice(),
+                            };
+                            let holder = self.emit_expr(holder)?;
+                            self.emit_move_to_stack(holder)?;
+                            self.emit_ins(Instruction::SetVar(Variable::Cache));
+                        }
                         self.global_field = true;
-                        return follow::emit_typed(
-                            self,
-                            unspanned_follows[at + 1..].to_vec(),
-                            kind,
-                            ty,
-                        );
+                        let kind = follow::scoped_static_receiver(self, kind, &rest)?;
+                        self.value_discarded = value_discarded;
+                        self.place = place;
+                        return follow::emit_typed(self, rest, kind, ty);
                     }
                 }
                 let mut type_term = &term.elem;
@@ -1344,6 +1508,26 @@ impl<'a> Compiler<'a> {
                             });
                         let kind = match leads_to_static {
                             true => EvalKind::Global,
+                            false
+                                if procs::updates_type_scope_variable(
+                                    self,
+                                    ty,
+                                    &unspanned_follows,
+                                    place,
+                                ) =>
+                            {
+                                follow::warn_scoped_variable_change(self, &unspanned_follows[1..]);
+                                let path = ty.map(|t| t.get().path.clone()).unwrap_or_default();
+                                self.emit_ins(Instruction::PushVal(operands::Value::Path(path)));
+                                self.emit_ins(Instruction::SetVar(Variable::Cache));
+                                let Follow::StaticField(name) = &unspanned_follows[0] else {
+                                    unreachable!()
+                                };
+                                EvalKind::Field(
+                                    ChainBuilder::begin(Variable::Cache),
+                                    Field::Named(name.as_str().to_owned()),
+                                )
+                            }
                             false => procs::emit_type_scope(self, ty, &unspanned_follows[0])?,
                         };
                         let ty = match &unspanned_follows[0] {
@@ -1355,6 +1539,7 @@ impl<'a> Compiler<'a> {
                             }
                             _ => ty,
                         };
+                        self.value_discarded = value_discarded;
                         return follow::emit_typed(self, unspanned_follows[1..].to_vec(), kind, ty);
                     }
                     if let (Some(scope), Follow::ProcReference(name)) =
@@ -1365,6 +1550,7 @@ impl<'a> Compiler<'a> {
                             let found = (scope.proc_ref)(&path, name.as_str())
                                 .map_err(CompileError::BadProcReference)?;
                             self.emit_found_proc(found);
+                            self.value_discarded = value_discarded;
                             return follow::emit(
                                 self,
                                 unspanned_follows[1..].to_vec(),
@@ -1387,29 +1573,8 @@ impl<'a> Compiler<'a> {
                     }
                     _ => None,
                 };
-                if matches!(term.elem, dreammaker::ast::Term::Null)
-                    && term.location.file == dreammaker::FileId::UNKNOWN
-                    && unspanned_follows.is_empty()
-                {
-                    self.emit_ins(Instruction::PushVal(operands::Value::Null));
-                    return Ok(EvalKind::Stack);
-                }
-                if let dreammaker::ast::Term::NewPrefab {
-                    prefab,
-                    args: Some(args),
-                } = &term.elem
-                {
-                    if term.location.file == dreammaker::FileId::UNKNOWN
-                        && args.len() == 1
-                        && prefab.path.to_string() == "/list"
-                    {
-                        let kind = self.emit_expr(args[0].clone())?;
-                        self.emit_move_to_stack(kind)?;
-                        self.emit_ins(Instruction::EmptyList);
-                        return follow::emit_typed(self, unspanned_follows, EvalKind::Stack, ty);
-                    }
-                }
                 let is_ident = matches!(term.elem, dreammaker::ast::Term::Ident(_));
+                self.value_discarded = value_discarded && unspanned_follows.is_empty();
                 let mut kind = term::emit(self, term.elem)?;
                 if is_ident
                     && !self.proc.ty.is_root()
@@ -1431,19 +1596,20 @@ impl<'a> Compiler<'a> {
                 {
                     if let EvalKind::Var(Variable::Global(g)) = &kind {
                         if let Some(StaticScope::Type(scope)) = &g.scope {
-                            let mut marker = chain_builder::STATIC_MARKER.to_vec();
-                            marker.extend_from_slice(&g.name.0);
-                            marker.push(0);
-                            marker.extend_from_slice(scope.as_bytes());
                             kind = EvalKind::Field(
-                                chain_builder::ChainBuilder::begin(Variable::Src),
-                                String::from_utf8(marker).unwrap(),
+                                ChainBuilder::begin(Variable::Src),
+                                Field::Static(GlobalVar::named(
+                                    &g.name.0,
+                                    Some(StaticScope::of_type(scope)),
+                                )),
                             );
                         }
                     }
                 }
                 self.list_elem_type = elem_ty;
                 self.safe_place = safe_place;
+                self.place = place;
+                self.value_discarded = value_discarded;
                 let kind = follow::emit_after(self, unspanned_follows, kind, ty, after)?;
                 Ok(kind)
             }
@@ -1460,7 +1626,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn expression_depth(&self) -> usize {
-        self.short_circuit_labels.len()
+        self.expression_depth
     }
 
     fn speculate<T>(&mut self, look: impl FnOnce(&mut Self, usize) -> T) -> T {
@@ -1494,21 +1660,29 @@ impl<'a> Compiler<'a> {
     }
 
     fn warn(&self, id: Id, text: &str) {
-        self.record(id, self.last_line, text, None);
+        self.warn_with(Diagnostic::warning(id, text));
+    }
+
+    fn warn_with(&self, warning: Diagnostic) {
+        self.record(warning, self.last_line, None);
     }
 
     fn warn_bug(&self, id: Id, bug: &str, ours: &str) {
-        self.record(id, self.last_line, &format!("{bug}{ours}"), Some(bug));
+        self.record(
+            Diagnostic::warning(id, format!("{bug}{ours}")),
+            self.last_line,
+            Some(bug),
+        );
     }
 
     fn warn_at(&self, id: Id, line: u32, text: &str) {
-        self.record(id, Some(line), text, Some(text));
+        self.record(Diagnostic::warning(id, text), Some(line), Some(text));
     }
 
-    fn record(&self, id: Id, line: Option<u32>, text: &str, byond_bug: Option<&str>) {
+    fn record(&self, warning: Diagnostic, line: Option<u32>, byond_bug: Option<&str>) {
         if let Some(bug) = byond_bug {
             let bug = ByondBug {
-                id,
+                id: warning.id,
                 line,
                 text: bug.to_owned(),
             };
@@ -1517,7 +1691,7 @@ impl<'a> Compiler<'a> {
                 bugs.push(bug);
             }
         }
-        let warning = Diagnostic::warning(id, text).at(line.map(Span::line));
+        let warning = warning.at(line.map(Span::line));
         let mut warnings = self.warnings.borrow_mut();
         if !warnings.contains(&warning) {
             warnings.push(warning);
@@ -1528,19 +1702,33 @@ impl<'a> Compiler<'a> {
         &mut self,
         op: dreammaker::ast::AssignOp,
         expr: Expression,
-    ) -> Result<EvalKind, CompileError> {
+    ) -> Result<Place, CompileError> {
         self.place = op != dreammaker::ast::AssignOp::Assign;
-        self.emit_expr(expr)
+        let cached_values = self.cached_values;
+        let kind = self.emit_expr(expr)?;
+        let computed = self.cached_values != cached_values
+            || matches!(&kind, EvalKind::Var(var) if unary::is_dereference(var));
+        Ok(Place { kind, computed })
     }
 
     fn emit_expr(&mut self, expr: Expression) -> Result<EvalKind, CompileError> {
+        match self.emit_expr_or_flag(expr)? {
+            flag @ EvalKind::Flag { .. } => self.emit_move_to_stack(flag),
+            kind => Ok(kind),
+        }
+    }
+
+    fn emit_expr_or_flag(&mut self, expr: Expression) -> Result<EvalKind, CompileError> {
         let label = format!("LAB_{:0>4X}", self.label_count);
         self.label_count += 1;
+        self.expression_depth += 1;
         self.short_circuit_labels.push((label, false));
 
-        let kind = self.emit_inner_expr(expr)?;
+        let result = self.emit_inner_expr(expr);
 
+        self.expression_depth -= 1;
         let (label, used) = self.short_circuit_labels.pop().unwrap();
+        let kind = result?;
 
         if used {
             self.emit_move_to_stack(kind)?;
@@ -1665,6 +1853,7 @@ fn compound_line(expr: &Expression, ends: &[(dreammaker::Location, u32)]) -> Opt
             let number = matches!(term.elem, Term::Int(_) | Term::Float(_));
             let leaf_term = match &term.elem {
                 Term::Null
+                | Term::Omitted
                 | Term::Int(_)
                 | Term::Float(_)
                 | Term::Ident(_)
@@ -1705,6 +1894,7 @@ pub(super) fn first_line(expr: &Expression) -> u32 {
 
 pub fn fold_initializer(
     tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     ty: dreammaker::objtree::TypeRef,
     expr: &Expression,
     byond: ByondVersion,
@@ -1713,6 +1903,7 @@ pub fn fold_initializer(
     let value = proc_value(vec![]);
     let source = procs::ProcSource {
         tree,
+        order,
         ty,
         name: "(init)",
         value: &value,
@@ -1767,6 +1958,7 @@ pub fn fold_initializer(
 
 pub fn fold_in_proc(
     tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     ty: dreammaker::objtree::TypeRef,
     expr: &Expression,
     locals: &[(&str, &str)],
@@ -1776,7 +1968,7 @@ pub fn fold_in_proc(
         .iter()
         .map(|(name, path)| InScope::Local(name, path))
         .collect();
-    fold_in_scope(tree, ty, expr, &scope, byond)
+    fold_in_scope(tree, order, ty, expr, &scope, byond)
 }
 
 pub enum InScope<'a> {
@@ -1787,18 +1979,33 @@ pub enum InScope<'a> {
 
 pub fn fold_in_scope(
     tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     ty: dreammaker::objtree::TypeRef,
     expr: &Expression,
     scope: &[InScope],
     byond: ByondVersion,
 ) -> Option<Folded> {
-    in_scope(tree, ty, scope, byond, |compiler| {
+    in_scope(tree, order, ty, scope, byond, |compiler| {
         fold::value(compiler, expr).filter(|v| *v != Folded::New)
+    })
+}
+
+pub fn fold_condition_in_scope(
+    tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
+    ty: dreammaker::objtree::TypeRef,
+    expr: &Expression,
+    scope: &[InScope],
+    byond: ByondVersion,
+) -> Option<bool> {
+    in_scope(tree, order, ty, scope, byond, |compiler| {
+        fold::value(compiler, expr).map(|value| value.truthy())
     })
 }
 
 pub fn chain_targets_in_proc(
     tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     ty: dreammaker::objtree::TypeRef,
     expr: &Expression,
     locals: &[(&str, &str)],
@@ -1808,13 +2015,14 @@ pub fn chain_targets_in_proc(
         .iter()
         .map(|(name, path)| InScope::Local(name, path))
         .collect();
-    in_scope(tree, ty, &scope, byond, |compiler| {
+    in_scope(tree, order, ty, &scope, byond, |compiler| {
         procs::chain_targets(compiler, expr)
     })
 }
 
 pub fn place_type_in_proc(
     tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     ty: dreammaker::objtree::TypeRef,
     place: &Expression,
     locals: &[(&str, &str)],
@@ -1824,13 +2032,14 @@ pub fn place_type_in_proc(
         .iter()
         .map(|(name, path)| InScope::Local(name, path))
         .collect();
-    in_scope(tree, ty, &scope, byond, |compiler| {
+    in_scope(tree, order, ty, &scope, byond, |compiler| {
         compiler.place_type_name(place)
     })
 }
 
 pub fn value_type_in_proc(
     tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     ty: dreammaker::objtree::TypeRef,
     expr: &Expression,
     locals: &[(&str, &str)],
@@ -1840,13 +2049,14 @@ pub fn value_type_in_proc(
         .iter()
         .map(|(name, path)| InScope::Local(name, path))
         .collect();
-    in_scope(tree, ty, &scope, byond, |compiler| {
+    in_scope(tree, order, ty, &scope, byond, |compiler| {
         compiler.static_type_name(expr)
     })
 }
 
 fn in_scope<R>(
     tree: &dreammaker::objtree::ObjectTree,
+    order: &VisitingOrder,
     ty: dreammaker::objtree::TypeRef,
     scope: &[InScope],
     byond: ByondVersion,
@@ -1855,6 +2065,7 @@ fn in_scope<R>(
     let value = proc_value(vec![]);
     let source = procs::ProcSource {
         tree,
+        order,
         ty,
         name: "(fold)",
         value: &value,
@@ -1890,3 +2101,7 @@ fn in_scope<R>(
     compiler.byond = byond;
     f(&compiler)
 }
+
+const LATER_LOCAL: &str = "`static` or `const` local variable used before its declaration (such as `S = 1` before `var/static/S`): DreamMaker binds the name to the later declaration";
+
+const CALLER_OR_CALLEE_BEFORE_516: &str = "`caller` or `callee` when targeting a BYOND version before 516: DreamMaker refuses them as undefined variables";

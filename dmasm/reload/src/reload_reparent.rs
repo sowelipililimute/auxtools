@@ -24,17 +24,11 @@ pub struct ReparentedType {
     pub text: ConstValue,
 }
 
-pub(super) fn builtin_base(t: TypeRef) -> Option<String> {
-    static BUILTIN_TYPES: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(|| {
-        dreammaker::objtree::ObjectTree::with_builtins()
-            .iter_types()
-            .filter(|t| !t.is_root())
-            .map(|t| t.get().path.clone())
-            .collect()
-    });
+pub(super) fn builtin_base(byond: ByondVersion, t: TypeRef) -> Option<String> {
+    let builtins = crate::compiler::builtin_object_tree(byond);
     let mut at = Some(t);
     while let Some(t) = at {
-        if BUILTIN_TYPES.contains(&t.get().path) {
+        if !t.is_root() && builtins.find(&t.get().path).is_some() {
             return Some(t.get().path.clone());
         }
         at = t.parent_type();
@@ -123,14 +117,14 @@ pub(super) fn reparent(
     };
     let new_parent = changes.plan.new_types.iter().any(|t| t.path == parent_path);
     let mut refuse = |why: String| changes.refused.push(refusal(why));
-    if builtin_base(n).as_deref() == Some(path.as_str()) {
+    if builtin_base(new.byond, n).as_deref() == Some(path.as_str()) {
         return refuse("built-in types cannot change parents".to_owned());
     }
-    if builtin_base(o) != builtin_base(n) {
+    if builtin_base(old.byond, o) != builtin_base(new.byond, n) {
         return refuse(format!(
             "instances would become `{}` instead of `{}`",
-            builtin_base(n).unwrap_or_default(),
-            builtin_base(o).unwrap_or_default()
+            builtin_base(new.byond, n).unwrap_or_default(),
+            builtin_base(old.byond, o).unwrap_or_default()
         ));
     }
     if descends_from(parent, n) {
@@ -227,7 +221,7 @@ pub(super) fn reparent(
     });
 }
 
-fn inherited_changes(
+pub(super) fn inherited_changes(
     old: &Snapshot,
     new: &Snapshot,
     types: &HashSet<&str>,
@@ -247,16 +241,17 @@ fn inherited_changes(
             }
         }
         for name in names {
+            let after_declaration = n.get_var_declaration(name);
             let before = o.get_var_declaration(name).map(|d| &d.get().var_type);
-            let after = n.get_var_declaration(name).map(|d| &d.get().var_type);
-            let value = |t: TypeRef| {
-                t.get_value(name)
-                    .map(|v| format!("{:?}{:?}", v.constant, v.expression))
+            let after = after_declaration.map(|d| &d.get().var_type);
+            let same_value = match (o.get_value(name), n.get_value(name)) {
+                (Some(before), Some(after)) => same_default(old, before, new, after),
+                (before, after) => before.is_none() && after.is_none(),
             };
-            let is_const = after.is_some_and(|var_type| var_type.flags.is_const());
+            let is_const = after_declaration.is_some_and(|d| is_tree_constant(name, d.get()));
             if before != after {
                 declared.insert(name.to_owned());
-            } else if value(o) != value(n) {
+            } else if !same_value {
                 if is_const {
                     declared.insert(name.to_owned());
                 } else {
@@ -321,20 +316,10 @@ pub(super) fn reparented_users(
         if before.nodes == after.nodes {
             continue;
         }
-        let code = |nodes: &[Node]| -> Vec<Node> {
-            nodes
-                .iter()
-                .filter(|n| !matches!(n, Node::Instruction(Instruction::DbgLine(_), _)))
-                .cloned()
-                .collect()
-        };
-        if !own && code(&before.nodes) == code(&after.nodes) {
+        if !own && without_lines(&before.nodes) == without_lines(&after.nodes) {
             continue;
         }
-        match new.compile_code(key).and_then(|mut reload| {
-            new.compile_in_lists(key, &mut reload, |_, _| false)?;
-            Ok(reload)
-        }) {
+        match new.compile_with_lists(key) {
             Ok(reload) => reloads.push(ProcReload {
                 proc: old_key,
                 ..reload

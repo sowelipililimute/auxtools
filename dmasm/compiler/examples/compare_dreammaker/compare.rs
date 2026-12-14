@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use dmasm_bytecode::disassembler::DisassembleError;
 use dmasm_bytecode::{Instruction, Label, Node, Value, Variable};
-use dmasm_compiler::compiler::{compile_proc, ProcSource};
-use dmasm_compiler::diagnostic::{Diagnostic, Id};
+use dmasm_compiler::compiler::{compile_proc, CompileError, CompiledProc, ProcSource};
+use dmasm_compiler::diagnostic::{Detail, Diagnostic};
 use dreammaker::objtree::{ProcValue, TypeRef};
 use dreammaker::FileId;
 
@@ -23,7 +24,7 @@ pub struct Outcome {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Allowed {
-    Anything,
+    Mismatch,
     RoundedAngles,
 }
 
@@ -48,7 +49,7 @@ pub fn compare(
     let mut parser = dreammaker::Parser::new(&ctx, pp);
     parser.enable_procs();
     let tree = parser.parse_object_tree();
-    dmasm_compiler::compiler::new_tree();
+    let order = dmasm_compiler::compiler::VisitingOrder::for_build(&tree, byond);
     let file_name = |id: FileId| {
         let path = ctx.file_path(id);
         path.strip_prefix(base)
@@ -71,8 +72,8 @@ pub fn compare(
                 .or_insert_with(|| name.to_vec());
         }
     }
-    let mut asm = Assemble::new(dmb);
     let mut used: HashMap<String, usize> = HashMap::new();
+    let mut compiled_procs = vec![];
 
     for ty in tree.iter_types() {
         for (name, type_proc) in ty.get().procs.iter() {
@@ -92,16 +93,14 @@ pub fn compare(
                 let theirs = dmb.bytecode(&dmb.procs[id]);
 
                 let mut file = file_name(value.location.file);
-                if let Some(Node::Instruction(Instruction::DbgFile(f), _)) =
-                    disassemble(dmb, &theirs[..theirs.len().min(2)]).first()
-                {
-                    let f = String::from_utf8_lossy(&f.0).into_owned();
+                if let Some(f) = probe_dbg_file(dmb, theirs) {
                     if file.ends_with(&format!("/{f}")) {
                         file = f;
                     }
                 }
                 let source = ProcSource {
                     tree: &tree,
+                    order: &order,
                     ty,
                     name: name.as_str(),
                     value,
@@ -111,38 +110,13 @@ pub fn compare(
                     byond,
                     file_names: Some(&file_name),
                 };
-                let allowed = known.get(&path).copied();
-                let verdict = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    compile_proc(&source)
-                })) {
-                    Ok(Ok(compiled)) => {
-                        let angles = if allowed == Some(Allowed::RoundedAngles) {
-                            folded_angles(&compiled.warnings)
-                        } else {
-                            vec![]
-                        };
-                        asm.set_proc_globals(theirs);
-                        match dmasm_bytecode::assembler::assemble(&compiled.nodes, &mut asm) {
-                            Ok(ours) => judge(dmb, &ours, theirs, &call_names, &angles, show),
-                            Err(e) => Err(format!("assemble error: {e:?}")),
-                        }
-                    }
-                    Ok(Err(e)) => Err(format!("compile error: {e}")),
-                    Err(_) => Err("the compiler panicked".to_owned()),
-                };
-                match (verdict, allowed) {
-                    (Ok(Verdict::RoundedAngles), _) => out.known += 1,
-                    (Ok(_), Some(_)) => out.findings.push(format!(
-                        "{path}: is listed as a known difference, but its code is DreamMaker's"
-                    )),
-                    (Ok(Verdict::Exact), None) => out.exact += 1,
-                    (Ok(_), None) => out.equivalent += 1,
-                    (Err(_), Some(Allowed::Anything)) => out.known += 1,
-                    (Err(why), _) => out.findings.push(format!("{path}: {why}")),
-                }
+                let compiled = catch_compile(|| compile_proc(&source));
+                compiled_procs.push((path, theirs, compiled));
             }
         }
     }
+
+    evaluate_compiled_procs(dmb, &call_names, compiled_procs, known, show, &mut out);
     for path in known.keys() {
         if !used.contains_key(path) {
             out.findings.push(format!(
@@ -153,10 +127,78 @@ pub fn compare(
     out
 }
 
-pub enum Verdict {
+fn catch_compile<F>(compile: F) -> Result<CompiledProc, String>
+where
+    F: FnOnce() -> Result<CompiledProc, CompileError>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(compile)) {
+        Ok(Ok(compiled)) => Ok(compiled),
+        Ok(Err(e)) => Err(format!("compile error: {e}")),
+        Err(_) => Err("the compiler panicked".to_owned()),
+    }
+}
+
+fn evaluate_compiled_procs(
+    dmb: &Dmb,
+    call_names: &HashMap<String, Vec<u8>>,
+    compiled_procs: Vec<(String, &[u32], Result<CompiledProc, String>)>,
+    known: &HashMap<String, Allowed>,
+    show: bool,
+    out: &mut Outcome,
+) {
+    let mut asm = Assemble::new(dmb);
+    asm.learn_globals(
+        compiled_procs.iter().filter_map(|(_, theirs, compiled)| {
+            Some((&compiled.as_ref().ok()?.nodes[..], *theirs))
+        }),
+    );
+    for (path, theirs, compiled) in compiled_procs {
+        let allowed = known.get(&path).copied();
+        let verdict = compiled.and_then(|compiled| {
+            let angles = if allowed == Some(Allowed::RoundedAngles) {
+                folded_angles(&compiled.warnings)
+            } else {
+                vec![]
+            };
+            asm.set_proc_globals(theirs);
+            match dmasm_bytecode::assembler::assemble(&compiled.nodes, &mut asm) {
+                Ok(ours) => judge(dmb, &ours, theirs, call_names, &angles, show),
+                Err(e) => Err(format!("assemble error: {e:?}")),
+            }
+        });
+        record_verdict(out, &path, verdict, allowed);
+    }
+}
+
+fn record_verdict(
+    out: &mut Outcome,
+    path: &str,
+    verdict: Result<Verdict, String>,
+    allowed: Option<Allowed>,
+) {
+    match (verdict, allowed) {
+        (Ok(Verdict::RoundedAngles), Some(Allowed::RoundedAngles)) => out.known += 1,
+        (Ok(Verdict::Exact | Verdict::Equivalent), Some(_)) => out.findings.push(format!(
+            "{path}: is listed as a known difference, but its code is DreamMaker's"
+        )),
+        (Ok(Verdict::Exact), None) => out.exact += 1,
+        (Ok(Verdict::Equivalent), None) => out.equivalent += 1,
+        (Ok(Verdict::RoundedAngles), _) => out.findings.push(format!(
+            "{path}: matched only by rounding angles without an angle allowance"
+        )),
+        (Ok(Verdict::Mismatch(_)), Some(Allowed::Mismatch)) => out.known += 1,
+        (Ok(Verdict::Mismatch(why)), _) | (Err(why), _) => {
+            out.findings.push(format!("{path}: {why}"));
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
     Exact,
     Equivalent,
     RoundedAngles,
+    Mismatch(String),
 }
 
 fn judge(
@@ -170,17 +212,19 @@ fn judge(
     if ours == theirs {
         return Ok(Verdict::Exact);
     }
-    let mut our_nodes = disassemble(dmb, ours);
-    let mut their_nodes = disassemble(dmb, theirs);
+    let mut our_nodes =
+        disassemble(dmb, ours).map_err(|e| format!("disassemble error (ours): {e:?}"))?;
+    let mut their_nodes =
+        disassemble(dmb, theirs).map_err(|e| format!("disassemble error (DreamMaker's): {e:?}"))?;
     let ours_reused = normalize(&mut our_nodes, names);
     let theirs_reused = normalize(&mut their_nodes, names);
     let taken = take_rounded_angles(&mut our_nodes, &their_nodes, angles);
-    let both = |what: &str| {
+    let mismatch = |what: &str| {
         let mut s = what.to_owned();
         if show {
             s.push_str(&side_by_side(&our_nodes, &their_nodes));
         }
-        s
+        Ok(Verdict::Mismatch(s))
     };
     if canonical(&our_nodes) == canonical(&their_nodes) {
         if let Some(at) = ours_reused
@@ -188,18 +232,18 @@ fn judge(
             .zip(&theirs_reused)
             .position(|(o, t)| *o > 1 && *t == 0)
         {
-            return Err(both(&format!(
+            return mismatch(&format!(
                 "ours reuses the cache where DreamMaker reloads it, at node {at}"
-            )));
+            ));
         }
         if let Some(at) = ours_reused
             .iter()
             .zip(&theirs_reused)
             .position(|(o, t)| *o == 0 && *t > 1)
         {
-            return Err(both(&format!(
+            return mismatch(&format!(
                 "ours reloads a chain through fields where DreamMaker reuses it, at node {at}"
-            )));
+            ));
         }
         return Ok(if taken > 0 {
             Verdict::RoundedAngles
@@ -208,21 +252,17 @@ fn judge(
         });
     }
     if without_labels(&our_nodes) == without_labels(&their_nodes) {
-        return Err(both("differs only in jump targets"));
+        return mismatch("differs only in jump targets");
     }
-    Err(both(&first_difference(&our_nodes, &their_nodes)))
+    mismatch(&first_difference(&our_nodes, &their_nodes))
 }
 
 fn folded_angles(warnings: &[Diagnostic]) -> Vec<(f32, f32)> {
     warnings
         .iter()
-        .filter(|w| w.id == Id::FoldedAngle)
-        .filter_map(|w| {
-            let (_, ours) = w.message.split_once(" is folded to ")?;
-            let (_, theirs) = w.message.rsplit_once(" folds it to ")?;
-            let ours = ours.split_once(',')?.0.parse().ok()?;
-            let theirs = theirs.strip_suffix(')')?.parse().ok()?;
-            Some((ours, theirs))
+        .filter_map(|w| match w.detail {
+            Some(Detail::FoldedAngle { folded, rounded }) => Some((folded, rounded)),
+            _ => None,
         })
         .collect()
 }
@@ -295,9 +335,21 @@ fn is_builtin(value: &ProcValue) -> bool {
     value.location.file == FileId::BUILTINS
 }
 
-fn disassemble(dmb: &Dmb, words: &[u32]) -> Nodes {
-    let (nodes, _) = dmasm_bytecode::disassembler::disassemble(words, &mut Disassemble(dmb));
-    nodes.into_iter().map(Node::strip_debug_data).collect()
+fn probe_dbg_file(dmb: &Dmb, words: &[u32]) -> Option<String> {
+    match words {
+        [op, id, ..] if *op == dmasm_bytecode::Opcode::DbgFile.word() => {
+            Some(String::from_utf8_lossy(dmb.string(*id)?).into_owned())
+        }
+        _ => None,
+    }
+}
+
+fn disassemble(dmb: &Dmb, words: &[u32]) -> Result<Nodes, DisassembleError> {
+    let (nodes, error) = dmasm_bytecode::disassembler::disassemble(words, &mut Disassemble(dmb));
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(nodes.into_iter().map(Node::strip_debug_data).collect())
 }
 
 fn normalize(nodes: &mut Nodes, names: &HashMap<String, Vec<u8>>) -> Vec<usize> {
@@ -583,4 +635,186 @@ fn side_by_side(ours: &Nodes, theirs: &Nodes) -> String {
         s.push_str(&format!("    {mark} {x:<60} | {y}\n"));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dmasm_bytecode::Opcode;
+
+    fn evaluate(
+        compiled: Result<CompiledProc, String>,
+        theirs: &[u32],
+        allowed: Option<Allowed>,
+    ) -> Outcome {
+        let mut out = Outcome::default();
+        let known = allowed
+            .into_iter()
+            .map(|a| ("/proc/f".to_owned(), a))
+            .collect();
+        evaluate_compiled_procs(
+            &Dmb::default(),
+            &HashMap::new(),
+            vec![("/proc/f".to_owned(), theirs, compiled)],
+            &known,
+            false,
+            &mut out,
+        );
+        out
+    }
+
+    fn compiled(ins: Instruction) -> CompiledProc {
+        CompiledProc {
+            nodes: vec![Node::Instruction(ins, ())],
+            locals: vec![],
+            params: vec![],
+            statics: vec![],
+            warnings: vec![],
+            byond_bugs: vec![],
+        }
+    }
+
+    #[test]
+    fn known_excuses_only_a_completed_mismatch() {
+        let compare = |allowed| {
+            evaluate(
+                Ok(compiled(Instruction::PushInt(1))),
+                &[Opcode::PushInt.word(), 2],
+                allowed,
+            )
+        };
+        let out = compare(Some(Allowed::Mismatch));
+        assert_eq!(out.known, 1);
+        assert!(out.findings.is_empty(), "{:?}", out.findings);
+        for allowed in [None, Some(Allowed::RoundedAngles)] {
+            let out = compare(allowed);
+            assert_eq!(out.known, 0);
+            assert!(
+                out.findings[0].contains("at instruction 0"),
+                "{:?}",
+                out.findings
+            );
+        }
+    }
+
+    #[test]
+    fn exact_and_equivalent_matches_make_a_known_entry_stale() {
+        let end = Opcode::End.word();
+        let with_line = [Opcode::DbgLine.word(), 2, end];
+        let compare =
+            |words: &[u32], allowed| evaluate(Ok(compiled(Instruction::End)), words, allowed);
+        assert_eq!(compare(&[end], None).exact, 1);
+        assert_eq!(compare(&with_line, None).equivalent, 1);
+        for words in [&[end][..], &with_line] {
+            for allowed in [Allowed::Mismatch, Allowed::RoundedAngles] {
+                let out = compare(words, Some(allowed));
+                assert_eq!(out.known, 0);
+                assert_eq!(
+                    out.findings,
+                    ["/proc/f: is listed as a known difference, but its code is DreamMaker's"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_and_assembler_failures_are_always_findings() {
+        for allowed in [None, Some(Allowed::Mismatch), Some(Allowed::RoundedAngles)] {
+            let run = |result| evaluate(result, &[Opcode::End.word()], allowed);
+            let panic = run(catch_compile(|| panic!("compiler panic")));
+            let error = run(catch_compile(|| Err(CompileError::ExpectedLValue)));
+            let missing = run(Ok(compiled(Instruction::Jmp(Label::Named(
+                "missing".into(),
+            )))));
+            for (out, why) in [
+                (panic, "the compiler panicked"),
+                (error, "compile error:"),
+                (missing, "assemble error: LabelNotFound"),
+            ] {
+                assert_eq!(out.known, 0);
+                assert!(
+                    out.findings[0].starts_with(&format!("/proc/f: {why}")),
+                    "{:?}",
+                    out.findings
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_matching_prefix_cannot_hide_an_unreadable_tail() {
+        let push = Opcode::PushInt.word();
+        for allowed in [None, Some(Allowed::Mismatch), Some(Allowed::RoundedAngles)] {
+            for tail in [u32::MAX, push] {
+                let out = evaluate(
+                    Ok(compiled(Instruction::PushInt(1))),
+                    &[push, 1, tail],
+                    allowed,
+                );
+                assert_eq!((out.equivalent, out.known), (0, 0));
+                assert!(
+                    out.findings[0].contains("disassemble error (DreamMaker's)"),
+                    "{:?}",
+                    out.findings
+                );
+            }
+        }
+        let error = judge(
+            &Dmb::default(),
+            &[push, 1, push],
+            &[push, 1],
+            &HashMap::new(),
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("disassemble error (ours): UnexpectedEnd"),
+            "{}",
+            error
+        );
+    }
+
+    #[test]
+    fn only_the_reported_angle_difference_is_allowed() {
+        let dmb = Dmb::default();
+        let words = |n| {
+            dmasm_bytecode::assembler::assemble(
+                &[Node::Instruction(
+                    Instruction::PushVal(Value::Number(n)),
+                    (),
+                )],
+                &mut Assemble::new(&dmb),
+            )
+            .unwrap()
+        };
+        let compare = |n| {
+            judge(
+                &dmb,
+                &words(63.434948),
+                &words(n),
+                &HashMap::new(),
+                &[(63.434948, 63.43495)],
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(compare(63.43495), Verdict::RoundedAngles);
+        assert!(matches!(compare(63.5), Verdict::Mismatch(_)));
+    }
+
+    #[test]
+    fn the_header_probe_only_reads_a_leading_debug_file() {
+        let dmb = Dmb::with_strings(vec![b"case.dm".to_vec()]);
+        let file = Opcode::DbgFile.word();
+        assert_eq!(
+            probe_dbg_file(&dmb, &[file, 0, u32::MAX]).as_deref(),
+            Some("case.dm")
+        );
+        assert_eq!(probe_dbg_file(&dmb, &[file]), None);
+        assert_eq!(
+            probe_dbg_file(&dmb, &[Opcode::PushVal.word(), 0x2A, 0, 0]),
+            None
+        );
+    }
 }

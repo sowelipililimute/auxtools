@@ -18,6 +18,16 @@ impl ByondVersion {
 
     pub fn read_as(self, ctx: &dreammaker::Context) {
         ctx.set_clamp_integer_literals(self.clamps_integer_literals());
+        ctx.set_pre_1682_empty_parens(self.omits_empty_parens());
+        ctx.set_pre_1646_ternary_waits(self.ternary_waits_in_parentheses());
+        ctx.set_expansions_at_closing_line(true);
+        ctx.set_pre_516_builtins(!self.declares_516_builtins());
+        ctx.set_legacy_movable_image_builtins(self.legacy_movable_image_builtins());
+        ctx.set_image_derived_mutable_appearance(self.image_derived_mutable_appearance());
+        ctx.set_mutable_appearance_without_builtin_procs(
+            self.mutable_appearance_without_builtin_procs(),
+        );
+        ctx.set_pre_1685_type_defaults(!self.compiles_parent_defaults_first());
     }
 }
 
@@ -26,12 +36,24 @@ impl ByondVersion {
         !self.at_least(1644)
     }
 
+    pub(crate) const fn omits_empty_parens(self) -> bool {
+        !self.at_least(1682)
+    }
+
+    pub(crate) const fn ternary_waits_in_parentheses(self) -> bool {
+        !self.at_least(1646)
+    }
+
     pub(crate) const fn has_proc_macro(self) -> bool {
         self.at_least(1644)
     }
 
     pub(crate) const fn is_516(self) -> bool {
         self.at_least(1648)
+    }
+
+    pub(crate) const fn has_caller_and_callee(self) -> bool {
+        self.is_516()
     }
 }
 
@@ -44,8 +66,8 @@ impl ByondVersion {
         self.at_least(1644)
     }
 
-    pub(crate) const fn rounds_colours_as_folded(self) -> bool {
-        self.at_least(1647)
+    pub(crate) const fn rounds_colours_through_single(self) -> bool {
+        self.at_least(1644)
     }
 
     pub(crate) const fn clamps_hsv_colours(self) -> bool {
@@ -70,7 +92,35 @@ impl ByondVersion {
         self.at_least(1668)
     }
 
+    pub(crate) const fn derefs_computed_place_value(self) -> bool {
+        self.at_least(1668)
+    }
+
+    pub(crate) const fn derefs_safe_chain_before_restoring_cache(self) -> bool {
+        self.at_least(1668)
+    }
+
+    pub(crate) const fn keeps_operators_under_deref(self) -> bool {
+        self.at_least(1668)
+    }
+
+    pub(crate) const fn loads_deref_update_receiver(self) -> bool {
+        self.at_least(1668)
+    }
+
+    pub(crate) const fn keeps_loop_variable_deref_chain(self) -> bool {
+        self.at_least(1668)
+    }
+
+    pub(crate) const fn evaluates_key_value_value_place(self) -> bool {
+        self.at_least(1670)
+    }
+
     pub(crate) const fn keeps_safe_logical_null_tests(self) -> bool {
+        self.at_least(1673)
+    }
+
+    pub(crate) const fn types_safe_logical_assignment(self) -> bool {
         self.at_least(1673)
     }
 
@@ -98,8 +148,44 @@ impl ByondVersion {
 }
 
 impl ByondVersion {
+    pub const fn legacy_movable_image_builtins(self) -> bool {
+        !self.at_least(1638)
+    }
+
+    pub const fn image_derived_mutable_appearance(self) -> bool {
+        !self.at_least(1643)
+    }
+
+    pub const fn mutable_appearance_without_builtin_procs(self) -> bool {
+        self.build == 1643
+    }
+
     pub const fn visits_mutable_appearance_at_root(self) -> bool {
         self.at_least(1643)
+    }
+
+    pub const fn declares_516_builtins(self) -> bool {
+        self.at_least(1648)
+    }
+
+    pub(crate) const BUILTIN_CONFIG_COUNT: usize = 5;
+
+    pub(crate) const fn builtin_config_index(self) -> usize {
+        if self.legacy_movable_image_builtins() {
+            0
+        } else if self.image_derived_mutable_appearance() {
+            1
+        } else if self.mutable_appearance_without_builtin_procs() {
+            2
+        } else if !self.declares_516_builtins() {
+            3
+        } else {
+            4
+        }
+    }
+
+    pub const fn compiles_parent_defaults_first(self) -> bool {
+        self.at_least(1685)
     }
 
     pub const fn defers_list_proc_initializers(self) -> bool {

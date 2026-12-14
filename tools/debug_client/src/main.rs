@@ -241,7 +241,9 @@ fn main() {
 		proc: options.proc.clone(),
 		line: options.line
 	}) {
-		Some(Response::Offset { offset: Some(offset) }) => offset,
+		Some(Response::Offset {
+			offset_words: Some(offset_words)
+		}) => offset_words,
 		other => {
 			eprintln!("no instruction on line {} of {}: {:?}", options.line, options.proc.path, other);
 			std::process::exit(1);
@@ -249,7 +251,7 @@ fn main() {
 	};
 	let instruction = InstructionRef {
 		proc: options.proc.clone(),
-		offset
+		offset_words: offset
 	};
 	conn.request(Request::BreakpointSet {
 		instruction,

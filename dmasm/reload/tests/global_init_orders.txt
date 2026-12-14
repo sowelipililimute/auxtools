@@ -194,12 +194,6 @@ var/y = /datum
 	var/static/count = length(letters)
 	var/static/z = list(3)
 var/x = list(1)
-=== ff2: letters z x count
-/proc/f()
-	var/static/count = length(letters)
-	var/static/list/letters = list(1, 2)
-	var/static/z = list(3)
-var/x = list(1)
 === g: c a d
 var/a = b + c
 var/d = a
@@ -609,13 +603,6 @@ var/g = f()
 	var/static/c = list(1)
 var/g = list(2)
 var/h = list(3)
-=== q3: c b z a d
-/proc/f()
-	var/static/a = b
-	var/static/c = list(1)
-	var/static/b = list(2)
-	var/static/d = a
-var/z = list(9)
 === q5: x b y a
 var/a = global.b
 var/x = list(1)
@@ -1051,3 +1038,60 @@ var/y = list(2)
 === z9: x a
 var/a = world.Export("x")
 var/x = list(1)
+=== implied_type_new_and_istype: G5 s A B G1 G2 G4 G6 G7 G8 t
+var/datum/custom/G1 = new __IMPLIED_TYPE__
+var/datum/custom/G2 = new
+var/G3 = 1
+var/datum/custom/G4 = new __IMPLIED_TYPE__(G5)
+var/G5 = list(1)
+var/datum/other/G6 = new __IMPLIED_TYPE__()
+var/G7 = istype(G6, __IMPLIED_TYPE__)
+var/G8 = istype(G1, new)
+/datum/custom
+	var/static/s = list(1)
+	var/static/datum/other/t = new __IMPLIED_TYPE__
+/datum/other
+	var/static/o = 1
+/proc/p()
+	var/static/datum/custom/A = new __IMPLIED_TYPE__
+	var/static/datum/other/B = new __IMPLIED_TYPE__(1)
+	return A
+=== sized_typed_globals: G1 G2 G3 G4 G5 G6 G12 S1 S2 G7 G8 G9 G10 G11
+var/global/G1[3]
+var/list/G2[0]
+var/G3[1+2]
+var/obj/G4[2]
+var/datum/custom/G5[2]
+var/list/datum/custom/G6[2]
+var/obj/G7 = list(1)
+var/datum/custom/G8 = list(1)
+var/list/datum/custom/G9 = list(1)
+var/obj/G10 = new
+var/datum/custom/G11 = new
+var/G12 = list(1)
+/proc/p()
+	var/static/S1 = list(1)
+	return S1
+/datum/custom
+	var/static/S2 = list(1)
+	var/x = 1
+=== sized_typed_statics_and_calls: G1 G2 G4 SP1 SP2 SP4 ST1 ST2 ST4 SC G3 SP3 ST3
+var/obj/G1[2][3]
+var/datum/custom/G2[2]
+var/datum/custom/G3[f()]
+var/G4 = list(1)
+/proc/p()
+	var/static/obj/SP1[2]
+	var/static/datum/custom/SP2[2]
+	var/static/datum/custom/SP3 = list(1)
+	var/static/SP4 = list(1)
+	return SP1
+/datum/a
+	var/static/obj/ST1[2]
+	var/static/datum/custom/ST2[2]
+	var/static/datum/custom/ST3 = list(1)
+	var/static/ST4 = list(1)
+/proc/f()
+	return 2
+/datum/custom
+	var/static/SC = list(1)

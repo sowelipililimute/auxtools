@@ -1,20 +1,14 @@
 # Copying BYOND's shared scratch list after `range()` and `orange()`
 
-Some BYOND instructions fill and push a single shared scratch list rather than allocating a new
-list, so the next call of the same kind overwrites it. `Range` (`0x59`) and `ORange` (`0xAD`)
-always behave this way. So do the Target forms of `View`, `OView`, and `Block` (`ViewTarget`
-`0x1D`, `OViewTarget` `0x1E`, and `BlockTarget` `0x20`).
+`Range`, `ORange`, and the Target forms of `View`, `OView`, and `Block` fill and push one shared
+scratch list that the next call of that kind overwrites. DreamMaker follows `range()` and
+`orange()` with `CopyList` except on the left of `<<`, and emits the Target forms only on the left
+of `<<`, without copying.
 
-DreamMaker follows `range()` and `orange()` with `CopyList` so the caller holds its own list,
-omitting the copy only when the call is on the left side of `<<`, where the list is consumed
-immediately. DreamMaker emits the Target forms of `view()`, `oview()`, and `block()` only on the
-left side of `<<` (as in `view() << "hi"`), pushing the shared scratch list without copying it.
-
-dmasm always follows `range()` and `orange()` with `CopyList`, including on the left side of `<<`,
-and never emits the Target forms (though the bytecode crate still models them so it can read and
-write DreamMaker's output). Omitting `CopyList` would allow a later `range()` to overwrite a list
-that code still holds. The extra copy on the left of `<<` only costs time, though the bytecode
-there differs from DreamMaker's.
+dmasm deliberately always follows `range()` and `orange()` with `CopyList` (including on the left
+of `<<`) and never emits the Target forms. Omitting the copy would let a later `range()` overwrite
+a list code still holds, while the extra copy costs only time, though the bytecode there differs.
+The bytecode crate keeps the Target forms only to read and write DreamMaker's output.
 
 ## Applies to
 

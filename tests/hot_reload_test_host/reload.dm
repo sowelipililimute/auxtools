@@ -55,6 +55,92 @@ var/big_count = 0
 	count++
 	return count
 
+var/catch_global = "start"
+
+/datum/catch_holder
+	var/caught = "start"
+
+/datum/catch_holder/proc/catch_into_var()
+	return caught
+
+/proc/catch_into_targets()
+	return "none"
+
+/proc/catch_into_static(n)
+	try
+		if (n)
+			throw n
+	catch(var/static/kept)
+	return kept
+
+/datum/deref_box
+	var/v
+	var/static/sv
+
+/proc/deref_fields()
+	return 0
+
+/proc/deref_scoped_static()
+	return 0
+
+/proc/deref_postfix()
+	return 0
+
+/datum/deref_stepper
+	var/ptr
+	var/steps = 0
+
+/datum/deref_stepper/proc/operator++()
+	steps++
+	return ptr
+
+/proc/deref_box_eval(datum/deref_box/a, list/counts)
+	counts[1]++
+	return a
+
+/proc/deref_rhs_eval(list/counts, val)
+	counts[2]++
+	return val
+
+/proc/deref_safe_chain()
+	return 0
+
+/proc/deref_safe_inc_write()
+	return 0
+
+/datum/del_holder
+	var/datum/del_victim/d
+	var/list/l
+	var/calls = 0
+
+/datum/del_holder/proc/g()
+	calls++
+	return src
+
+var/del_seen = ""
+
+/datum/del_victim
+	var/datum/del_holder/owner
+
+/datum/del_victim/Del()
+	del_seen += "[owner.d == src ? "held" : "cleared"] "
+	..()
+
+/proc/del_computed()
+	return 0
+
+/datum/init_box
+	var/static/n = 4
+	var/static/datum/init_box/s
+	var/datum/init_box/o
+	var/x = 0
+
+/datum/init_box/sub
+	x = 9
+
+/proc/initial_chains()
+	return 0
+
 /proc/arm_runtime()
 	runtime_armed = TRUE
 
@@ -310,3 +396,9 @@ var/mob/helper/small/old_helper = new
 
 /datum/config_limits
 	var/limit = 5
+
+/proc/labelled()
+	return 0
+var/eval_release = FALSE
+var/eval_woke = null
+var/eval_spawned = null

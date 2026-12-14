@@ -1,18 +1,17 @@
 use std::{
+	cell::Cell,
 	collections::{BTreeMap, HashMap},
 	sync::{
 		atomic::{AtomicBool, Ordering},
-		OnceLock
+		Mutex, OnceLock
 	}
 };
 
-use auxtools::{byond_string, Proc, Value, WorldLoad};
-use auxtools_protocol::{HotReloadRequest, HELPER_FILE};
+use auxtools::{byond_string, internals::procs::ProcInternals, Byond, ByondCell, DMResult, HookCall, Proc, ProcHook, ProcId, Starting, WorldLoad};
+use auxtools_protocol::{HotReloadRequest, DEBUG_VAR, HELPER_FILE, WAIT_FOR_DEBUGGER};
 use dmasm::reload::{NewProc, ProcKey, Snapshot};
 
 use crate::{connection, hot_reload, server::Server, waker};
-
-pub const DEBUG_VAR: &str = "AUXTOOLS_DEBUG";
 
 const HELPER_PROCS: &str = r#"
 /proc/auxtools_expr_stub()
@@ -99,30 +98,38 @@ pub fn can_spawn() -> Result<(), String> {
 	if SPAWNS_AVAILABLE.load(Ordering::Relaxed) {
 		return Ok(());
 	}
-	if !KEEPALIVE_OURS.load(Ordering::Relaxed) && Proc::find("/proc/auxtools_keepalive").is_some() {
-		return Err(
-			"cannot run spawned code: this world defines its own /proc/auxtools_keepalive, so auxtools did not add its keepalive proc".to_owned()
-		);
+	if !KEEPALIVE_OURS.load(Ordering::Relaxed) && crate::byond().proc("/proc/auxtools_keepalive").is_some() {
+		return Err("cannot run spawned code: this world defines its own /proc/auxtools_keepalive".to_owned());
 	}
 	Err("cannot run spawned code: the auxtools spawn helper procs are missing or not hooked".to_owned())
 }
 
 pub fn runs_spawns(proc: &Proc) -> bool {
-	KEEPALIVE_OURS.load(Ordering::Relaxed) && matches!(proc.path.as_str(), "/auxtools_keepalive" | "/auxtools_spawned")
+	KEEPALIVE_OURS.load(Ordering::Relaxed) && matches!(proc.path(), "/auxtools_keepalive" | "/auxtools_spawned")
+}
+
+static INSTALLED_HELPERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn is_installed_helper(id: ProcId) -> bool {
+	INSTALLED_HELPERS.lock().unwrap().contains(&id.index())
 }
 
 pub fn is_helper(proc: &Proc) -> bool {
-	proc.path.trim_start_matches("/proc").starts_with("/auxtools_")
+	proc.path().trim_start_matches("/proc").starts_with("/auxtools_")
 }
 
-static WORLD_LOAD: WorldLoad = WorldLoad { prepare, ready, failed };
+static WORLD_LOAD: WorldLoad = WorldLoad {
+	prepare,
+	ready,
+	failed: |_, error| failed(error)
+};
 
 pub fn launched() -> bool {
 	std::env::var_os(DEBUG_VAR).is_some()
 }
 
 #[cfg(unix)]
-#[auxtools::ctor::ctor]
+#[auxtools::internals::ctor::ctor]
 fn on_load() {
 	if !launched() {
 		return;
@@ -141,7 +148,7 @@ pub extern "C" fn auxtools_debug_attach() {
 		} else {
 			match crate::socket_hold_windows::install() {
 				Ok(_) => eprintln!(
-					"auxtools: socket reuse workaround enabled (90-second hold). Set {}=0 to disable it.",
+					"auxtools: socket reuse workaround enabled. Set {}=0 to disable it.",
 					crate::socket_hold_windows::HOLD_VAR
 				),
 				Err(e) => eprintln!("auxtools: socket reuse workaround failed: {}", e)
@@ -172,11 +179,12 @@ fn attach() {
 	}
 }
 
-fn prepare() -> Result<(), String> {
+fn prepare(_: Byond) -> Result<(), String> {
 	crate::guard(add_helper_procs)?
 }
 
 fn add_helper_procs() -> Result<(), String> {
+	INSTALLED_HELPERS.lock().unwrap().clear();
 	crate::world_resources::loading();
 	let request = helper_procs()?;
 	KEEPALIVE_OURS.store(
@@ -192,11 +200,19 @@ fn add_helper_procs() -> Result<(), String> {
 	}
 
 	let mut warnings = vec![];
-	let appended = hot_reload::prepare(&request, &mut warnings, &mut vec![])
+	let appended = hot_reload::prepare(&request, &[], true, &mut warnings, &mut vec![])
 		.and_then(hot_reload::append)
 		.map_err(|errors| errors.join("; "))?;
 	let mut failures = vec![];
 	hot_reload::apply(appended, &mut HashMap::<_, BTreeMap<(), ()>>::new(), &mut warnings, &mut failures);
+	{
+		let mut installed = INSTALLED_HELPERS.lock().unwrap();
+		for new_proc in &request.plan.new_procs {
+			if let Some(proc) = crate::byond().proc_override(&new_proc.code.proc.path, new_proc.code.proc.override_id) {
+				installed.push(proc.id().index());
+			}
+		}
+	}
 	for warning in warnings {
 		eprintln!("auxtools: {}", warning);
 	}
@@ -208,6 +224,7 @@ fn add_helper_procs() -> Result<(), String> {
 
 fn helper_procs() -> Result<HotReloadRequest, String> {
 	let ctx = dreammaker::Context::default();
+	crate::world_byond().read_as(&ctx);
 	let pp = dreammaker::Preprocessor::from_buffer(&ctx, HELPER_FILE.into(), HELPER_PROCS);
 	let mut parser = dreammaker::Parser::new(&ctx, pp);
 	parser.enable_procs();
@@ -222,7 +239,7 @@ fn helper_procs() -> Result<HotReloadRequest, String> {
 		let (type_path, name) = (type_path.to_owned(), name.to_owned());
 
 		let declared = type_path.is_empty();
-		if declared && Proc::find(&key.path).is_some() {
+		if declared && crate::byond().proc(&key.path).is_some() {
 			continue;
 		}
 
@@ -240,47 +257,81 @@ fn helper_procs() -> Result<HotReloadRequest, String> {
 }
 
 fn definition_count(path: &str) -> u32 {
-	(0..).take_while(|&id| Proc::find_override(path, id).is_some()).count() as u32
+	(0..).take_while(|&id| crate::byond().proc_override(path, id).is_some()).count() as u32
 }
 
-fn ready() {
-	if let Err(e) = crate::guard(start) {
+struct StartingCall {
+	proc: Cell<Option<ProcId>>,
+	runs_new_code: Cell<bool>
+}
+
+static STARTING: ByondCell<StartingCall> = ByondCell::new(|| StartingCall {
+	proc: Cell::new(None),
+	runs_new_code: Cell::new(false)
+});
+
+pub fn starting_call(byond: Byond) -> Option<ProcId> {
+	STARTING.get(byond).ok()?.proc.get()
+}
+
+pub fn start_runs_new_code(byond: Byond, proc: ProcId) {
+	let Ok(starting) = STARTING.get(byond) else {
+		return;
+	};
+	if starting.proc.get() == Some(proc) {
+		starting.runs_new_code.set(true);
+	}
+}
+
+fn ready(byond: Byond, starting: &Starting) {
+	let Ok(call) = STARTING.get(byond) else {
+		return;
+	};
+	call.proc.set(Some(starting.proc_id()));
+	call.runs_new_code.set(false);
+	if let Err(e) = crate::guard(|| start(byond)) {
 		failed(&e);
 	}
+	call.proc.set(None);
+	if call.runs_new_code.replace(false) {
+		starting.run_new_code();
+	}
 }
 
-fn start() {
-	if let Some(proc) = Proc::find("/proc/auxtools_launched_world_del") {
+fn start(byond: Byond) {
+	if let Some(proc) = byond.proc("/proc/auxtools_launched_world_del") {
 		let _ = proc.hook(world_del);
 	}
-	if let Some(proc) = Proc::find("/proc/auxtools_launched_world_reboot") {
+	if let Some(proc) = byond.proc("/proc/auxtools_launched_world_reboot") {
 		let _ = proc.hook(world_reboot);
 	}
-	if let Some(proc) = Proc::find("/proc/auxtools_launched_world_reboot_declined") {
+	if let Some(proc) = byond.proc("/proc/auxtools_launched_world_reboot_declined") {
 		let _ = proc.hook(world_reboot_declined);
 	}
-	if !Proc::find("/proc/auxtools_launched_world_new").is_some_and(|proc| proc.hook(world_new).is_ok()) {
+	if !byond
+		.proc("/proc/auxtools_launched_world_new")
+		.is_some_and(|proc| proc.hook(world_new).is_ok())
+	{
 		crate::world_resources::loaded();
 	}
 	REBOOTING.store(false, Ordering::Relaxed);
-	let hooked =
-		|path: &str, hook: fn(&Value, &Value, Vec<Value>) -> auxtools::DMResult| Proc::find(path).is_some_and(|proc| proc.hook(hook).is_ok());
+	let hooked = |path: &str, hook: ProcHook| byond.proc(path).is_some_and(|proc| proc.hook(hook).is_ok());
 	let spawns = KEEPALIVE_OURS.load(Ordering::Relaxed)
 		& hooked("/proc/auxtools_spawn_inbox", spawn_inbox)
 		& hooked("/proc/auxtools_spawn_next", spawn_next)
 		& hooked("/proc/auxtools_spawn_done", spawn_done)
 		&& ["/proc/auxtools_spawn_stub", "/proc/auxtools_spawned"]
 			.into_iter()
-			.all(|path| Proc::find(path).is_some());
+			.all(|path| byond.proc(path).is_some());
 	SPAWNS_AVAILABLE.store(spawns, Ordering::Relaxed);
 	for path in HELPER_OVERRIDES {
-		if let Some(proc) = definition_count(path).checked_sub(1).and_then(|last| Proc::find_override(path, last)) {
+		if let Some(proc) = definition_count(path).checked_sub(1).and_then(|last| byond.proc_override(path, last)) {
 			proc.set_apart();
-			hot_reload::pin_world_proc(proc.id.0);
+			hot_reload::pin_world_proc(proc.id().index());
 		}
 	}
 
-	if let Ok(port) = Value::WORLD.get_number(byond_string!("port")) {
+	if let Ok(port) = byond.world().get_number(byond_string!("port")) {
 		waker::set_port(port as u16);
 	}
 	crate::journal::world_loaded();
@@ -291,69 +342,73 @@ fn start() {
 			return;
 		}
 	};
-	if std::env::var(DEBUG_VAR).is_ok_and(|value| value == "wait") {
-		let ends = crate::WORLD_ENDS.load(Ordering::Relaxed);
+	if std::env::var(DEBUG_VAR).is_ok_and(|value| value == WAIT_FOR_DEBUGGER) {
+		let world = crate::WorldWatch::start();
 		let _ = crate::guard_server(&mut server, Server::process_until_configured);
-		if crate::WORLD_ENDS.load(Ordering::Relaxed) != ends {
+		if world.ended() {
+			Server::stop_accepting();
+			Box::new(server).abandon();
 			return;
 		}
 	}
-	crate::install_server(server);
+	crate::install_server(byond, server);
 
-	if let Some(proc) = Proc::find("/proc/auxtools_keepalive") {
-		let _ = proc.call(&[]);
+	if let Some(proc) = byond.proc("/proc/auxtools_keepalive") {
+		let _ = proc.call(());
 	}
 }
 
-fn world_new(_: &Value, _: &Value, _: Vec<Value>) -> auxtools::DMResult {
+fn world_new(byond: Byond, _: &HookCall) -> DMResult {
 	crate::world_resources::loaded();
 	crate::on_server(Server::world_data_loaded);
-	Ok(Value::NULL)
+	Ok(byond.null())
 }
 
-fn world_del(_: &Value, _: &Value, args: Vec<Value>) -> auxtools::DMResult {
+fn world_del(byond: Byond, call: &HookCall) -> DMResult {
+	let args = call.args();
 	let failed = args.first().is_some_and(|failed| failed.as_number().is_ok_and(|failed| failed != 0.0));
 	if REBOOTING.swap(false, Ordering::Relaxed) {
 		crate::on_server(Server::world_may_end);
-		let ours = Proc::find_override("/world/Del", Proc::APART);
-		auxtools::init_on_next_world_load(ours.as_ref());
+		let ours = byond.proc_override("/world/Del", auxtools::internals::procs::APART);
+		byond.shut_down_until_next_world_load(ours.as_ref());
 	} else if !failed {
 		crate::on_server(Server::world_shutting_down);
-		auxtools::shut_down_with_world();
+		byond.shut_down_with_world();
 	} else {
 		crate::on_server(|server| {
 			server.world_carries_on();
 			server.world_may_end();
 		});
 	}
-	Ok(Value::NULL)
+	Ok(byond.null())
 }
 
-fn world_reboot(_: &Value, _: &Value, _: Vec<Value>) -> auxtools::DMResult {
+fn world_reboot(byond: Byond, _: &HookCall) -> DMResult {
 	REBOOTING.store(true, Ordering::Relaxed);
-	Ok(Value::NULL)
+	Ok(byond.null())
 }
 
-fn world_reboot_declined(_: &Value, _: &Value, _: Vec<Value>) -> auxtools::DMResult {
+fn world_reboot_declined(byond: Byond, _: &HookCall) -> DMResult {
 	REBOOTING.store(false, Ordering::Relaxed);
 	crate::on_server(Server::world_carries_on);
-	Ok(Value::NULL)
+	Ok(byond.null())
 }
 
-fn spawn_inbox(_: &Value, _: &Value, _: Vec<Value>) -> auxtools::DMResult {
-	Ok(crate::on_server(Server::spawn_inbox).unwrap_or(Value::NULL))
+fn spawn_inbox(byond: Byond, _: &HookCall) -> DMResult {
+	Ok(crate::on_server(Server::spawn_inbox).unwrap_or(byond.null()))
 }
 
-fn spawn_next(_: &Value, _: &Value, _: Vec<Value>) -> auxtools::DMResult {
-	crate::on_server(Server::next_spawn).unwrap_or(Ok(Value::NULL))
+fn spawn_next(byond: Byond, _: &HookCall) -> DMResult {
+	crate::on_server(Server::next_spawn).unwrap_or(Ok(byond.null()))
 }
 
-fn spawn_done(_: &Value, _: &Value, args: Vec<Value>) -> auxtools::DMResult {
-	let number = args.first().and_then(|number| number.as_string().ok()?.parse::<u64>().ok());
+fn spawn_done(byond: Byond, call: &HookCall) -> DMResult {
+	let args = call.args();
+	let number = args.first().and_then(|number| number.to_string_lossy().ok()?.parse::<u64>().ok());
 	if let Some(number) = number {
-		crate::on_server(|server| server.spawn_done(number, args.get(1).unwrap_or(&Value::NULL)));
+		crate::on_server(|server| server.spawn_done(number, args.get(1).unwrap_or(&byond.null())));
 	}
-	Ok(Value::NULL)
+	Ok(byond.null())
 }
 
 fn failed(error: &str) {

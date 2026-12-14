@@ -9,6 +9,7 @@ mod hot_reload;
 mod instruction_hooking;
 mod journal;
 mod launched;
+mod local_scopes;
 mod macros;
 mod profiler;
 mod resource_reload;
@@ -28,22 +29,79 @@ mod socket_hold_windows;
 use std::{
 	any::Any,
 	cell::UnsafeCell,
-	sync::atomic::{AtomicU32, Ordering}
+	rc::Rc,
+	sync::{
+		atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
+		Mutex, PoisonError
+	}
 };
 
 pub(crate) use ::instruction_hooking::disassemble_env::DisassembleEnv;
-use ::instruction_hooking::{InstructionHook, INSTRUCTION_HOOKS};
-use auxtools::*;
+use ::instruction_hooking::InstructionHook;
+use auxtools::{
+	internals::{held_releases, raw_types},
+	*
+};
 
-pub static mut DEBUG_SERVER: UnsafeCell<Option<server::Server>> = UnsafeCell::new(None);
+static DEBUG_SERVER: ByondCell<UnsafeCell<Option<Box<server::Server>>>> = ByondCell::new(|| UnsafeCell::new(None));
 
-pub static WORLD_ENDS: AtomicU32 = AtomicU32::new(0);
+static ENDED_WHILE_HELD: ByondCell<UnsafeCell<Option<Box<server::Server>>>> = ByondCell::new(|| UnsafeCell::new(None));
+
+static SERVER_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+static SERVER_HELD: AtomicBool = AtomicBool::new(false);
+
+static SERVER_LENT: AtomicPtr<server::Server> = AtomicPtr::new(std::ptr::null_mut());
+
+static WORLD_ENDS: AtomicU32 = AtomicU32::new(0);
 
 pub struct WorldEnded;
 
+#[derive(Clone, Copy)]
+pub(crate) struct WorldWatch(u32);
+
+impl WorldWatch {
+	pub(crate) fn start() -> Self {
+		Self(WORLD_ENDS.load(Ordering::Relaxed))
+	}
+
+	pub(crate) fn ended(self) -> bool {
+		WORLD_ENDS.load(Ordering::Relaxed) != self.0
+	}
+
+	pub(crate) fn stop_if_ended(self) {
+		if self.ended() {
+			std::panic::resume_unwind(Box::new(WorldEnded));
+		}
+	}
+}
+
+pub(crate) fn byond() -> Byond {
+	match Byond::try_new() {
+		Ok(byond) => byond,
+		Err(e) => panic!("the debug server reached BYOND {}", e)
+	}
+}
+
+pub(crate) fn proc_by_id(id: ProcId) -> Option<Proc> {
+	auxtools::internals::procs::from_id(byond(), id)
+}
+
+pub(crate) fn entry(list: &List, index: impl IntoValue) -> DMResult {
+	auxtools::internals::dm_index::get(list, &index.into_value(list.byond())?)
+}
+
+pub(crate) fn set_entry(list: &List, index: impl IntoValue, value: impl IntoValue) -> DMResult<()> {
+	auxtools::internals::dm_index::set(list, &index.into_value(list.byond())?, value)
+}
+
 pub(crate) fn world_byond() -> dmasm::ByondVersion {
-	let (major, build) = auxtools::version::get();
+	let (major, build) = auxtools::internals::version::get();
 	dmasm::ByondVersion::new(major, build)
+}
+
+pub(crate) fn has_caller_and_callee() -> bool {
+	dmasm::has_caller_and_callee(auxtools::internals::version::get().1)
 }
 
 static PANICS_IN_A_ROW: AtomicU32 = AtomicU32::new(0);
@@ -52,29 +110,120 @@ const LOST: u32 = 3;
 
 const LOST_REASON: &str = "the debugger stopped after panicking repeatedly";
 
+static GIVING_UP: Mutex<Option<String>> = Mutex::new(None);
+
 fn lost() -> bool {
 	PANICS_IN_A_ROW.load(Ordering::Relaxed) >= LOST
+}
+
+pub(crate) fn server_held() -> bool {
+	SERVER_HELD.load(Ordering::Relaxed)
+}
+
+fn free_server() -> Option<&'static mut server::Server> {
+	if server_held() {
+		return None;
+	}
+	let byond = Byond::try_new().ok()?;
+	unsafe { (*DEBUG_SERVER.get(byond).ok()?.get()).as_deref_mut() }
 }
 
 pub(crate) fn guard<R>(work: impl FnOnce() -> R) -> Result<R, String> {
 	if lost() {
 		return Err(LOST_REASON.to_owned());
 	}
-	let done = auxtools::guard(work);
-	settle(done, || unsafe { (*DEBUG_SERVER.get()).as_mut() })
+	let held = holding_releases();
+	let done = auxtools::catch_panic(work);
+	let settled = settle(done, free_server);
+	drop(held);
+	release_held();
+	settled
+}
+
+fn holding_releases() -> Option<held_releases::HeldReleases> {
+	Byond::try_new().ok().map(held_releases::hold)
+}
+
+fn release_held() {
+	let Ok(byond) = Byond::try_new() else {
+		return;
+	};
+	if SERVER_FRAMES.load(Ordering::Relaxed) != 0 {
+		return;
+	}
+	let held = SERVER_HELD.swap(true, Ordering::Relaxed);
+	held_releases::release_held(byond);
+	if !held {
+		SERVER_HELD.store(false, Ordering::Relaxed);
+		instruction_hooking::rearm_stepped_over_while_held();
+	}
 }
 
 pub(crate) fn guard_server<R>(server: &mut server::Server, work: impl FnOnce(&mut server::Server) -> R) -> Result<R, String> {
 	if lost() {
 		return Err(LOST_REASON.to_owned());
 	}
-	let done = auxtools::guard(|| work(&mut *server));
-	settle(done, || Some(server))
+	let world = WorldWatch::start();
+	let _releases = holding_releases();
+	let held = SERVER_HELD.swap(true, Ordering::Relaxed);
+	SERVER_FRAMES.fetch_add(1, Ordering::Relaxed);
+	let done = auxtools::catch_panic(|| work(&mut *server));
+	let settled = settle(done, || (!world.ended()).then_some(&mut *server));
+	if !held {
+		if !world.ended() {
+			if let Some(reason) = GIVING_UP.lock().unwrap_or_else(PoisonError::into_inner).take() {
+				give_up(server, reason);
+			}
+		}
+		SERVER_HELD.store(false, Ordering::Relaxed);
+		instruction_hooking::rearm_stepped_over_while_held();
+	}
+	if SERVER_FRAMES.fetch_sub(1, Ordering::Relaxed) == 1 {
+		abandon_ended_server();
+	}
+	settled
+}
+
+fn abandon_ended_server() {
+	let Ok(byond) = Byond::try_new() else {
+		return;
+	};
+	let Ok(ended) = ENDED_WHILE_HELD.get(byond) else {
+		return;
+	};
+	if let Some(server) = unsafe { (*ended.get()).take() } {
+		server.abandon();
+	}
 }
 
 pub(crate) fn on_server<R>(work: impl FnOnce(&mut server::Server) -> R) -> Option<R> {
-	let server = unsafe { (*DEBUG_SERVER.get()).as_mut() }?;
-	guard_server(server, work).ok()
+	Byond::try_new().ok()?;
+	if let Some(server) = free_server() {
+		let done = guard_server(server, work).ok();
+		release_held();
+		return done;
+	}
+	let world = WorldWatch::start();
+	let lent = SERVER_LENT.swap(std::ptr::null_mut(), Ordering::Relaxed);
+	let server = unsafe { lent.as_mut() }?;
+	let done = guard_server(server, work).ok();
+	if !world.ended() {
+		SERVER_LENT.store(lent, Ordering::Relaxed);
+	}
+	done
+}
+
+pub(crate) fn lend<R>(server: &mut server::Server, work: impl FnOnce() -> R) -> R {
+	struct Returned(*mut server::Server, WorldWatch);
+	impl Drop for Returned {
+		fn drop(&mut self) {
+			if !self.1.ended() {
+				SERVER_LENT.store(self.0, Ordering::Relaxed);
+			}
+		}
+	}
+	let _returned = Returned(SERVER_LENT.swap(std::ptr::from_mut(server), Ordering::Relaxed), WorldWatch::start());
+	work()
 }
 
 fn settle<'a, R>(done: Result<R, Box<dyn Any + Send>>, server: impl FnOnce() -> Option<&'a mut server::Server>) -> Result<R, String> {
@@ -97,7 +246,7 @@ fn settle<'a, R>(done: Result<R, Box<dyn Any + Send>>, server: impl FnOnce() -> 
 	}
 	let panics = PANICS_IN_A_ROW.fetch_add(1, Ordering::Relaxed) + 1;
 	let mut server = server();
-	let recovered = auxtools::guard(|| {
+	let recovered = auxtools::catch_panic(|| {
 		if let Some(server) = server.as_deref_mut() {
 			server.recover_from_panic();
 		}
@@ -105,66 +254,97 @@ fn settle<'a, R>(done: Result<R, Box<dyn Any + Send>>, server: impl FnOnce() -> 
 	if recovered.is_err() || panics >= LOST {
 		PANICS_IN_A_ROW.store(LOST, Ordering::Relaxed);
 		eprintln!("auxtools: {}. The world keeps running without it.", LOST_REASON);
-		let _ = auxtools::guard(instruction_hooking::unhook_all);
-		if let Some(server) = server {
-			let _ = auxtools::guard(|| server.give_up(format!("{}. The last panic was: {}", LOST_REASON, panic)));
+		let _ = auxtools::catch_panic(instruction_hooking::unhook_all);
+		let reason = format!("{}. The last panic was: {}", LOST_REASON, panic);
+		match server {
+			Some(server) => give_up(server, reason),
+			None => *GIVING_UP.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason)
 		}
 	}
 	Err(message)
 }
 
-#[shutdown]
-fn debugger_shutdown() {
+fn give_up(server: &mut server::Server, reason: String) {
+	server.stepping.stop();
+	let _ = auxtools::catch_panic(|| server.give_up(reason));
+}
+
+#[shutdown(world)]
+fn debugger_shutdown(byond: Byond) {
 	WORLD_ENDS.fetch_add(1, Ordering::Relaxed);
-	unsafe {
-		DEBUG_SERVER.get_mut().take();
+	SERVER_HELD.store(false, Ordering::Relaxed);
+	SERVER_LENT.store(std::ptr::null_mut(), Ordering::Relaxed);
+	GIVING_UP.lock().unwrap_or_else(PoisonError::into_inner).take();
+	let Some(server) = DEBUG_SERVER.get(byond).ok().and_then(|slot| unsafe { (*slot.get()).take() }) else {
+		return;
+	};
+	if SERVER_FRAMES.load(Ordering::Relaxed) == 0 {
+		drop(server);
+		return;
+	}
+	server::Server::stop_accepting();
+	if let Ok(ended) = ENDED_WHILE_HELD.get(byond) {
+		unsafe { *ended.get() = Some(server) };
 	}
 }
 
-struct DebugServerInstructionHook<'a> {
-	debug_server: &'a mut UnsafeCell<Option<server::Server>>
+#[inline]
+fn only_instruction_hook(byond: Byond) -> bool {
+	::instruction_hooking::hook_count(byond) == 1
 }
 
-impl InstructionHook for DebugServerInstructionHook<'static> {
+struct DebugServerInstructionHook;
+
+impl InstructionHook for DebugServerInstructionHook {
 	#[inline]
-	fn handle_instruction(&mut self, ctx: *mut raw_types::procs::ExecutionContext) {
-		let Some(debug_server) = self.debug_server.get_mut() else {
+	fn handle_instruction(&self, byond: Byond, ctx: *mut raw_types::procs::ExecutionContext) {
+		if server_held() {
+			coverage::enter(byond, ctx);
+			overhear(byond, ctx);
+			return;
+		}
+		let Some(debug_server) = DEBUG_SERVER.get(byond).ok().and_then(|server| unsafe { (*server.get()).as_deref_mut() }) else {
 			return;
 		};
-		coverage::enter(ctx);
-		if instruction_hooking::passes(debug_server, ctx) {
-			if unsafe { (*INSTRUCTION_HOOKS.get()).len() } == 1 {
-				instruction_hooking::rest();
+		coverage::enter(byond, ctx);
+		if instruction_hooking::passes(byond, debug_server, ctx) {
+			if only_instruction_hook(byond) {
+				instruction_hooking::rest(byond, debug_server);
 			}
 			return;
 		}
-		attend(debug_server, ctx);
+		attend(byond, debug_server, ctx);
+		release_held();
 	}
 }
 
 #[inline(never)]
-fn attend(debug_server: &mut server::Server, ctx: *mut raw_types::procs::ExecutionContext) {
-	auxtools::instruction_hook::hear_all();
+fn attend(byond: Byond, debug_server: &mut server::Server, ctx: *mut raw_types::procs::ExecutionContext) {
+	auxtools::internals::instruction_hook::hear_all();
 	let attended = guard_server(debug_server, |debug_server| {
-		profiler::enter(ctx, debug_server.is_in_eval());
+		profiler::enter(byond, ctx, false);
 		debug_server.handle_instruction(ctx);
 	});
-	if attended.is_err() && lost() && unsafe { (*INSTRUCTION_HOOKS.get()).len() } == 1 {
-		auxtools::instruction_hook::hear_only(&[]);
+	if attended.is_err() && lost() && only_instruction_hook(byond) {
+		auxtools::internals::instruction_hook::hear_only(&[]);
 	}
 }
 
-fn install_server(server: server::Server) {
-	let debug_server_instruction_hook;
-	unsafe {
-		*DEBUG_SERVER.get() = Some(server);
-		auxtools::instruction_hook::hear_all();
-		debug_server_instruction_hook = DebugServerInstructionHook {
-			debug_server: &mut *std::ptr::addr_of_mut!(DEBUG_SERVER)
-		};
+#[inline(never)]
+fn overhear(byond: Byond, ctx: *mut raw_types::procs::ExecutionContext) {
+	auxtools::internals::instruction_hook::hear_all();
+	let _ = guard(|| {
+		profiler::enter(byond, ctx, true);
+		instruction_hooking::runs_while_held(ctx);
+	});
+}
 
-		INSTRUCTION_HOOKS.get_mut().push(Box::new(debug_server_instruction_hook));
+fn install_server(byond: Byond, server: server::Server) {
+	if let Ok(slot) = DEBUG_SERVER.get(byond) {
+		unsafe { *slot.get() = Some(Box::new(server)) };
 	}
+	auxtools::internals::instruction_hook::hear_all();
+	::instruction_hooking::add_hook(byond, Rc::new(DebugServerInstructionHook));
 }
 
 #[cfg(test)]

@@ -48,14 +48,21 @@ pub enum Id {
     ByondContinueToDoWhile,
     ByondDerefOfReference,
     ByondPointerIndexDropped,
+    ByondDerefDropsOperator,
+    ByondDerefUpdateReceiver,
     ByondSafeChainReceiver,
     ByondSafeLogicalAssign,
     ByondSafeListFromCache,
     ByondSafeLogicalWrite,
     ByondSafeScopeReceiver,
+    ByondSafeInitialReceiver,
+    ByondSafeAssignIntoTarget,
+    ByondScopedVariableDeref,
+    ByondScopedVariableUpdate,
     ByondFoldedTestFlag,
     ByondZeroWeightPick,
     ByondDefaultDivisionDropped,
+    ByondSizedListLeftOnStack,
     ParentChanged,
     ReparentedToRoot,
     MovedVarConflicts,
@@ -85,8 +92,22 @@ pub enum Id {
     ConstRefusedByDreamMaker,
     ConstUsesEditedResource,
     GlobalInitKept,
-
-    Text,
+    TooManyCatchParameters,
+    AmbiguousGlobal,
+    StaticNotFound,
+    ConstantWrite,
+    ScriptsChanged,
+    ScriptEdited,
+    SkinImagesAdded,
+    ClientScriptNotReloadable,
+    CallerOrCalleeBefore516,
+    TextEmbedWithoutArgument,
+    AssignmentToDereferencedCall,
+    ScopeOnUntypedVariable,
+    WriteThroughTypeScope,
+    LocalConstNotConstant,
+    SafeWriteToConstant,
+    UndefinedDeclaredType,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,13 +133,19 @@ impl Span {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Detail {
+    FoldedAngle { folded: f32, rounded: f32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Diagnostic {
     pub id: Id,
     pub severity: Severity,
     pub span: Option<Span>,
     pub subject: Option<String>,
     pub message: String,
+    pub detail: Option<Detail>,
 }
 
 impl Diagnostic {
@@ -129,6 +156,7 @@ impl Diagnostic {
             span: None,
             subject: None,
             message: message.into(),
+            detail: None,
         }
     }
 
@@ -146,6 +174,11 @@ impl Diagnostic {
 
     pub fn about(mut self, subject: impl Into<String>) -> Self {
         self.subject = Some(subject.into());
+        self
+    }
+
+    pub fn with(mut self, detail: Detail) -> Self {
+        self.detail = Some(detail);
         self
     }
 

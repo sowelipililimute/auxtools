@@ -2,6 +2,7 @@
 name = "dmasm"
 description = "Assembles, disassembles, and compiles DM bytecode for BYOND builds 515.1637 to 516.1689, re-exporting dmasm-bytecode, dmasm-compiler, and dmasm-reload"
 version = "0.1.0"
+publish = false
 authors = ["Sophie Wallace <sophie@wiox.me>"]
 edition = "2018"
 license = "GPL-3.0"

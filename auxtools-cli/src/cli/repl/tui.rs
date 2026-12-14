@@ -506,7 +506,7 @@ impl Repl {
 		let due = self.screen.as_ref().is_some_and(|tui| tui.polled.elapsed() >= Duration::from_secs(1));
 		if running && due {
 			let time = match self.ask(Request::Uptime) {
-				Ok(Response::Uptime { world_time, .. }) => Some(world_time),
+				Ok(Response::Uptime { world_time_ds, .. }) => Some(world_time_ds),
 				_ => None
 			};
 			let status = self.tui_status();
@@ -711,7 +711,7 @@ impl Repl {
 			.iter()
 			.flat_map(|b| b.claims.iter())
 			.filter(|c| c.at.proc == frame.instruction.proc)
-			.map(|c| c.at.offset)
+			.map(|c| c.at.offset_words)
 			.collect();
 		let mut rows = vec![];
 		let mut current = None;
@@ -721,16 +721,20 @@ impl Repl {
 				line = instruction.line;
 				rows.push(format!("\x1b[2m  line {}\x1b[0m", line.unwrap()));
 			}
-			let here = u32::from(instruction.offset) == frame.instruction.offset;
+			let here = u32::from(instruction.offset_words) == frame.instruction.offset_words;
 			if here {
 				current = Some(rows.len());
 			}
-			let mark = if marks.contains(&u32::from(instruction.offset)) { 'B' } else { ' ' };
+			let mark = if marks.contains(&u32::from(instruction.offset_words)) {
+				'B'
+			} else {
+				' '
+			};
 			rows.push(format!(
 				"{}{} 0x{:04x}  {}",
 				mark,
 				if here { "=>" } else { "  " },
-				instruction.offset,
+				instruction.offset_words,
 				if instruction.text.is_empty() {
 					"(not disassembled)"
 				} else {
@@ -762,7 +766,7 @@ impl Repl {
 				let line = frame
 					.line
 					.map(|l| format!(":{}", l))
-					.unwrap_or_else(|| format!("+0x{:x}", frame.instruction.offset));
+					.unwrap_or_else(|| format!("+0x{:x}", frame.instruction.offset_words));
 				format!("#{:<2} {} {}", i, short, line)
 			})
 			.collect()

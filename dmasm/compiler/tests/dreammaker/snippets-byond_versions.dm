@@ -2,7 +2,6 @@
 /proc/f(a)
 	return rgb(1.9, 2.5, 300, 127.9)
 // Guards: a_colour_left_to_run_keeps_a_null_alpha_as_0 (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(10, 20, 50, null, COLORSPACE_HSL)
 // Guards: a_comparison_a_logical_operator_folds_to_is_tested_as_a_value (byond_versions.rs)
@@ -20,6 +19,15 @@
 // Guards: a_colour_or_style_macro_again_ends_it (byond_versions.rs)
 /proc/f(a)
 	return "\red x \red y"
+// Guards: a_macro_that_ends_a_colour_drops_greens_code_byte_before_it (byond_versions.rs)
+/proc/f(a)
+	return "\green \red x"
+// Guards: a_macro_that_ends_a_colour_drops_greens_code_byte_before_it (byond_versions.rs)
+/proc/f(a)
+	return "\green \green x"
+// Guards: a_macro_that_ends_a_colour_drops_greens_code_byte_before_it (byond_versions.rs)
+/proc/f(a)
+	return "\green \red[a]"
 // Guards: a_comparison_a_logical_operator_folds_to_is_tested_as_a_value (byond_versions.rs)
 /proc/f(a, b)
 	if ((a == b))
@@ -269,7 +277,6 @@
 /proc/f(a)
 	return arctan(-1, -(0))
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(0, 60, 25, space = COLORSPACE_HSV)
 // Guards: inverse_trig_folds_in_f64 (byond_versions.rs)
@@ -285,7 +292,6 @@
 /proc/f(a)
 	return (1 << -1)
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(200, 100, 75, space = COLORSPACE_HSV)
 // Guards: inverse_trig_folds_in_f64 (byond_versions.rs)
@@ -298,7 +304,6 @@
 /proc/f(a)
 	return -(isnan(31))
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(0, 0, 70, space = COLORSPACE_HSV)
 // Guards: inverse_trig_folds_in_f64 (byond_versions.rs)
@@ -312,7 +317,6 @@
 /proc/f(a)
 	return rgb2num("#102030")
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(180, 60, 25, space = COLORSPACE_HSL)
 // Guards: folds_at_the_edges (byond_versions.rs)
@@ -325,7 +329,6 @@
 /proc/f(a)
 	return isinf(1e39)
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(200, 80, 50, space = COLORSPACE_HSL)
 // Guards: folds_at_the_edges (byond_versions.rs)
@@ -351,14 +354,12 @@
 	a?.l[1] += b
 	a?.l[1] ||= b
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(0, 60, 25, space = COLORSPACE_HCY)
 // Guards: rounding_folds_from_516 (byond_versions.rs)
 /proc/f(a)
 	return floor(2.5)
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(330, 60, 75, space = COLORSPACE_HCY)
 // Guards: rgb2num_of_a_constant_colour (byond_versions.rs)
@@ -372,7 +373,6 @@
 /proc/f(a)
 	return round(-2.5)
 // Guards: a_colour_of_constants_is_its_text_in_any_colour_space (byond_versions.rs)
-// Known -515.1646: /proc/f  dmasm leaves a colour near a rounding boundary to run before 515.1647, whose DreamMaker rounds it otherwise
 /proc/f(a)
 	return rgb(158, 53, 70, 64, COLORSPACE_HSV)
 // Guards: folds_at_the_edges (byond_versions.rs)
@@ -471,6 +471,7 @@
 	return text2ascii_char("é")
 // Guards: rgb2num_of_a_constant_colour (byond_versions.rs)
 // Known: /proc/f  dmasm leaves rgb2num() in another colour space to run: DreamMaker folds it in its own precision
+var/colour_literal = "#102030"
 /proc/f(a)
 	return rgb2num("#102030", COLORSPACE_HSV)
 // Guards: tan_folds_as_each_build_does (byond_versions.rs)

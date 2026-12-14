@@ -2,7 +2,7 @@
 
 const EXTENSION = "ss13.ss13buildflags";
 
-function defines(text) {
+function cliDefines(text) {
 	const found = [];
 	let token = "";
 	let quoted = false;
@@ -34,7 +34,7 @@ async function selected(vscode) {
 	}
 	try {
 		const current = await vscode.commands.executeCommand("ss13BuildFlags.current");
-		return typeof current === "string" ? defines(current) : undefined;
+		return typeof current === "string" ? cliDefines(current) : undefined;
 	} catch {
 		return undefined;
 	}
@@ -57,4 +57,4 @@ function launchFlags(flags, config) {
 	return flags.buildsWithFlags(config.preLaunchTask) ? flags.current() : [];
 }
 
-module.exports = { api, defines, launchFlags, selected };
+module.exports = { api, cliDefines, launchFlags, selected };

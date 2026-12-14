@@ -1,27 +1,16 @@
 # List checks call the function behind `islist()`
 
-A `filters` list and a single filter share the same value tag, so checking the tag alone cannot tell
-whether a value is a list. BYOND's exported list check also rejects a `filters` list on `516.1659`
-(observed on Windows `516.1659`). `List::is_list` therefore calls BYOND's internal `value_is_list`
-function, the same function behind DM's `islist()`, rather than the exported check.
+A `filters` list and a single filter entry (`M.filters[1]`) share the same value tag, so the tag
+cannot tell whether a value is a list. BYOND's exported list check also rejects a `filters` list on
+`516.1659` (observed on Windows), so `List::is_list` calls BYOND's internal `value_is_list`
+function, the function behind DM's `islist()`, located by signature rather than export.
 
-`value_is_list` takes a second argument controlling whether a pointer to a list counts as a list.
-`List::is_list` passes `0` as that last argument, matching the `islist()` opcode, so a pointer to a
-list does not count as a list.
+`value_is_list`'s second argument controls whether a pointer to a list counts as a list. auxtools
+passes `0`, matching the `islist()` opcode.
 
-The `value_is_list` recipes locate the function by signature rather than through an export. Each
-signature is distinguished by the highest list tag the function accepts, since BYOND 515 has one
-fewer list tag than 516:
-
-| Build | Signature bytes | Highest tag |
-|---|---|---|
-| Linux 516 | `80 FA 55` (`cmp dl, 0x55`) | 0x55 |
-| Linux late 515 | `80 FA 54` | 0x54 |
-| Windows 516 | `83 C0 F1 83 F8 46` (tag minus 0x0F, compared with 0x46) | 0x55 |
-| Windows 515 | `83 C0 F1 83 F8 45` | 0x54 |
-
-If a later BYOND build adds a new list tag, the upper bound changes and the signature must be
-updated to match.
+The 516 and later-515 signatures pin the highest list tag the function accepts (`0x54` on 515 and
+`0x55` on 516, with Windows subtracting `0x0F` first and comparing against `0x45` or `0x46`). If a
+later BYOND build adds a list tag, that bound changes and those signatures must be updated.
 
 ## Applies to
 

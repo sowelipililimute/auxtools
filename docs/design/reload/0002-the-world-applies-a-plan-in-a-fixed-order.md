@@ -1,31 +1,37 @@
-# Apply order and contents of a reload plan
+# Order of a reload plan and of its apply step
 
-A `Plan` is the update `dmasm-reload` hands to the running world. Because its parts depend on one
-another (a change to a type requires the type to exist, a variable default on a subtype requires
-the variable to be declared first, and a replacement proc definition must not sit alongside the
-definition it replaces), both the code building a plan and the receiver in the debug server must
-preserve and apply these lists in a fixed order:
+A reload plan's parts depend on one another: a change to a type needs the type to exist, a default
+on a subtype needs the variable declared first, and a replacement proc definition must not sit
+beside the definition it replaces. Both the producer (`dmasm-reload`) and the receiver (the debug
+server) keep a fixed order as a cross-crate contract, so changing the order on only one side breaks
+it.
 
-1. `new_types`: listed parents first, applied before every change that depends on them.
-2. `reparented`: listed parents first, applied after `new_types` and before the other changes.
-3. `removed_procs`: removed definitions of types' procs are unlinked before replacement definitions
-   are added.
-4. `new_vars`: applied before defaults on the subtypes that inherit them.
-5. `redeclared`: applied after `new_vars` and before defaults.
-6. `builtin_inherited`: restored from the running parents after `builtin_defaults`.
+In the plan as produced and prepared (`prepare`):
 
-Two additional rules govern what a `Plan` carries:
+- `new_types` and `reparented` list parents first.
+- Removed definitions of type procs are unlinked before replacement definitions are added.
+- `new_vars` comes before `redeclared`, and both come before defaults on subtypes that inherit them.
+- `builtin_inherited` follows `builtin_defaults`.
 
-- `ProcReload::nodes` always includes `DbgFile` and `DbgLine` instructions, whereas DreamMaker
-  emits them only for worlds built with `DEBUG`. The receiver strips them for an existing proc that
-  has none in the running world, and keeps them for a new proc only when the world's procs have
-  them.
-- `Plan::len` counts only the changes the plan applies to the world. Removed variables are excluded
-  because the world is only queried about whether it has them (see
-  [definition order and retained procs and variables](0012-the-running-world-keeps-its-definitions-and-vars.md)).
-  A plan containing only removed variables is therefore empty.
+In `apply`, the debug server runs changes in this order: parent changes, unlinking removed procs,
+linking new procs (only once every new proc has its entry) and setting new type init procs,
+renumbering overrides, installing new code and restoring breakpoints, renames, and then settings,
+type fields, built-in variables, appearances, and static values. Computed initializers run last,
+because they run DM code that may use any proc, variable, or type the reload adds. When the world's
+starting call is the global init proc, it is made to run the new code, while a global init that must
+run now and each new variable's initializer run through `/proc/auxtools_expr_stub` (see
+[unnamed initializer procs and global init](../debug-server/0043-unnamed-initializer-procs-and-global-init.md)
+for when a changed global init applies at all).
+
+Two other rules govern a `Plan`. `ProcReload::nodes` always carries `DbgFile` and `DbgLine`, whereas
+DreamMaker emits them only in `DEBUG` builds, so the receiver decides whether to keep them (see
+[reading and preserving `DbgFile` and `DbgLine` instructions](../debug-server/0006-how-dbgfile-and-dbgline-are-read-and-kept.md)).
+`Plan::len` counts only changes applied to the world and excludes removed variables, because the
+world is only asked whether it has them (see
+[definition order and retained procs and variables](0012-the-running-world-keeps-its-definitions-and-vars.md)),
+so a plan holding only removed variables is empty.
 
 ## Applies to
 
 - `dmasm/reload/src/reload.rs`: `Plan`, `Plan::len`, `ProcReload`
-- `debug_server/src/hot_reload.rs`: `adapt_debug_info`
+- `debug_server/src/hot_reload.rs`: `apply`, `prepare`

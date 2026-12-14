@@ -1,17 +1,16 @@
 # Reloading a resource file
 
-BYOND's resource cache assigns files with identical content the same entry, and values that use a
-resource hold its ID. A resource reload adds the new file to the cache, repoints appearances from
-the file's old IDs to the new ID, and resends them to clients.
+BYOND's resource cache gives files with identical content the same entry, and values that use a
+resource hold its ID. A resource reload adds the new file, repoints appearances from the file's old
+IDs to the new one, and resends them to clients.
 
-- Values already stored elsewhere keep the old resource, including variables, lists, `/icon` and
-  `/sound` datums, and mutable appearances. Updating those would require walking every object in
-  the world, which auxtools does not do.
-- IDs also used by another file are left unchanged, because repointing them would alter the other
-  file as well. The reload warns that the two files have the same bytes and share an ID, and that
-  appearances using it do not change.
-- The debug server records each file's original IDs and the IDs assigned by later reloads so the
-  next reload repoints the right ones.
+- Values stored elsewhere (variables, lists, `/icon` and `/sound` datums, and mutable appearances)
+  keep the old resource, because updating them would mean walking every object in the world.
+- The debug server records each file's original IDs and those later reloads gave it, so the next
+  reload repoints the right ones.
+- An ID shared with another file is never repointed, because that would change the other file too.
+  When a reloaded file's new ID is shared (identical bytes), the server stops tracking that file's
+  IDs and warns that later edits to it will not change appearances using the shared ID.
 
 ## Applies to
 

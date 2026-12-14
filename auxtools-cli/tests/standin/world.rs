@@ -69,7 +69,7 @@ pub fn answers(dme: &Path) -> Answers {
 	})
 }
 
-pub fn applied() -> Response {
+pub const fn applied() -> Response {
 	Response::HotReload(HotReloadResult {
 		applied: true,
 		errors: vec![],
@@ -174,13 +174,20 @@ pub fn launched(stand_in: &mut StandIn, mut launcher: Launcher, dme: &Path, more
 #[test]
 #[ignore]
 fn record() {
-	use auxtools_cli::game::{Game, Launch};
-	use test_support::paths;
+	use auxtools_cli::{
+		client::when_listening,
+		game::{Game, Launch},
+		local
+	};
+	use test_support::{cli::TIMEOUT, paths};
 
 	let (dir, dme) = code("record", HELD);
 	paths::compile(&dme);
-	let library = PathBuf::from(std::env::var("STANDIN_DEBUG_LIBRARY").unwrap());
-	let log = std::fs::File::create(std::env::var("STANDIN_RECORD").unwrap()).unwrap();
+	let library = PathBuf::from(
+		std::env::var("STANDIN_DEBUG_LIBRARY").expect("set STANDIN_DEBUG_LIBRARY to the debug library path to record a stand-in session")
+	);
+	let record_path = std::env::var("STANDIN_RECORD").expect("set STANDIN_RECORD to the output file path to record a stand-in session");
+	let log = std::fs::File::create(record_path).unwrap();
 	let world = Game::start(
 		Launch {
 			program: paths::find_dreamdaemon(),
@@ -193,7 +200,7 @@ fn record() {
 		|_| {}
 	)
 	.unwrap();
-	std::thread::sleep(Duration::from_secs(2));
+	when_listening(world.pid(), Some(std::time::Instant::now() + TIMEOUT), local::connect).expect("the world's debug server isn't listening");
 
 	let mut stand_in = StandIn::new(Box::new(|_| Answer::ToTest));
 	let pid = stand_in.relaying(world.pid(), log);

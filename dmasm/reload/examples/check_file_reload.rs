@@ -1,9 +1,17 @@
 use std::{collections::HashSet, path::PathBuf, time::Instant};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let dme = PathBuf::from(&args[0]);
-    let root = dme.parent().unwrap().to_owned();
+    let mut args = std::env::args();
+    let program = args
+        .next()
+        .unwrap_or_else(|| "check_file_reload".to_owned());
+    let rest: Vec<String> = args.collect();
+    if rest.len() < 2 {
+        eprintln!("usage: {program} WORLD.dme FILE...");
+        std::process::exit(2);
+    }
+    let dme = PathBuf::from(&rest[0]);
+    let root = dme.parent().unwrap_or(std::path::Path::new("")).to_owned();
     let options = dmasm_reload::reload::ParseOptions {
         defines: vec![],
         byond: Some((516, 1688)),
@@ -11,7 +19,7 @@ fn main() {
     let t = Instant::now();
     let mut snapshot = dmasm_reload::reload::Snapshot::parse(&dme, &options).unwrap();
     println!("full parse: {:?}", t.elapsed());
-    for file in &args[1..] {
+    for file in &rest[1..] {
         let path = root.join(file);
         let original = std::fs::read_to_string(&path).unwrap();
         let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();

@@ -1,40 +1,26 @@
 # One-way requests and in-order server responses
 
-Most requests to the debug server produce exactly one response, while a few only update server
-state and return nothing. The server reads requests one at a time and sends responses strictly in
-the order the requests arrive.
+The debug server handles each client's requests in arrival order: a per-client reader thread feeds a
+single queue that the world's thread handles in order, and answers come back in that order. A client
+may therefore `Client::tell` a request whose answer it does not need and go on.
 
-## Requests without a response
+`Defines`, `SourceGlobals`, `JournalAdd`, and `CatchRuntimes` get no response, so a client must
+never wait for one or it blocks until its deadline:
 
-Three requests receive no response from the debug server:
+- `Defines` sets macros that apply to all clients until the world process exits, persist across
+  reboots, and mark the code as changed. A later `Defines` from any client replaces them, while
+  macros built into the world are kept alongside them.
+- `JournalAdd` appends a journal entry (see [the journal](0012-the-journal.md)).
 
-- **`Defines`:** Sets the macros the server uses to expand expressions. They apply to all clients
-  until the world process exits, persist across reboots, and mark the code as changed. A later
-  `Defines` request from any client replaces them, while macros built into the world are kept
-  alongside them.
-- **`JournalAdd`:** Appends an entry to the journal. The server sends the entry as `Journaled` to
-  every client following the journal with a matching kind, except the client that added it (see
-  [the journal](0012-the-journal.md)).
-- **`CatchRuntimes`:** Sets the requesting client's filters for uncaught and caught runtime errors.
-
-A client must never wait for a response to `Defines`, `JournalAdd`, or `CatchRuntimes`, because
-doing so blocks until the client's deadline expires.
-
-## Relying on response order
-
-Because the debug server answers requests in order, a client can send a request whose answer it
-does not need without waiting for it. For example, the world probe sends `Watcher` using
-`Client::tell` (which expects no answer), then sends `WorldInfo` and waits only for that response.
-Because a watcher holds no pause, nothing depends on the first request having been processed before
-the second is sent.
-
-Code that relies on this ordering will break if the server ever answers requests out of order.
+`wait pause` relies on in-order handling as a barrier: after sending `CatchRuntimes` with
+`Client::tell`, it sends `Status` and waits for that answer before printing
+`catching runtime errors`, so a caller can wait for that line before triggering the error.
 
 ## Applies to
 
-- `auxtools-protocol/src/messages.rs`: `Request::Defines`, `Request::JournalAdd`,
-  `Request::CatchRuntimes`
+- `auxtools-protocol/src/messages.rs`: `Request::Defines`, `Request::SourceGlobals`,
+  `Request::JournalAdd`, `Request::CatchRuntimes`
 - `debug_server/src/server.rs`: `Server::handle_request`
 - `debug_server/src/server/journaling.rs`: `journal`
-- `auxtools-cli/src/local.rs`: `probed`
 - `auxtools-cli/src/client.rs`: `Client::tell`
+- `auxtools-cli/src/cli.rs`: `World::wait`, `World::answered_until_now`

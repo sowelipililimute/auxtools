@@ -10,7 +10,7 @@ edition.workspace = true
 auxtools-cli = { path = "../../auxtools-cli" }
 auxtools-protocol = { path = "../../auxtools-protocol" }
 serde_json = "1"
-interprocess = "=2.4.7"
+interprocess = { workspace = true }
 
 [lints]
 workspace = true

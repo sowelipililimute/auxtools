@@ -18,6 +18,10 @@ pub trait AssembleEnv {
     fn get_instance(&mut self, _path: &str, _init: &[u32]) -> Option<u32> {
         None
     }
+
+    fn has_caller_and_callee(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -327,6 +331,175 @@ mod tests {
         assert_eq!(disassembled, nodes);
     }
 
+    #[test]
+    fn rejects_the_not_modifier_bit_outside_access_modifier_fields() {
+        use crate::access_modifiers;
+        use crate::disassembler::{disassemble, DisassembleError};
+
+        let marked_normal = 0x1000_0000 | 1337;
+        let (_, error) = disassemble(
+            &[crate::Opcode::GetVar.word(), marked_normal],
+            &mut ModifierRangeStringEnv,
+        );
+        assert_eq!(
+            error,
+            Some(DisassembleError::InvalidString {
+                offset: 1,
+                id: marked_normal,
+            })
+        );
+
+        let marked_in_range = 0x1000_0000 | access_modifiers::StaticVerb;
+        let (_, error) = disassemble(
+            &[
+                crate::Opcode::GetVar.word(),
+                access_modifiers::DynamicProc,
+                marked_in_range,
+            ],
+            &mut ModifierRangeStringEnv,
+        );
+        assert_eq!(
+            error,
+            Some(DisassembleError::InvalidString {
+                offset: 2,
+                id: marked_in_range,
+            })
+        );
+    }
+
+    struct ByondFieldRangeEnv {
+        has_caller_and_callee: bool,
+    }
+
+    impl AssembleEnv for ByondFieldRangeEnv {
+        fn get_string_index(&mut self, string: &[u8]) -> Option<u32> {
+            match string {
+                b"at_ptr_ref" => Some(crate::access_modifiers::PtrRef),
+                b"at_caller" => Some(crate::access_modifiers::Caller),
+                b"at_callee" => Some(crate::access_modifiers::Callee),
+                _ => None,
+            }
+        }
+
+        fn get_variable_name_index(&mut self, _name: &[u8]) -> Option<u32> {
+            None
+        }
+
+        fn get_proc_index(&mut self, _path: &str) -> Option<u32> {
+            None
+        }
+
+        fn get_type(&mut self, _path: &str) -> Option<(u8, u32)> {
+            None
+        }
+
+        fn has_caller_and_callee(&self) -> bool {
+            self.has_caller_and_callee
+        }
+    }
+
+    impl crate::disassembler::DisassembleEnv for ByondFieldRangeEnv {
+        fn get_string_data(&mut self, index: u32) -> Option<Vec<u8>> {
+            match index {
+                crate::access_modifiers::PtrRef => Some(b"at_ptr_ref".to_vec()),
+                crate::access_modifiers::Caller => Some(b"at_caller".to_vec()),
+                crate::access_modifiers::Callee => Some(b"at_callee".to_vec()),
+                _ => None,
+            }
+        }
+
+        fn get_variable_name(&mut self, _index: u32) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn get_proc_name(&mut self, _index: u32) -> Option<String> {
+            None
+        }
+
+        fn value_to_string_data(&mut self, _tag: u32, _data: u32) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn has_caller_and_callee(&self) -> bool {
+            self.has_caller_and_callee
+        }
+    }
+
+    #[test]
+    fn field_ids_0xfff0_and_0xfff1_depend_on_byond_version() {
+        use crate::access_modifiers;
+        use crate::disassembler::{disassemble, DisassembleError};
+        use crate::operands::Variable;
+
+        let field = |name: &str| {
+            Node::Instruction(
+                Instruction::GetVar(Variable::Field(DMString(name.as_bytes().to_vec()))),
+                (),
+            )
+        };
+        let nodes = [field("at_ptr_ref"), field("at_caller"), field("at_callee")];
+
+        let mut env_515 = ByondFieldRangeEnv {
+            has_caller_and_callee: false,
+        };
+        let bytecode_515 = assemble(&nodes, &mut env_515).unwrap();
+        assert_eq!(
+            bytecode_515,
+            vec![
+                crate::Opcode::GetVar.word(),
+                0x1000_0000 | access_modifiers::PtrRef,
+                crate::Opcode::GetVar.word(),
+                access_modifiers::Caller,
+                crate::Opcode::GetVar.word(),
+                access_modifiers::Callee,
+            ]
+        );
+        let (disassembled_515, error) = disassemble(&bytecode_515, &mut env_515);
+        assert_eq!(error, None);
+        assert_eq!(
+            disassembled_515
+                .into_iter()
+                .map(Node::strip_debug_data)
+                .collect::<Vec<_>>(),
+            nodes
+        );
+
+        let marked_caller = 0x1000_0000 | access_modifiers::Caller;
+        let (_, error) = disassemble(&[crate::Opcode::GetVar.word(), marked_caller], &mut env_515);
+        assert_eq!(
+            error,
+            Some(DisassembleError::InvalidString {
+                offset: 1,
+                id: marked_caller,
+            })
+        );
+
+        let mut env_516 = ByondFieldRangeEnv {
+            has_caller_and_callee: true,
+        };
+        let bytecode_516 = assemble(&nodes, &mut env_516).unwrap();
+        assert_eq!(
+            bytecode_516,
+            vec![
+                crate::Opcode::GetVar.word(),
+                0x1000_0000 | access_modifiers::PtrRef,
+                crate::Opcode::GetVar.word(),
+                0x1000_0000 | access_modifiers::Caller,
+                crate::Opcode::GetVar.word(),
+                0x1000_0000 | access_modifiers::Callee,
+            ]
+        );
+        let (disassembled_516, error) = disassemble(&bytecode_516, &mut env_516);
+        assert_eq!(error, None);
+        assert_eq!(
+            disassembled_516
+                .into_iter()
+                .map(Node::strip_debug_data)
+                .collect::<Vec<_>>(),
+            nodes
+        );
+    }
+
     struct OperandEnv;
 
     impl AssembleEnv for OperandEnv {
@@ -468,9 +641,106 @@ mod tests {
 
     #[test]
     fn iter_load_round_trips() {
-        let filter = crate::TypeFilter::MOB | crate::TypeFilter::OBJ;
-        let bytecode = [crate::Opcode::IterLoad.word(), 1, filter.bits()];
-        assert_round_trips(&bytecode);
+        use crate::{disassembler::DisassembleError, IteratorKind, TypeFilter};
+
+        let cases = [
+            (0x0, TypeFilter::empty()),
+            (0x1, TypeFilter::MOB),
+            (0x2, TypeFilter::OBJ),
+            (0x4, TypeFilter::TEXT),
+            (0x8, TypeFilter::NUM),
+            (0x10, TypeFilter::FILE),
+            (0x20, TypeFilter::TURF),
+            (0x40, TypeFilter::KEY),
+            (0x80, TypeFilter::NULL),
+            (0x100, TypeFilter::AREA),
+            (0x200, TypeFilter::ICON),
+            (0x400, TypeFilter::SOUND),
+            (0x800, TypeFilter::MESSAGE),
+            (0x1000, TypeFilter::ANYTHING),
+            (0x4000, TypeFilter::DATUM_INSTANCES),
+            (0x8000, TypeFilter::PASSWORD),
+            (0x10000, TypeFilter::COMMAND_TEXT),
+            (0x20000, TypeFilter::COLOR),
+            (0x3, TypeFilter::MOB | TypeFilter::OBJ),
+            (
+                0x123,
+                TypeFilter::MOB | TypeFilter::OBJ | TypeFilter::TURF | TypeFilter::AREA,
+            ),
+            (
+                0x9FFF,
+                TypeFilter::MOB
+                    | TypeFilter::OBJ
+                    | TypeFilter::TEXT
+                    | TypeFilter::NUM
+                    | TypeFilter::FILE
+                    | TypeFilter::TURF
+                    | TypeFilter::KEY
+                    | TypeFilter::NULL
+                    | TypeFilter::AREA
+                    | TypeFilter::ICON
+                    | TypeFilter::SOUND
+                    | TypeFilter::MESSAGE
+                    | TypeFilter::ANYTHING
+                    | TypeFilter::PASSWORD,
+            ),
+        ];
+        for (bits, expected) in cases {
+            assert_eq!(expected.bits(), bits);
+            let bytecode = [crate::Opcode::IterLoad.word(), 5, bits];
+            let nodes = assert_round_trips(&bytecode);
+            assert_eq!(
+                nodes,
+                [Node::Instruction(
+                    Instruction::IterLoad(IteratorKind::List, expected),
+                    ()
+                )]
+            );
+        }
+
+        let kinds = [
+            (5, IteratorKind::List),
+            (6, IteratorKind::Block),
+            (7, IteratorKind::View),
+            (8, IteratorKind::OView),
+            (13, IteratorKind::Range),
+            (14, IteratorKind::ORange),
+            (15, IteratorKind::Viewers),
+            (16, IteratorKind::OViewers),
+            (17, IteratorKind::Hearers),
+            (18, IteratorKind::OHearers),
+            (19, IteratorKind::BlockCoordinates),
+            (20, IteratorKind::KeyValue),
+            (0, IteratorKind::Unknown(0)),
+            (99, IteratorKind::Unknown(99)),
+        ];
+        for (word, expected) in kinds {
+            assert_eq!(IteratorKind::from_word(word), expected);
+            assert_eq!(expected.word(), word);
+            let bytecode = [crate::Opcode::IterLoad.word(), word, 0];
+            let nodes = assert_round_trips(&bytecode);
+            assert_eq!(
+                nodes,
+                [Node::Instruction(
+                    Instruction::IterLoad(expected, TypeFilter::empty()),
+                    ()
+                )]
+            );
+            assert_eq!(crate::format(&nodes), format!("IterLoad {} ()\n", word));
+        }
+
+        for unknown in [0x2000, 0x2003, 0x40000] {
+            let bytecode = [crate::Opcode::IterLoad.word(), 5, unknown];
+            let (nodes, err) = crate::disassembler::disassemble(&bytecode, &mut MissingEnv);
+            assert!(nodes.is_empty());
+            assert_eq!(
+                err,
+                Some(DisassembleError::UnknownTypeFilter {
+                    offset: 2,
+                    value: unknown,
+                })
+            );
+        }
     }
 
     #[test]

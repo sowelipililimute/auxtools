@@ -55,7 +55,18 @@ pub fn run() {
 	assert_ne!(second, first);
 	assert_eq!(text, text_of(&dir, "skin.dmf"));
 	ok("skin reload");
-	world.wait_output("'new.png' is new to the skin and needs a rebuild.");
+	world.wait_output("'new.png' is not in the built skin and requires a rebuild.");
+	let problems = world.problems_until("for the new skin image", |problems| !problems.is_empty());
+	let line = text_of(&dir, "skin.dmf").lines().position(|line| line.contains("'new.png'")).unwrap() + 1;
+	assert!(
+		problems.len() == 1
+			&& problems[0]["until"] == "rebuild"
+			&& problems[0]["line"] == line
+			&& problems[0]["file"].as_str().is_some_and(|file| file.ends_with("skin.dmf"))
+			&& problems[0]["message"].as_str().is_some_and(|said| said.contains("'new.png'")),
+		"{:?}",
+		problems
+	);
 	ok("new skin image warnings");
 
 	let reconnected = world.request("auxtoolsReconnect", json!({}));
@@ -65,7 +76,14 @@ pub fn run() {
 	world.drop_events("auxtoolsReload");
 	world.run("reboot");
 	world.wait_count("dap: world/New", 2);
-	world.reloaded("skin skin.dmf");
+	loop {
+		let restored = world.event("auxtoolsReload");
+		let body = &restored["body"];
+		if body["summary"] == "skin skin.dmf" && body["state"] == "refused" && body["problems"].as_array().is_some_and(|problems| problems.len() == 1)
+		{
+			break;
+		}
+	}
 	world.wait_output("Reconnected to the world");
 	let (_, text) = skin(&mut world);
 	assert_eq!(text, text_of(&dir, "skin.dmf"));

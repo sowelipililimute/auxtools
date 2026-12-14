@@ -17,7 +17,7 @@ use std::{
 
 use serde_json::json;
 use test_support::{
-	cli::{auxtools, launcher_command, listed_world, listed_worlds, ran, Background, Cli},
+	cli::{auxtools, launcher_command, listed_world, listed_worlds, Background, Cli},
 	dap::{self, test_args, Launcher},
 	paths::{self, library_path, ByondCommand},
 	process,
@@ -179,6 +179,9 @@ fn launch(server: &str, library: &Path) {
 	check::checks();
 	another_version();
 	no_debugger();
+	if cfg!(target_os = "linux") {
+		no_debugger_launched(server);
+	}
 
 	let mut launcher = Launcher::start();
 	launcher.initialize();
@@ -224,15 +227,22 @@ fn launch(server: &str, library: &Path) {
 
 	launcher.event("terminated");
 	launcher.event("exited");
+	let warned = launcher.output.matches("World output appears in the ").count();
 	if server == "dreamdaemon" || server == "dd" || cfg!(unix) {
 		assert!(
 			launcher.output.contains("launcher test: world/New"),
 			"the world's output wasn't passed on"
 		);
 		assert!(launcher.output.contains("launcher test: done"), "world did not complete the test");
+		assert_eq!(warned, 0, "the launcher said a host that passes output on doesn't:\n{}", launcher.output);
 		println!("ok: world output before exit");
 	} else {
-		println!("ok: world exit");
+		assert_eq!(
+			warned, 1,
+			"the launcher didn't say once that the host keeps world output:\n{}",
+			launcher.output
+		);
+		println!("ok: world exit and a warning that output isn't captured");
 	}
 
 	launcher.disconnect(json!({}));
@@ -339,6 +349,36 @@ fn command_line(pid: u64, code: &Path) {
 		"unexpected wait output: {}",
 		printed
 	);
+	let printed = cli.run(&["wait", "pause", "--break", "twin.dm:2"], 1);
+	assert_eq!(
+		printed.trim(),
+		"error: cannot set breakpoint at twin.dm:2: twin.dm matches multiple files in the world: one/twin.dm, two/twin.dm. Specify one of those \
+		 file names instead."
+	);
+	let printed = cli.run(&["wait", "pause", "--break", "one/twin.dm:2", "--timeout", "0.5"], 2);
+	assert!(printed.contains("error: timed out"), "unexpected wait output: {}", printed);
+	let dir = code.parent().unwrap();
+	let inner_shared = dir.join("inner").join("shared.dm");
+	for place in [
+		"shared.dm:2".to_owned(),
+		"inner/shared.dm:2".to_owned(),
+		format!("{}:2", inner_shared.display())
+	] {
+		let printed = cli.run(&["wait", "pause", "--break", &place], 1);
+		assert_eq!(
+			printed.trim(),
+			format!(
+				"error: cannot set breakpoint at {}: DreamMaker records shared.dm as the file name for multiple files ({}, {}). Rename one of the \
+				 files or change how it is included to resolve this.",
+				place,
+				dir.join("shared.dm").display(),
+				inner_shared.display()
+			)
+		);
+	}
+	let deep = format!("{}:2", dir.join("inner").join("deep.dm").display());
+	let printed = cli.run(&["wait", "pause", "--break", &deep, "--timeout", "0.5"], 2);
+	assert!(printed.contains("error: timed out"), "unexpected wait output: {}", printed);
 	println!("ok: CLI pause and wait timeouts");
 }
 
@@ -501,17 +541,11 @@ fn command_line_shape() {
 			"error: --no-hold and --hold-max cannot be used together."
 		),
 		(&["launch", "nothing.dmb", "--json"], "error: --json requires --detach."),
-		(
-			&["--pid", "1", "list"],
-			"error: --pid cannot be used with 'list': it does not select an existing world"
-		),
-		(
-			&["version", "--pid", "1"],
-			"error: --pid cannot be used with 'version': it does not select an existing world"
-		),
+		(&["--pid", "1", "list"], "error: --pid cannot be used with 'list'"),
+		(&["version", "--pid", "1"], "error: --pid cannot be used with 'version'"),
 		(
 			&["list", "--response-timeout", "1"],
-			"error: --response-timeout cannot be used with 'list': it does not select an existing world"
+			"error: --response-timeout cannot be used with 'list'"
 		),
 		(
 			&["--response-timeout", "1", "stop"],
@@ -607,7 +641,7 @@ fn another_version() {
 			auxtools: "99.0.0".to_owned(),
 			pid: std::process::id()
 		};
-		let _ = auxtools_protocol::write(&mut client, &hello);
+		let _ = auxtools_protocol::write_hello(&mut client, &hello);
 		let mut sent = vec![];
 		let _ = std::io::Read::read_to_end(&mut client, &mut sent);
 		SENT_TO_NEWER.fetch_add(sent.len(), Ordering::SeqCst);
@@ -687,7 +721,7 @@ struct StandIn {
 }
 
 impl StandIn {
-	fn listen(name: String, answer: fn(interprocess::local_socket::Stream)) -> Self {
+	fn listen(name: String, answer: impl Fn(interprocess::local_socket::Stream) + Send + Sync + 'static) -> Self {
 		use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions};
 		let listener = ListenerOptions::new()
 			.name(name.clone().to_ns_name::<GenericNamespaced>().unwrap())
@@ -695,11 +729,13 @@ impl StandIn {
 			.unwrap();
 		let done = Arc::new(AtomicBool::new(false));
 		let stop = done.clone();
+		let answer = Arc::new(answer);
 		let listening = std::thread::spawn(move || {
 			for client in listener.incoming().flatten() {
 				if stop.load(Ordering::SeqCst) {
 					return;
 				}
+				let answer = answer.clone();
 				std::thread::spawn(move || answer(client));
 			}
 		});
@@ -758,7 +794,7 @@ fn no_debugger() {
 	use auxtools_cli::local;
 	use auxtools_protocol::{Hello, Response, ServerMessage};
 
-	const WHY: &str = "could not find current_execution_context (unsupported BYOND build 516.1600, checked builds 1637 to 1688)";
+	const WHY: &str = "unsupported BYOND build 517.1600: auxtools supports BYOND 515 from 515.1637 and 516 from 516.1648";
 	let (_dir, dme) = attach_host_copy("no_debugger");
 	let mut plain = KilledOnDrop(
 		Command::new(paths::find_dreamdaemon())
@@ -771,18 +807,25 @@ fn no_debugger() {
 			.unwrap()
 	);
 	let pid = plain.id();
-	let stand_in = StandIn::listen(local::world_name(pid), |mut client| {
-		let _ = auxtools_protocol::write(&mut client, &Hello::new(env!("CARGO_PKG_VERSION")));
+	let (hung_up, launcher_left) = std::sync::mpsc::channel();
+	let stand_in = StandIn::listen(local::world_name(pid), move |mut client| {
+		let _ = auxtools_protocol::write_hello(&mut client, &Hello::new(env!("CARGO_PKG_VERSION")));
 		let _ = auxtools_protocol::write(&mut client, &ServerMessage::event(Response::Unavailable { reason: WHY.to_owned() }));
 		let _ = auxtools_protocol::write(&mut client, &ServerMessage::event(Response::Disconnect));
 		let _ = std::io::copy(&mut client, &mut std::io::sink());
+		let _ = hung_up.send(());
 	});
 
 	let mut launcher = Launcher::start();
 	launcher.initialize();
 	launcher.request("attach", json!({ "processId": pid }));
+	let told = launcher.event("auxtoolsUnavailable");
+	assert_eq!(told["body"], json!({ "reason": WHY, "detached": true }), "{}", told);
 	launcher.event("terminated");
-	std::thread::sleep(Duration::from_secs(1));
+	launcher_left
+		.recv_timeout(dap::TIMEOUT)
+		.expect("the launcher didn't close its connection to the world");
+	launcher.try_request("threads", json!({}));
 	launcher.has_event("output");
 	let said = format!("Debugger initialization failed for process {}: {}", pid, WHY);
 	assert!(
@@ -831,6 +874,40 @@ fn no_debugger() {
 		std::thread::sleep(Duration::from_millis(100));
 	}
 	println!("ok: stop without debugger");
+}
+
+fn no_debugger_launched(server: &str) {
+	use auxtools_cli::local;
+	use auxtools_protocol::{Hello, Response, ServerMessage};
+
+	const WHY: &str = "a stand-in for a debug library that could not start";
+	let (dir, dme) = attach_host_copy("no_debugger_launched");
+	let mut launcher = Launcher::start();
+	launcher.initialize();
+	launcher.request(
+		"launch",
+		json!({
+			"dme": dme,
+			"byondPath": paths::find_byond(),
+			"server": server,
+			"debugLibrary": dir.join("missing").join("libdebug_server.so"),
+			"args": test_args()
+		})
+	);
+	let pid = launcher.event("process")["body"]["systemProcessId"].as_u64().unwrap() as u32;
+	let stand_in = StandIn::listen(local::world_name(pid), |mut client| {
+		let _ = auxtools_protocol::write_hello(&mut client, &Hello::new(env!("CARGO_PKG_VERSION")));
+		let _ = auxtools_protocol::write(&mut client, &ServerMessage::event(Response::Unavailable { reason: WHY.to_owned() }));
+		let _ = auxtools_protocol::write(&mut client, &ServerMessage::event(Response::Disconnect));
+		let _ = std::io::copy(&mut client, &mut std::io::sink());
+	});
+	let told = launcher.event("auxtoolsUnavailable");
+	assert_eq!(told["body"], json!({ "reason": WHY, "detached": false }), "{}", told);
+	launcher.request("terminate", json!({}));
+	launcher.event("terminated");
+	launcher.disconnect(json!({}));
+	drop(stand_in);
+	println!("ok: initialization failure notice for a launched world");
 }
 
 fn command_line_more(pid: u64, dir: &Path) {
@@ -915,25 +992,37 @@ fn command_line_more(pid: u64, dir: &Path) {
 	println!("ok: CLI proc-body evaluation");
 	cli.run(&["continue"], 0);
 
-	let printed = while_failing(dir, || cli.run(&["wait", "pause", "--runtimes", "--timeout", "15"], 0));
+	let number: u64 = pid.parse().unwrap();
+	let (exit, printed) = failing_once(number, dir, &["wait", "pause", "--runtimes", "--timeout", "15"]);
 	assert!(
-		printed.starts_with(&format!("pid {}: paused on a runtime error: cannot read from list\n#0 /fail", pid)),
-		"wait --runtimes said {}",
+		exit == 0 && printed.starts_with(&format!("pid {}: paused on a runtime error: cannot read from list\n#0 /fail", pid)),
+		"wait --runtimes gave {}: {}",
+		exit,
 		printed
 	);
 	cli.run(&["continue"], 0);
 	println!("ok: CLI runtime wait");
 
-	let printed = while_failing(dir, || {
-		cli.run(&["wait", "pause", "--runtime-filter", "!cannot read", "--timeout", "1.5"], 2)
-	});
-	assert!(printed.contains("timed out"), "wait --runtime-filter said {}", printed);
-	let printed = while_failing(dir, || {
-		cli.run(&["wait", "pause", "--runtime-filter", "bounds, FROM LIST", "--timeout", "15"], 0)
-	});
+	let (exit, printed) = failing_once(number, dir, &["wait", "pause", "--runtime-filter", "!cannot read", "--timeout", "3"]);
 	assert!(
-		printed.starts_with(&format!("pid {}: paused on a runtime error: cannot read from list", pid)),
-		"wait --runtime-filter said {}",
+		exit == 2 && printed.contains("timed out"),
+		"wait --runtime-filter gave {}: {}",
+		exit,
+		printed
+	);
+	assert!(!dir.join("fail").exists(), "the world raised no runtime error during the wait");
+	let (exit, printed) = failing_once(number, dir, &[
+		"wait",
+		"pause",
+		"--runtime-filter",
+		"bounds, FROM LIST",
+		"--timeout",
+		"15"
+	]);
+	assert!(
+		exit == 0 && printed.starts_with(&format!("pid {}: paused on a runtime error: cannot read from list", pid)),
+		"wait --runtime-filter gave {}: {}",
+		exit,
 		printed
 	);
 	cli.run(&["continue"], 0);
@@ -1032,7 +1121,7 @@ fn command_line_more(pid: u64, dir: &Path) {
 		2
 	);
 	assert_eq!(
-		printed.matches("This message is shown once.").count(),
+		printed.matches("Hits where the condition fails are skipped.").count(),
 		1,
 		"unexpected wait --if output: {}",
 		printed
@@ -1188,7 +1277,7 @@ fn command_line_trace(pid: u64, code: &Path) {
 
 	let printed = cli.run(&["trace", "/proc/tick", "--if", "n.len > 0", "--for", "1"], 0);
 	assert_eq!(
-		printed.matches("This message is shown once.").count(),
+		printed.matches("Hits where the condition fails are skipped.").count(),
 		1,
 		"unexpected trace --if output: {}",
 		printed
@@ -1363,7 +1452,17 @@ struct Attached {
 }
 
 fn attach_and_reload(server: &str, library: &Path, checks: bool) -> Attached {
-	let (dir, dme) = attach_host_copy("attach");
+	let more = [
+		("one/twin.dm", "/proc/one_twin()\n\treturn 1\n"),
+		("two/twin.dm", "/proc/two_twin()\n\treturn 1\n"),
+		("shared.dm", "/proc/top_shared()\n\treturn 1\n"),
+		("inner/inner.dme", "#include \"shared.dm\"\n#include \"deep.dm\"\n"),
+		("inner/shared.dm", "/proc/inner_shared()\n\treturn 2\n"),
+		("inner/deep.dm", "/proc/inner_deep()\n\treturn 3\n"),
+		("other/inner/deep.dm", "/proc/other_deep()\n\treturn 4\n")
+	];
+	let included = ["one/twin.dm", "two/twin.dm", "shared.dm", "inner/inner.dme", "other/inner/deep.dm"];
+	let (dir, dme) = attach_host_copy_with("attach", &more, &included);
 	let code = dir.join("attach_host.dm");
 
 	let mut runner = Launcher::start();
@@ -1504,6 +1603,10 @@ impl Attached {
 }
 
 fn attach_host_copy(name: &str) -> (TempDir, PathBuf) {
+	attach_host_copy_with(name, &[], &[])
+}
+
+fn attach_host_copy_with(name: &str, more: &[(&str, &str)], included: &[&str]) -> (TempDir, PathBuf) {
 	let dir = TempDir::new(&format!("launcher_test_{}", name));
 	for left in [
 		"stop",
@@ -1528,6 +1631,15 @@ fn attach_host_copy(name: &str) -> (TempDir, PathBuf) {
 		std::fs::copy(host_file(file), dir.join(file)).unwrap();
 	}
 	let dme = dir.join("attach_host.dme");
+	for (file, text) in more {
+		let path = dir.join(file);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(path, text).unwrap();
+	}
+	for file in included {
+		let source = std::fs::read_to_string(&dme).unwrap();
+		std::fs::write(&dme, format!("{}#include \"{}\"\n", source, file.replace('/', "\\"))).unwrap();
+	}
 	paths::compile(&dme);
 	(dir, dme)
 }
@@ -1676,12 +1788,12 @@ fn launcher_exit(started: &mut Started, output: &Mutex<String>) -> i32 {
 	}
 }
 
-fn while_failing(dir: &Path, wait: impl FnOnce() -> String) -> String {
-	let failing = dir.join("failing");
-	std::fs::write(&failing, "yes").unwrap();
-	let printed = wait();
-	std::fs::remove_file(&failing).unwrap();
-	printed
+#[track_caller]
+fn failing_once(pid: u64, dir: &Path, wait: &[&str]) -> (i32, String) {
+	let mut waiting = Background::start(pid, wait);
+	waiting.error_with("catching runtime errors");
+	std::fs::write(dir.join("fail"), "yes").unwrap();
+	waiting.finish()
 }
 
 #[track_caller]
@@ -1765,7 +1877,7 @@ fn foreground(server: &str) {
 		let (got, printed) = launcher_command(&args.iter().map(String::as_str).collect::<Vec<_>>());
 		assert_eq!(got, 1, "launch of a world that isn't there gave {}: {}", got, printed);
 		assert!(
-			printed.contains("nothing.dmb does not exist. The launcher does not build the .dmb, so compile it first."),
+			printed.contains("nothing.dmb does not exist. Compile the .dmb first."),
 			"launch said {}",
 			printed
 		);
@@ -1842,11 +1954,13 @@ fn whole_run_coverage(server: &str) {
 	let (lcov, xml) = (dir.join("run.info"), dir.join("run.xml"));
 
 	let mut started = Started::default();
+	std::fs::write(dir.join("branch_phase_1"), "yes").unwrap();
 	let recorded = ["--no-hot-reload", "--lcov", lcov.to_str().unwrap(), "--cobertura", xml.to_str().unwrap()];
 	let output = launch_here_with(&dmb, server, &recorded, &mut started);
 	let read = || output.lock().unwrap().clone();
 	wait_for_text("launch", "attach test: 1", read);
 	started.pids.push(started_pid(&read()));
+	std::fs::write(dir.join("branch_phase_2"), "yes").unwrap();
 	std::fs::write(dir.join("reboot"), "yes").unwrap();
 	wait_for_text("launch", "Reconnected to the world", read);
 	let rounds = |printed: &str| printed.matches("attach test: 1").count();
@@ -1861,10 +1975,15 @@ fn whole_run_coverage(server: &str) {
 	let printed = read();
 	assert_eq!(exit, 0, "launch exited with {}:\n{}", exit, printed);
 	let written = std::fs::read_to_string(&lcov).unwrap_or_else(|e| panic!("{}: {}\n{}", lcov.display(), e, printed));
-	let hits = coverage::hits_in(&written, "attach_host.dm");
+	let lcov_data = coverage::lcov_file(&written, "attach_host.dm");
+	let hits = &lcov_data.lines;
 	let ran = hits.values().filter(|hits| **hits != 0).count();
 	assert!(
-		printed.contains(&format!("Coverage: {} of {} lines covered (", ran, hits.len())),
+		printed.contains(&format!("Coverage: {} of {} lines covered (", ran, hits.len()))
+			&& printed.contains(&format!(
+				", {} of {} branches covered (",
+				lcov_data.branches_hit, lcov_data.branches_found
+			)),
 		"launch said:\n{}",
 		printed
 	);
@@ -1880,12 +1999,91 @@ fn whole_run_coverage(server: &str) {
 		"unexpected hit counts over a run with a reboot: {:?}",
 		hits
 	);
-	let page = std::fs::read_to_string(&xml).unwrap();
+
+	let branch_at = |text: &str| {
+		let line_no = line(text);
+		lcov_data
+			.branches
+			.get(&line_no)
+			.unwrap_or_else(|| panic!("no branches recorded on line {} ({:?}):\n{}", line_no, text, written))
+	};
+	let sorted_hits = |blocks: &Vec<Vec<Option<u64>>>| -> Vec<Option<u64>> {
+		assert_eq!(blocks.len(), 1, "expected 1 decision block, got {:?}", blocks);
+		let mut values = blocks[0].clone();
+		values.sort();
+		values
+	};
+
+	assert_eq!(branch_at("\tif (both_flag)"), &vec![vec![Some(1), Some(1)]]);
+	assert_eq!(sorted_hits(branch_at("\tif (one_flag)")), vec![Some(0), Some(1)]);
+	assert_eq!(branch_at("\tif (never_flag)"), &vec![vec![None, None]]);
+	assert_eq!(branch_at("\tfor (var/range_i in 1 to 3)"), &vec![vec![Some(3), Some(1)]]);
+	assert_eq!(branch_at("\tfor (var/step_j in 1 to 5 step 2)"), &vec![vec![Some(3), Some(1)]]);
+	assert_eq!(sorted_hits(branch_at("\tfor (var/iter_x in list(10, 20))")), vec![Some(1), Some(2)]);
+
+	let and_blocks = branch_at("\tif (sc_a && sc_b)");
+	assert_eq!(and_blocks.len(), 2, "expected 2 blocks for &&: {:?}", and_blocks);
 	assert!(
-		page.contains(&format!(" lines-covered=\"{}\" lines-valid=\"{}\" ", ran, hits.len())),
-		"unexpected Cobertura report:\n{}",
+		and_blocks.iter().flatten().all(|count| count.is_some_and(|n| n > 0)),
+		"expected all && branches covered: {:?}",
+		and_blocks
+	);
+	let or_blocks = branch_at("\tif (sc_a || sc_b)");
+	assert_eq!(or_blocks.len(), 2, "expected 2 blocks for ||: {:?}", or_blocks);
+	assert!(
+		or_blocks.iter().flatten().all(|count| count.is_some_and(|n| n > 0)),
+		"expected all || branches covered: {:?}",
+		or_blocks
+	);
+
+	assert_eq!(sorted_hits(branch_at("\tswitch (sw_val)")), vec![Some(1), Some(1), Some(2)]);
+	assert_eq!(sorted_hits(branch_at("\tswitch (swr_val)")), vec![Some(1), Some(1), Some(1)]);
+	assert_eq!(branch_at("\tvar/ns_count = ns_target?.count"), &vec![vec![Some(1), Some(1)]]);
+	assert_eq!(branch_at("\tif (sleep_flag)"), &vec![vec![Some(1), Some(1)]]);
+	assert_eq!(branch_at("\tif (sleep_flag == 1)"), &vec![vec![Some(1), Some(1)]]);
+	assert_eq!(branch_at("\tif (reboot_phase == 1)"), &vec![vec![Some(1), Some(1)]]);
+
+	for pick_line in ["\tvar/pick_a = pick(prob(50); 1, pick_alt)", "\tvar/pick_b = pick(pick_weight; 1, 2)"] {
+		let blocks = branch_at(pick_line);
+		assert_eq!(blocks.len(), 1, "expected 1 block for {}: {:?}", pick_line, blocks);
+		assert_eq!(blocks[0].len(), 2, "expected 2 branches for {}: {:?}", pick_line, blocks);
+		let total: u64 = blocks[0].iter().map(|count| count.expect("evaluated pick")).sum();
+		assert_eq!(total, 4, "unexpected pick total on {}: {:?}", pick_line, blocks);
+	}
+
+	let page = std::fs::read_to_string(&xml).unwrap();
+	let summary = coverage::cobertura_summary(&page);
+	assert_eq!(
+		(summary.lines_covered, summary.lines_valid),
+		(ran, hits.len()),
+		"unexpected Cobertura line totals:\n{}",
 		page
 	);
+	assert_eq!(
+		(summary.branches_covered, summary.branches_valid),
+		(lcov_data.branches_hit, lcov_data.branches_found),
+		"LCOV and Cobertura branch totals disagree:\n{}\n{}",
+		written,
+		page
+	);
+	assert!(summary.branches_valid > 0, "expected branches in Cobertura report:\n{}", page);
+	assert_eq!(
+		coverage::cobertura_line_branch(&page, "attach_host.dm", line("\tif (sc_a && sc_b)")),
+		Some((4, 4))
+	);
+	assert_eq!(
+		coverage::cobertura_line_branch(&page, "attach_host.dm", line("\tif (one_flag)")),
+		Some((1, 2))
+	);
+	assert_eq!(
+		coverage::cobertura_line_branch(&page, "attach_host.dm", line("\tif (never_flag)")),
+		Some((0, 2))
+	);
+	assert_eq!(
+		coverage::cobertura_line_branch(&page, "attach_host.dm", line("\tswitch (sw_val)")),
+		Some((3, 3))
+	);
+	assert_eq!(coverage::cobertura_line_branch(&page, "attach_host.dm", line("\treturn n")), None);
 	drop(started);
 	println!("ok: coverage of a whole run across a reboot");
 
@@ -2034,7 +2232,7 @@ fn detached(server: &str) {
 			std::thread::spawn({
 				let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
 				move || {
-					let ran = ran(auxtools(&args).env("AUXTOOLS_TEST_PATIENCE", "1000"), None);
+					let ran = test_support::cli::ran(auxtools(&args).env("AUXTOOLS_TEST_PATIENCE", "1000"), None);
 					(ran.code, ran.printed())
 				}
 			})
@@ -2065,8 +2263,7 @@ fn detached(server: &str) {
 				(
 					2,
 					format!(
-						"error: timed out after {} waiting for the world to respond (it may be busy or hung). Pass --response-timeout to wait \
-						 longer.\n",
+						"error: timed out after {} waiting for the world to respond. Pass --response-timeout to wait longer.\n",
 						seconds
 					)
 					.as_str()
@@ -2256,13 +2453,9 @@ fn stops(server: &str) {
 	std::fs::write(dir.join("refuse_del"), "yes").unwrap();
 	let pid_text = pid.to_string();
 	let cli = Cli::new(&pid_text);
-	let printed = cli.run(&["eval", "DOUBLE_IT(1)"], 1);
-	assert!(
-		printed.starts_with("error: proc not found: /proc/DOUBLE_IT. If it is a #define, evaluation can use it only after"),
-		"unexpected eval output: {}",
-		printed
-	);
-	println!("ok: missing source-macro diagnostic");
+	let printed = cli.run(&["eval", "DOUBLE_IT(1)"], 0);
+	assert_eq!(printed.trim(), "2", "unexpected eval output: {}", printed);
+	println!("ok: project macros with --no-hot-reload");
 	std::fs::remove_file(dir.join("refuse_del")).unwrap();
 	std::fs::write(dir.join("fail_del"), "yes").unwrap();
 	let printed = cli.run(&["stop", "--timeout", "10"], 1);
@@ -2358,56 +2551,96 @@ fn without_debug_info(server: &str) {
 }
 
 fn unread_statics(server: &str) {
-	let (dir, dme) = attach_host_copy("statics");
-	let code = dir.join("attach_host.dm");
-	let mut source = std::fs::read_to_string(&code).unwrap();
-	source.push_str(
-		"\nvar/inits = 0\n\n/proc/count_init(x)\n\tinits++\n\treturn x\n\n/proc/unread_static()\n\tvar/static/kept = count_init(1)\n\treturn \
-		 1\n\n// __PROC__ needs BYOND 515.1644.\n#if DM_VERSION > 515 || DM_BUILD >= 1644\n#define STATIC_NAME __PROC__\n#else\n#define STATIC_NAME \
-		 2\n#endif\n\n/proc/unread_static_proc()\n\tvar/static/named = count_init(STATIC_NAME)\n\treturn 1\n"
-	);
-	std::fs::write(&code, &source).unwrap();
-	paths::compile(&dme);
-	let dmb = dme.with_extension("dmb");
-
-	let mut started = Started::default();
-	let args = launch_args(&dmb, server, &["--detach", "--json"]);
-	let (got, printed) = launcher_command(&args.iter().map(String::as_str).collect::<Vec<_>>());
-	assert_eq!(got, 0, "unexpected launch --detach output: {}", printed);
-	let launched: serde_json::Value = serde_json::from_str(printed.lines().next().unwrap_or_default())
-		.unwrap_or_else(|_| panic!("unexpected launch --detach --json output: {}", printed));
-	let pid = launched["pid"].as_u64().unwrap();
-	started.pids.extend([pid, launched["launcher"].as_u64().unwrap()]);
-	let pid_text = pid.to_string();
-	let cli = Cli::new(&pid_text);
-	assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "2");
-
-	for (n, edited) in ["1 + 1", "3"].iter().enumerate() {
-		let before = if n == 0 { "1".to_owned() } else { "1 + 1".to_owned() };
-		source = source.replace(
-			&format!("count_init(1)\n\treturn {}\n", before),
-			&format!("count_init(1)\n\treturn {}\n", edited)
+	for debug_info in [true, false] {
+		let tag = if debug_info { "statics" } else { "statics_nodebug" };
+		let (dir, dme) = attach_host_copy(tag);
+		if !debug_info {
+			let dme_text = std::fs::read_to_string(&dme).unwrap().replace("#define DEBUG\n", "");
+			std::fs::write(&dme, dme_text).unwrap();
+		}
+		let code = dir.join("attach_host.dm");
+		let mut source = std::fs::read_to_string(&code).unwrap();
+		source.push_str(
+			"\n#define UNREAD_PAIR if (which == 1) { var/static/pair = count_init(10); } if (which == 2) { var/static/pair = count_init(20); \
+			 }\n\nvar/inits = 0\n\n/proc/count_init(x)\n\tinits++\n\treturn isnum(x) ? x + inits : x\n\n/proc/unread_static()\n\tvar/static/kept = \
+			 count_init(1)\n\treturn 1\n\n/proc/unread_macro(which)\n\tUNREAD_PAIR\n\treturn 0\n\n/proc/unread_ident_a()\n\tvar/static/same = \
+			 count_init(100)\n\treturn 0\n\n/proc/unread_ident_b()\n\tvar/static/same = count_init(100)\n\treturn 0\n\n// __PROC__ needs BYOND \
+			 515.1644.\n#if DM_VERSION > 515 || DM_BUILD >= 1644\n#define STATIC_NAME __PROC__\n#else\n#define STATIC_NAME \
+			 2\n#endif\n\n/proc/unread_static_proc()\n\tvar/static/named = count_init(STATIC_NAME)\n\treturn 1\n"
 		);
-		source = source.replace(
-			&format!("count_init(STATIC_NAME)\n\treturn {}\n", before),
-			&format!("count_init(STATIC_NAME)\n\treturn {}\n", edited)
-		);
+		std::fs::write(&code, &source).unwrap();
+		paths::compile(&dme);
+		let dmb = dme.with_extension("dmb");
+
+		let mut started = Started::default();
+		let args = launch_args(&dmb, server, &["--detach", "--json"]);
+		let (got, printed) = launcher_command(&args.iter().map(String::as_str).collect::<Vec<_>>());
+		assert_eq!(got, 0, "unexpected launch --detach output: {}", printed);
+		let launched: serde_json::Value = serde_json::from_str(printed.lines().next().unwrap_or_default())
+			.unwrap_or_else(|_| panic!("unexpected launch --detach --json output: {}", printed));
+		let pid = launched["pid"].as_u64().unwrap();
+		started.pids.extend([pid, launched["launcher"].as_u64().unwrap()]);
+		let pid_text = pid.to_string();
+		let cli = Cli::new(&pid_text);
+		assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "6");
+
+		for (n, edited) in ["1 + 1", "3"].iter().enumerate() {
+			let before = if n == 0 { "1".to_owned() } else { "1 + 1".to_owned() };
+			source = source.replace(
+				&format!("count_init(1)\n\treturn {}\n", before),
+				&format!("count_init(1)\n\treturn {}\n", edited)
+			);
+			source = source.replace(
+				&format!("count_init(STATIC_NAME)\n\treturn {}\n", before),
+				&format!("count_init(STATIC_NAME)\n\treturn {}\n", edited)
+			);
+			let since = journal::newest(pid).to_string();
+			std::fs::write(&code, &source).unwrap();
+			let printed = cli.run(&["wait", "reload", "--since", &since, "--timeout", "15"], 0);
+			assert!(printed.contains("hot reload applied"), "the reload said {}", printed);
+			assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "6", "an initializer ran again");
+		}
+		assert_eq!(cli.run(&["eval", "unread_static() + unread_static_proc()"], 0).trim(), "6");
+
+		source = source
+			.replace("count_init(1)\n\treturn 3\n", "count_init(1)\n\treturn kept + 10\n")
+			.replace(
+				"/proc/unread_macro(which)\n\tUNREAD_PAIR\n\treturn 0\n",
+				"/proc/unread_macro(which)\n\tif (which == 1)\n\t\tvar/static/pair = count_init(10)\n\t\treturn pair\n\tif (which == \
+				 2)\n\t\tvar/static/pair = count_init(20)\n\t\treturn pair\n\treturn 0\n"
+			)
+			.replace(
+				"/proc/unread_ident_a()\n\tvar/static/same = count_init(100)\n\treturn 0\n",
+				"/proc/unread_ident_a()\n\tvar/static/same = count_init(100)\n\treturn same\n"
+			)
+			.replace(
+				"/proc/unread_ident_b()\n\tvar/static/same = count_init(100)\n\treturn 0\n",
+				"/proc/unread_ident_b()\n\tvar/static/same = count_init(100)\n\treturn same\n"
+			);
 		let since = journal::newest(pid).to_string();
 		std::fs::write(&code, &source).unwrap();
 		let printed = cli.run(&["wait", "reload", "--since", &since, "--timeout", "15"], 0);
 		assert!(printed.contains("hot reload applied"), "the reload said {}", printed);
-		assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "2", "an initializer ran again");
-	}
-	assert_eq!(cli.run(&["eval", "unread_static() + unread_static_proc()"], 0).trim(), "6");
+		assert_eq!(cli.run(&["eval", "unread_static()"], 0).trim(), "12");
+		assert_eq!(cli.run(&["eval", "\"[unread_macro(1)] [unread_macro(2)]\""], 0).trim(), "\"12 23\"");
+		assert_eq!(cli.run(&["eval", "\"[unread_ident_a()] [unread_ident_b()]\""], 0).trim(), "\"104 105\"");
+		assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "6", "an initializer ran again");
 
-	source = source.replace("count_init(1)\n\treturn 3\n", "count_init(1)\n\treturn kept + 10\n");
-	let since = journal::newest(pid).to_string();
-	std::fs::write(&code, &source).unwrap();
-	let printed = cli.run(&["wait", "reload", "--since", &since, "--timeout", "15"], 0);
-	assert!(printed.contains("hot reload applied"), "the reload said {}", printed);
-	assert_eq!(cli.run(&["eval", "unread_static()"], 0).trim(), "11");
-	assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "2", "an initializer ran again");
-	cli.run(&["stop", "--timeout", "10", "--kill"], 0);
-	drop(started);
-	println!("ok: reloads keep static locals the code doesn't read");
+		cli.run(&["reboot", "--timeout", "15"], 0);
+		assert_eq!(cli.run(&["eval", "unread_static()"], 0).trim(), "12");
+		assert_eq!(cli.run(&["eval", "\"[unread_macro(1)] [unread_macro(2)]\""], 0).trim(), "\"12 23\"");
+		assert_eq!(cli.run(&["eval", "\"[unread_ident_a()] [unread_ident_b()]\""], 0).trim(), "\"104 105\"");
+		assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "6", "an initializer ran again after reboot");
+
+		paths::compile(&dme);
+		cli.run(&["reboot", "--timeout", "15"], 0);
+		assert_eq!(cli.run(&["eval", "unread_static()"], 0).trim(), "12");
+		assert_eq!(cli.run(&["eval", "\"[unread_macro(1)] [unread_macro(2)]\""], 0).trim(), "\"12 23\"");
+		assert_eq!(cli.run(&["eval", "\"[unread_ident_a()] [unread_ident_b()]\""], 0).trim(), "\"104 105\"");
+		assert_eq!(cli.run(&["eval", "inits"], 0).trim(), "6", "an initializer ran again after rebuild");
+
+		cli.run(&["stop", "--timeout", "10", "--kill"], 0);
+		drop(started);
+	}
+	println!("ok: reloads keep static locals the code doesn't read (with and without debug info, across reboot and rebuild)");
 }

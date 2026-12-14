@@ -455,7 +455,7 @@ impl Repl {
 		match what {
 			What::Line { file, line } => {
 				let world = self.world()?;
-				let named = world.name_in_world(file)?;
+				let named = world.name_in_world(file, &format!("{}:{}", file, line))?;
 				let found = world.locate(&named, *line)?;
 				if found.is_empty() {
 					let Failure(_, why) = world.nowhere(file, &named, *line)?;
@@ -474,7 +474,10 @@ impl Repl {
 					.map_err(|Failure(code, why)| Failure(code, format!("{}: {}", proc_name(proc), why)))?;
 				if !*all || info.definitions <= 1 {
 					return Ok((
-						vec![InstructionRef { proc: info.proc, offset: 0 }],
+						vec![InstructionRef {
+							proc: info.proc,
+							offset_words: 0
+						}],
 						(info.definitions > 1 && *all).then_some(info.definitions)
 					));
 				}
@@ -484,7 +487,7 @@ impl Repl {
 							path: info.proc.path.clone(),
 							override_id
 						},
-						offset: 0
+						offset_words: 0
 					})
 					.collect();
 				Ok((found, Some(info.definitions)))

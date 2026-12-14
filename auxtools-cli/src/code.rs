@@ -7,8 +7,8 @@ use std::{
 	time::{Duration, Instant, SystemTime}
 };
 
-use auxtools_cli::reload::{self, merge, refuse_hidden, refuse_other_maps};
-use auxtools_protocol::{HotReloadRequest, HotReloadResource, Macro, ReloadedResource, ScriptRequest, SkinRequest};
+use auxtools_cli::reload::{self, merge, refuse_hidden, refuse_other_maps, refuse_other_scripts};
+use auxtools_protocol::{BuiltStatics, HotReloadRequest, HotReloadResource, Macro, ReloadedResource, ScriptRequest, SkinRequest, SourceGlobals};
 use dmasm::{
 	diagnostic::{Diagnostic, Id},
 	reload::{diff, Changes, ParseOptions, Refusal, Snapshot, Until}
@@ -22,6 +22,8 @@ const INTERVAL_VAR: &str = "AUXTOOLS_WATCH_INTERVAL";
 const LOOKING_SHARE: u32 = 5;
 const STAMP_LAG: Duration = Duration::from_millis(50);
 const MOST_ALONE: usize = 8;
+const SCRIPT_EDITED: &str = "edits to .dms scripts cannot be reloaded";
+const NEW_SKIN_IMAGE: &str = "not in the built skin";
 
 fn interval(usual: Duration) -> Duration {
 	static GIVEN: OnceLock<Option<Duration>> = OnceLock::new();
@@ -42,7 +44,8 @@ pub type Texts = HashMap<PathBuf, Option<Vec<String>>>;
 struct Read<'a> {
 	defines: Option<Vec<(String, Option<String>)>>,
 	texts: Option<Texts>,
-	source: Option<&'a Snapshot>
+	source: Option<&'a Snapshot>,
+	globals: SourceGlobals
 }
 
 pub enum Event {
@@ -75,6 +78,9 @@ pub enum Event {
 		macros: Option<Vec<Macro>>
 	},
 	Macros(Vec<Macro>),
+	MacrosFailed,
+	SourceGlobals(SourceGlobals),
+	BuiltStatics(BuiltStatics),
 	Skin {
 		request: SkinRequest,
 		file: PathBuf,
@@ -123,10 +129,12 @@ pub fn start(mut options: Options, out: Arc<Output>, inputs: mpsc::Sender<Input>
 				parsed_since_trim: Cell::new(false),
 				parse_started: Cell::new(SystemTime::UNIX_EPOCH),
 				given_macros: RefCell::new(None),
+				running_globals: RefCell::new(SourceGlobals::default()),
 				resource_dirs: RefCell::new(vec![]),
 				reloaded_resources: RefCell::new(vec![]),
 				named_resources: RefCell::new(vec![]),
 				refusals: RefCell::new(vec![]),
+				standing: RefCell::new(vec![]),
 				reported: RefCell::new(vec![])
 			};
 			code.run();
@@ -153,15 +161,18 @@ struct Code {
 	parsed_since_trim: Cell<bool>,
 	parse_started: Cell<SystemTime>,
 	given_macros: RefCell<Option<Vec<Macro>>>,
+	running_globals: RefCell<SourceGlobals>,
 	resource_dirs: RefCell<Vec<String>>,
 	reloaded_resources: RefCell<Vec<ReloadedResource>>,
 	named_resources: RefCell<Vec<String>>,
 	refusals: RefCell<Vec<Refusal>>,
+	standing: RefCell<Vec<Refusal>>,
 	reported: RefCell<Vec<Refusal>>
 }
 
 struct Watching {
 	built: Snapshot,
+	built_statics: BuiltStatics,
 	edited_since_built: HashSet<PathBuf>,
 	edited_since_applied: HashSet<PathBuf>,
 	dmb_modified: Option<SystemTime>,
@@ -170,6 +181,7 @@ struct Watching {
 	files: Watched,
 	skin: Skin,
 	script: Script,
+	scripts: Scripts,
 	resources: Resources,
 	built_resources: Resources
 }
@@ -231,6 +243,10 @@ impl Code {
 				return;
 			}
 		};
+		let built_statics = reload::built_statics(&built);
+		if !self.give_globals(&built, &built_statics) || !self.give_macros(Some(&built)) {
+			return;
+		}
 		if !self.send(Event::Changed(None)) || !self.send(Event::Ready) || !self.options.hot_reload {
 			return;
 		}
@@ -248,21 +264,20 @@ impl Code {
 			files: Watched::new(&self.root, &watched, self.parse_started.get()),
 			skin: Skin::built(&self.root, built.skin()),
 			script,
+			scripts: Scripts::built(&self.root, built.scripts()),
 			dmb_modified,
 			edited_since_built: HashSet::new(),
 			edited_since_applied: HashSet::new(),
 			applied: None,
 			applied_as: None,
 			built,
+			built_statics,
 			built_resources: Resources {
 				files: resources.files.clone(),
 				dirs: resources.dirs.clone()
 			},
 			resources
 		};
-		if !self.give_macros(Some(&watching.built)) {
-			return;
-		}
 		self.out.console("Hot reload active");
 		if !self.send(Event::Watching) {
 			return;
@@ -289,7 +304,7 @@ impl Code {
 				}
 			}
 			while self.reconnected.take() {
-				if !self.catch_up(watching) {
+				if !self.catch_up(watching) || !self.stand(watching) {
 					return;
 				}
 			}
@@ -324,6 +339,7 @@ impl Code {
 			return false;
 		}
 		watching.skin.take_edit(&mut changed);
+		changed.retain(|file| !is_script(file));
 		let resource_files: Vec<PathBuf> = changed.iter().filter(|f| watching.resources.files.contains_key(*f)).cloned().collect();
 		if !resource_files.is_empty() {
 			changed.retain(|f| !watching.resources.files.contains_key(f));
@@ -334,7 +350,7 @@ impl Code {
 		if !changed.is_empty() && !self.reload_code(watching, changed) {
 			return false;
 		}
-		self.reload_skin(watching, false) && self.reload_script(watching, false) && self.send(Event::Looked)
+		self.reload_skin(watching, false) && self.reload_script(watching, false) && self.stand(watching) && self.send(Event::Looked)
 	}
 
 	fn reload_code(&self, watching: &mut Watching, changed: HashSet<PathBuf>) -> AdapterConnected {
@@ -343,7 +359,7 @@ impl Code {
 		let read = self.read_texts(&changed);
 		let selected = self.selected_defines();
 		let other_defines = selected != *self.running_defines.borrow();
-		let held = !self.outstanding().is_empty();
+		let held = !self.refusals.borrow().is_empty() || self.defines_refusal().is_some();
 		watching.applied_as = None;
 		if !held && !other_defines && (1..=MOST_ALONE).contains(&changed.len()) {
 			let current = match watching.applied.as_mut() {
@@ -358,7 +374,8 @@ impl Code {
 				let read = Read {
 					defines: None,
 					texts: Some(texts),
-					source: None
+					source: None,
+					globals: current.with_kept(&reload, reload::source_globals)
 				};
 				return match self.reload(&reload.changes, current, vec![], false, true, read) {
 					None => false,
@@ -391,6 +408,7 @@ impl Code {
 		let mut changes = diff(current, &new, (!other_defines).then_some(&changed));
 		refuse_hidden(current, &new, &mut changes);
 		refuse_other_maps(&watching.built, &new, &mut changes);
+		refuse_other_scripts(&watching.built, &new, &mut changes);
 		changes.settings_as_built(&watching.built, &new);
 		watching.edited_since_built.extend(changed.iter().cloned());
 
@@ -408,7 +426,8 @@ impl Code {
 			Read {
 				defines: read_with,
 				texts: Some(texts),
-				source: Some(&new)
+				source: Some(&new),
+				globals: reload::source_globals(&new)
 			}
 		) {
 			None => false,
@@ -448,11 +467,7 @@ impl Code {
 	fn catch_up(&self, watching: &mut Watching) -> AdapterConnected {
 		let dmb_modified = self.dmb_modified();
 		if dmb_modified != watching.dmb_modified {
-			if !self.ready() {
-				return false;
-			}
 			self.log("using the rebuilt .dmb");
-			watching.dmb_modified = dmb_modified;
 			if let Some(defines) = self.wanted_defines.take() {
 				self.parse_options.borrow_mut().defines = defines;
 			}
@@ -473,13 +488,17 @@ impl Code {
 					}
 					watching.skin = Skin::built(&self.root, built.skin());
 					watching.script = Script::built(built.client_script());
+					watching.scripts = Scripts::built(&self.root, built.scripts());
 					watching.built_resources = Resources {
 						files: resources.files.clone(),
 						dirs: resources.dirs.clone()
 					};
 					watching.resources = resources;
+					watching.built_statics = reload::built_statics(&built);
 					watching.built = built;
-					if !self.rebuilt() {
+					watching.dmb_modified = dmb_modified;
+					self.refresh_standing(watching);
+					if !self.rebuilt() || !self.give_globals(&watching.built, &watching.built_statics) {
 						return false;
 					}
 				}
@@ -489,7 +508,7 @@ impl Code {
 			watching.applied_as = None;
 			watching.edited_since_built.clear();
 			watching.edited_since_applied.clear();
-			return self.send(Event::Changed(None)) && self.give_macros(read.then_some(&watching.built));
+			return self.send(Event::Changed(None)) && self.give_macros(read.then_some(&watching.built)) && self.ready();
 		}
 
 		let applied = watching.applied.take();
@@ -499,6 +518,9 @@ impl Code {
 		let selected = self.selected_defines();
 		let other_defines = selected != *self.running_defines.borrow();
 		watching.built.clear_patches();
+		if !self.give_globals(&watching.built, &watching.built_statics) {
+			return false;
+		}
 		watching.skin.rebooted();
 		if !self.reload_skin(watching, true) {
 			return false;
@@ -518,17 +540,24 @@ impl Code {
 			return self.restore_resources(watching, &resource_files) && self.ready();
 		}
 
-		let looked_at = watching.files.unchanged(&self.root);
+		let mut unseen = watching.files.unseen(&self.root);
+		watching.skin.take_edit(&mut unseen);
+		unseen.retain(|file| !is_script(file) && !watching.resources.files.contains_key(file));
+		let looked_at = unseen.is_empty();
+		watching.edited_since_built.extend(unseen.iter().cloned());
+		watching.edited_since_applied.extend(unseen);
 		let read = self.read_texts(&watching.edited_since_built);
 		if looked_at && !other_defines && watching.edited_since_built.len() <= MOST_ALONE {
 			let mut files: Vec<&Path> = watching.edited_since_built.iter().map(PathBuf::as_path).collect();
 			files.sort();
 			if let Ok(reload) = watching.built.reload_files(&self.root, &files) {
 				let texts = Some(self.still_read(read));
+				let globals = watching.built.with_kept(&reload, reload::source_globals);
 				let Some(applied) = self.reload(&reload.changes, &watching.built, vec![], true, true, Read {
 					defines: None,
 					texts,
-					source: Some(&watching.built)
+					source: Some(&watching.built),
+					globals
 				}) else {
 					return false;
 				};
@@ -560,12 +589,14 @@ impl Code {
 		let mut changes = diff(&watching.built, &current, (!other_defines).then_some(&watching.edited_since_built));
 		refuse_hidden(&watching.built, &current, &mut changes);
 		refuse_other_maps(&watching.built, &current, &mut changes);
+		refuse_other_scripts(&watching.built, &current, &mut changes);
 		let read_with = other_defines.then(|| selected.clone());
 		let texts = Some(self.still_read(read));
 		let read = Read {
 			defines: read_with,
 			texts,
-			source: Some(&current)
+			source: Some(&current),
+			globals: reload::source_globals(&current)
 		};
 		let Some(applied) = self.reload(&changes, &watching.built, vec![], true, true, read) else {
 			return false;
@@ -617,8 +648,7 @@ impl Code {
 			if !sharing.is_empty() {
 				let sharing: Vec<String> = sharing.iter().map(|other| other.display().to_string()).collect();
 				self.log(format!(
-					"{} has the same contents as {} and shares its resource ID, so appearances using that ID will not update. Rebuild to separate \
-					 them.",
+					"{} has the same contents as {}, so appearances using it will not update. Rebuild to separate them.",
 					path.display(),
 					sharing.join(", ")
 				));
@@ -632,7 +662,8 @@ impl Code {
 		let read = Read {
 			defines: None,
 			texts: Some(Texts::new()),
-			source: None
+			source: None,
+			globals: self.running_globals.borrow().clone()
 		};
 		match self.reload(&changes, current, resources, false, false, read) {
 			None => false,
@@ -676,25 +707,8 @@ impl Code {
 	}
 
 	fn warn_of_later_edits(&self, files: &[PathBuf], resources: &Resources, built: Option<SystemTime>) -> AdapterConnected {
-		let mut later: Vec<String> = resources
-			.edited_since_built(&self.root)
-			.into_iter()
-			.map(|(path, _)| path.display().to_string())
-			.collect();
-		if let Some(built) = built {
-			later.extend(
-				files
-					.iter()
-					.filter(|file| modified_time(&self.root, file).is_some_and(|time| time > built))
-					.map(|file| file.display().to_string())
-			);
-		}
-		if later.is_empty() {
-			return true;
-		}
-		later.sort();
-		later.dedup();
-		self.send(Event::Outdated(later))
+		let later = later_edits(&self.root, files, resources, built);
+		later.is_empty() || self.send(Event::Outdated(later))
 	}
 
 	fn ready(&self) -> AdapterConnected {
@@ -725,7 +739,7 @@ impl Code {
 					Ok(macros) => macros,
 					Err(e) => {
 						self.log(format!("source macros unavailable for evaluation: {}", e));
-						return true;
+						return self.send(Event::MacrosFailed);
 					}
 				}
 			}
@@ -735,6 +749,12 @@ impl Code {
 		}
 		*self.given_macros.borrow_mut() = Some(macros.clone());
 		self.send(Event::Macros(macros))
+	}
+
+	fn give_globals(&self, source: &Snapshot, statics: &BuiltStatics) -> AdapterConnected {
+		let globals = reload::source_globals(source);
+		*self.running_globals.borrow_mut() = globals.clone();
+		self.send(Event::BuiltStatics(statics.clone())) && self.send(Event::SourceGlobals(globals))
 	}
 
 	fn not_reloaded(&self, error: String, built: Vec<PathBuf>) -> AdapterConnected {
@@ -759,7 +779,8 @@ impl Code {
 		let Read {
 			defines: read_with,
 			texts,
-			source
+			source,
+			globals
 		} = read;
 		let applies_now = |deferred: &&Refusal| restarted && deferred.until == Until::Reboot;
 		let changes_nothing = changes.refused.is_empty()
@@ -799,7 +820,13 @@ impl Code {
 			};
 			return (self.send(event) && self.refused_by(refused, whole)).then_some(false);
 		}
-		let mut request = reload::request(changes, before, restarted);
+		let mut request = reload::request(
+			changes,
+			before,
+			self.running_globals.borrow().shadowing_procs.clone(),
+			globals.clone(),
+			restarted
+		);
 		*self.named_resources.borrow_mut() = reload::resource_names(&request);
 		let files: Vec<String> = resources.iter().map(|r| r.path.clone()).collect();
 		request.resources = resources;
@@ -817,6 +844,12 @@ impl Code {
 			self.log("no changes to the running code");
 			if let Some(defines) = read_with {
 				*self.running_defines.borrow_mut() = defines;
+			}
+			if globals != *self.running_globals.borrow() {
+				*self.running_globals.borrow_mut() = globals.clone();
+				if !self.send(Event::SourceGlobals(globals)) {
+					return None;
+				}
 			}
 			let macros = self.changed_macros(source);
 			let sent = self.send(Event::NothingChanged {
@@ -851,6 +884,7 @@ impl Code {
 			}
 		};
 		if applied {
+			*self.running_globals.borrow_mut() = globals;
 			if macros.is_some() {
 				*self.given_macros.borrow_mut() = macros;
 			}
@@ -891,8 +925,42 @@ impl Code {
 
 	fn outstanding(&self) -> Vec<Refusal> {
 		let mut outstanding = self.refusals.borrow().clone();
+		outstanding.extend(self.standing.borrow().iter().cloned());
 		outstanding.extend(self.defines_refusal());
 		outstanding
+	}
+
+	fn stand(&self, watching: &Watching) -> AdapterConnected {
+		self.refresh_standing(watching);
+		self.report()
+	}
+
+	fn refresh_standing(&self, watching: &Watching) {
+		let root = |file: &Path| self.root.join(file).display().to_string();
+		let mut standing = vec![];
+		for script in watching.scripts.edited(&self.root) {
+			standing.push(Refusal {
+				file: Some(root(script)),
+				..Refusal::new(Id::ScriptEdited, "", SCRIPT_EDITED).named(script.display().to_string())
+			});
+		}
+		for (skin, image, line) in watching.skin.added_images() {
+			standing.push(Refusal {
+				file: Some(root(skin)),
+				line: Some(line),
+				..Refusal::new(Id::SkinImagesAdded, "", NEW_SKIN_IMAGE).named(format!("'{}'", image))
+			});
+		}
+		if let Some(why) = watching.script.refusal() {
+			standing.push(Refusal::new(Id::ClientScriptNotReloadable, "", why));
+		}
+		for edited in standing
+			.iter()
+			.filter(|refusal| refusal.id == Id::ScriptEdited && !self.standing.borrow().contains(refusal))
+		{
+			self.log(format!("{:#}", edited));
+		}
+		*self.standing.borrow_mut() = standing;
 	}
 
 	fn defines_wanted(&self, defines: Vec<(String, Option<String>)>) {
@@ -961,7 +1029,7 @@ impl Code {
 
 	fn reload_script(&self, watching: &mut Watching, restored: bool) -> AdapterConnected {
 		if let Some(why) = watching.script.problem() {
-			self.log(format!("client script not reloaded (keeping the current script): {}", why));
+			self.log(format!("client script not reloaded: {}", why));
 		}
 		let Some(change) = watching.script.change() else {
 			return true;
@@ -1125,15 +1193,146 @@ fn files(snapshot: &Snapshot, dme: &Path) -> Vec<PathBuf> {
 	let mut files = snapshot.files();
 	files.push(dme.to_owned());
 	files.extend(snapshot.skin().map(Path::to_owned));
+	files.extend(snapshot.scripts().iter().cloned());
 	files
 }
 
+fn later_edits(root: &Path, files: &[PathBuf], resources: &Resources, built: Option<SystemTime>) -> Vec<String> {
+	let mut later: Vec<String> = resources
+		.edited_since_built(root)
+		.into_iter()
+		.map(|(path, _)| path.display().to_string())
+		.collect();
+	if let Some(built) = built {
+		later.extend(
+			files
+				.iter()
+				.filter(|file| modified_time(root, file).is_some_and(|time| time > built))
+				.map(|file| file.display().to_string())
+		);
+	}
+	later.sort();
+	later.dedup();
+	later
+}
+
+pub fn look_for_later_edits(options: Options, byond: (u32, u32), parse_scopes: bool, inputs: mpsc::Sender<Input>, worker: u64) {
+	std::thread::Builder::new()
+		.name("later edits".to_owned())
+		.spawn(move || {
+			let dme = std::path::absolute(&options.dme).unwrap_or(options.dme);
+			let root = dme.parent().map(Path::to_owned).unwrap_or_default();
+			let built = std::fs::metadata(&options.dmb).and_then(|m| m.modified()).ok();
+			let parse = ParseOptions {
+				defines: options.defines,
+				byond: Some(byond)
+			};
+			if parse_scopes {
+				#[cfg(test)]
+				tests::count_parse(&dme);
+				if let Ok(snapshot) = Snapshot::parse(&dme, &parse) {
+					let globals = reload::source_globals(&snapshot);
+					let macros = match snapshot.macro_history() {
+						Some(history) => Ok(source_macros(history)),
+						None => preprocessed_macros(&dme, &parse)
+					};
+					let project_files = files(&snapshot, &dme);
+					drop(snapshot);
+					give_back_memory();
+					if inputs
+						.send(Input::Code {
+							worker,
+							event: Event::SourceGlobals(globals)
+						})
+						.is_err()
+					{
+						return;
+					}
+					let macros_event = match macros {
+						Ok(macros) => Event::Macros(macros),
+						Err(_) => Event::MacrosFailed
+					};
+					if inputs.send(Input::Code { worker, event: macros_event }).is_err() {
+						return;
+					}
+					let resources = Resources::read(&root, &options.dmb, &project_files).unwrap_or_default();
+					let later = later_edits(&root, &project_files, &resources, built);
+					if !later.is_empty() {
+						let _ = inputs.send(Input::Code {
+							worker,
+							event: Event::Outdated(later)
+						});
+					}
+					return;
+				}
+				give_back_memory();
+			}
+			let preprocessed = match preprocess_project(&dme, &parse) {
+				Ok(preprocessed) => preprocessed,
+				Err(_) => {
+					let _ = inputs.send(Input::Code {
+						worker,
+						event: Event::MacrosFailed
+					});
+					return;
+				}
+			};
+			if inputs
+				.send(Input::Code {
+					worker,
+					event: Event::Macros(preprocessed.macros)
+				})
+				.is_err()
+			{
+				return;
+			}
+			let resources = Resources::read(&root, &options.dmb, &preprocessed.files).unwrap_or_default();
+			let later = later_edits(&root, &preprocessed.files, &resources, built);
+			if !later.is_empty() {
+				let _ = inputs.send(Input::Code {
+					worker,
+					event: Event::Outdated(later)
+				});
+			}
+		})
+		.expect("could not start a thread");
+}
+
+fn is_script(file: &Path) -> bool {
+	file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("dms"))
+}
+
+struct Scripts {
+	built: Vec<(PathBuf, Option<Vec<u8>>)>
+}
+
+impl Scripts {
+	fn built(root: &Path, scripts: &[PathBuf]) -> Self {
+		Self {
+			built: scripts
+				.iter()
+				.map(|script| (script.clone(), std::fs::read(root.join(script)).ok()))
+				.collect()
+		}
+	}
+
+	fn edited<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = &'a PathBuf> + 'a {
+		self.built
+			.iter()
+			.filter(move |(script, text)| std::fs::read(root.join(script)).ok() != *text)
+			.map(|(script, _)| script)
+	}
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn give_back_memory() {
-	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	unsafe {
 		libc::malloc_trim(0);
 	}
 }
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+const fn give_back_memory() {}
 
 fn modified_time(root: &Path, file: &Path) -> Option<SystemTime> {
 	std::fs::metadata(root.join(file)).and_then(|m| m.modified()).ok()
@@ -1187,8 +1386,11 @@ impl Watched {
 		Some((dir, name))
 	}
 
-	fn unchanged(&self, root: &Path) -> bool {
-		self.now(root).all(|(file, time)| self.times.get(file).is_none_or(|was| *was == time))
+	fn unseen(&self, root: &Path) -> HashSet<PathBuf> {
+		self.now(root)
+			.filter(|(file, time)| self.times.get(*file).is_some_and(|was| was != time))
+			.map(|(file, _)| file.clone())
+			.collect()
 	}
 
 	fn changed(&mut self, root: &Path) -> HashSet<PathBuf> {
@@ -1246,9 +1448,40 @@ fn listed(name: &OsStr) -> OsString {
 
 const BUILT_IN_MACROS: [&str; 4] = ["DM_VERSION", "DM_BUILD", "FILE_DIR", "SPACEMAN_DMM"];
 
+const DEFINES_FILE: &str = "<auxtools defines>";
+
+struct Preprocessed {
+	files: Vec<PathBuf>,
+	macros: Vec<Macro>
+}
+
 fn preprocessed_macros(dme: &Path, options: &ParseOptions) -> Result<Vec<Macro>, String> {
+	preprocess_project(dme, options).map(|preprocessed| preprocessed.macros)
+}
+
+fn preprocess_project(dme: &Path, options: &ParseOptions) -> Result<Preprocessed, String> {
 	let ctx = dreammaker::Context::default();
-	let mut pp = dreammaker::Preprocessor::new(&ctx, dme.to_owned()).map_err(|e| format!("could not read {}: {}", dme.display(), e))?;
+	let mut pp = preprocessor(&ctx, dme, options)?;
+	pp.by_ref().for_each(drop);
+	let mut files = vec![dme.to_owned()];
+	ctx.files().for_each(|file| {
+		if file != Path::new(DEFINES_FILE) {
+			files.push(file.to_owned());
+		}
+	});
+	files.extend(pp.skins().last().cloned());
+	files.extend(pp.scripts().iter().cloned());
+	let root = dme.parent().unwrap_or(Path::new(""));
+	let files = files
+		.into_iter()
+		.map(|file| file.strip_prefix(root).map(Path::to_owned).unwrap_or(file))
+		.collect();
+	let macros = source_macros(&pp.finalize());
+	Ok(Preprocessed { files, macros })
+}
+
+fn preprocessor<'ctx>(ctx: &'ctx dreammaker::Context, dme: &Path, options: &ParseOptions) -> Result<dreammaker::Preprocessor<'ctx>, String> {
+	let mut pp = dreammaker::Preprocessor::new(ctx, dme.to_owned()).map_err(|e| format!("could not read {}: {}", dme.display(), e))?;
 	let mut prelude = String::from("#undef SPACEMAN_DMM\n");
 	if let Some((version, build)) = options.byond {
 		prelude += &format!(
@@ -1259,10 +1492,9 @@ fn preprocessed_macros(dme: &Path, options: &ParseOptions) -> Result<Vec<Macro>,
 	for (name, value) in &options.defines {
 		prelude += &format!("#define {} {}\n", name, value.as_deref().unwrap_or(""));
 	}
-	pp.push_file(PathBuf::from("<auxtools defines>"), std::io::Cursor::new(prelude.into_bytes()))
+	pp.push_file(PathBuf::from(DEFINES_FILE), std::io::Cursor::new(prelude.into_bytes()))
 		.map_err(|e| e.to_string())?;
-	pp.by_ref().for_each(drop);
-	Ok(source_macros(&pp.finalize()))
+	Ok(pp)
 }
 
 fn source_macros(history: &dreammaker::preprocessor::DefineHistory) -> Vec<Macro> {
@@ -1360,6 +1592,7 @@ mod tests {
 	struct Prepared {
 		summary: String,
 		plan: String,
+		line_moves: Vec<(String, Vec<(u32, u32)>)>,
 		world: u64,
 		texts: Option<Texts>,
 		macros: Option<Vec<String>>
@@ -1374,15 +1607,28 @@ mod tests {
 
 	impl Worker {
 		fn start(name: &str) -> Worker {
-			let project = Project::new(name, &[]);
+			Self::start_with(name, &[])
+		}
+
+		fn start_with(name: &str, more: &[(&str, &str)]) -> Worker {
+			let project = Project::new(name, more);
 			let mut dme = String::new();
 			for file in FILES {
 				dme += &format!("#include \"code/{file}.dm\"\n");
 				project.write(&format!("code/{file}.dm"), &body(file, "return 1"));
 			}
+			for (file, _) in more {
+				dme += &format!("#include \"{file}\"\n");
+			}
 			project.write("world.dme", &dme);
 			let before = SystemTime::now() - Duration::from_secs(60);
-			for file in FILES.iter().map(|file| format!("code/{file}.dm")).chain(["world.dme".to_owned()]) {
+			let more = more.iter().map(|(file, _)| file.to_string());
+			for file in FILES
+				.iter()
+				.map(|file| format!("code/{file}.dm"))
+				.chain(more)
+				.chain(["world.dme".to_owned()])
+			{
 				let file = std::fs::File::options().write(true).open(project.root.join(file)).unwrap();
 				file.set_modified(before).unwrap();
 			}
@@ -1448,6 +1694,12 @@ mod tests {
 				} => Some(Prepared {
 					summary: summary.text(&[]),
 					plan: format!("{:#?}", request.plan),
+					line_moves: request
+						.plan
+						.line_moves
+						.iter()
+						.map(|moved| (moved.proc.to_string(), moved.lines.clone()))
+						.collect(),
 					world: *world,
 					texts: texts.clone(),
 					macros: macros.as_deref().map(names)
@@ -1514,7 +1766,7 @@ mod tests {
 			let new = Snapshot::parse(&aside.dme(), &options).unwrap();
 			let changed: HashSet<PathBuf> = changed.iter().map(|file| PathBuf::from(format!("code/{file}.dm"))).collect();
 			let changes = diff(&old, &new, Some(&changed));
-			format!("{:#?}", reload::request(&changes, &old, restarted).plan)
+			format!("{:#?}", reload::request(&changes, &old, vec![], SourceGlobals::default(), restarted).plan)
 		}
 	}
 
@@ -1877,18 +2129,63 @@ mod tests {
 	#[test]
 	fn a_reboot_parses_for_a_file_saved_and_not_looked_at() {
 		let mut worker = Worker::start("unseen");
-		worker.write("a", &body("a", "return 2"));
+		let lines = |text: &str| Some(text.lines().map(str::to_owned).collect::<Vec<_>>());
+		let a = body("a", "return 2");
+		let b = body("b", "world.log << 1\n\treturn 2");
+		worker.write("a", &a);
 		assert_eq!(worker.prepared().summary, "reloaded /a");
 		worker.applied(false);
 		worker.reboot();
 		assert_eq!(worker.prepared().summary, "reloaded /a");
 		assert_eq!(worker.parses(), 1);
-		worker.write("b", &body("b", "return 2"));
+		worker.write("b", &b);
 		worker.reboot();
 		worker.commands.send(Command::Reloaded(true)).unwrap();
 		let restored = worker.prepared();
 		assert_eq!(restored.world, 2);
-		assert_eq!(restored.summary, "reloaded /a, /b");
+		assert_eq!(restored.summary, "reloaded /a, /b; updated line numbers for 1 other proc");
+		let root = &worker.project.root;
+		assert_eq!(
+			restored.texts,
+			Some(Texts::from([(root.join("code/a.dm"), lines(&a)), (root.join("code/b.dm"), lines(&b))]))
+		);
+		assert_eq!(worker.parses(), 2);
+		worker.applied(true);
+	}
+
+	#[test]
+	fn a_reboot_shifts_lines_for_an_unseen_proc_insertion() {
+		let stepping = "/proc/leaf(x)\n\tvar/y = x + 1\n\treturn y * 2\n\n/proc/middle(a)\n\tvar/r = leaf(a)\n\treturn r\n";
+		let mut worker = Worker::start_with("unseen-insert", &[("stepping.dm", stepping)]);
+		let lines = |text: &str| Some(text.lines().map(str::to_owned).collect::<Vec<_>>());
+		let a = body("a", "return 2");
+		let inserted = format!("/proc/above()\n\treturn 1\n\n{stepping}");
+		worker.write("a", &a);
+		assert_eq!(worker.prepared().summary, "reloaded /a");
+		worker.applied(false);
+		worker.reboot();
+		assert_eq!(worker.prepared().summary, "reloaded /a");
+		assert_eq!(worker.parses(), 1);
+		worker.project.write("stepping.dm", &inserted);
+		worker.reboot();
+		worker.commands.send(Command::Reloaded(true)).unwrap();
+		let restored = worker.prepared();
+		assert_eq!(restored.world, 2);
+		assert_eq!(restored.summary, "reloaded /a; added /above; updated line numbers for 2 other procs");
+		let mut moves = restored.line_moves;
+		moves.sort_by(|left, right| left.0.cmp(&right.0));
+		assert_eq!(moves, [
+			("/leaf".to_owned(), vec![(2, 5), (3, 6)]),
+			("/middle".to_owned(), vec![(6, 9), (7, 10)])
+		]);
+		let root = &worker.project.root;
+		assert_eq!(
+			restored.texts,
+			Some(Texts::from([
+				(root.join("code/a.dm"), lines(&a)),
+				(root.join("stepping.dm"), lines(&inserted))
+			]))
+		);
 		assert_eq!(worker.parses(), 2);
 		worker.applied(true);
 	}
@@ -2031,5 +2328,408 @@ mod tests {
 		assert_eq!(changed(&mut watched), ["code/b.dm", "code/during.dm"]);
 		assert_eq!(changed(&mut watched), Vec::<String>::new());
 		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	fn refusals(worker: &Worker) -> Vec<(Id, String)> {
+		worker.next("refusals", |event| match event {
+			Event::Refusals(refused) => Some(
+				refused
+					.iter()
+					.map(|refusal| (refusal.id, refusal.file.clone().unwrap_or_default()))
+					.collect()
+			),
+			_ => None
+		})
+	}
+
+	#[test]
+	fn an_edited_script_needs_a_rebuild_until_it_is_put_back() {
+		let worker = Worker::start_with("script", &[("ui/macros.dms", "macro\n")]);
+		let script = worker.project.root.join("ui/macros.dms");
+		std::fs::write(&script, "macro\n\tF1 return \"say\"\n").unwrap();
+		assert_eq!(refusals(&worker), [(Id::ScriptEdited, script.display().to_string())]);
+		worker.next("looked", |event| matches!(event, Event::Looked).then_some(()));
+		std::fs::write(&script, "macro\n").unwrap();
+		assert_eq!(refusals(&worker), []);
+	}
+
+	#[test]
+	fn saves_beside_an_edited_script_are_each_parsed_on_their_own() {
+		let worker = Worker::start_with("script-beside", &[("ui/macros.dms", "macro\n")]);
+		std::fs::write(worker.project.root.join("ui/macros.dms"), "macro\n\tF1 return \"say\"\n").unwrap();
+		assert_eq!(refusals(&worker).len(), 1);
+		worker.next("looked", |event| matches!(event, Event::Looked).then_some(()));
+		worker.write("a", &body("a", "return 2"));
+		assert_eq!(worker.prepared().summary, "reloaded /a");
+		worker.applied(false);
+		worker.write("b", &body("b", "return 2"));
+		assert_eq!(worker.prepared().summary, "reloaded /b");
+		worker.applied(false);
+		assert_eq!(worker.parses(), 1);
+	}
+
+	#[test]
+	fn a_rebuild_reports_only_the_problems_it_leaves() {
+		let mut worker = Worker::start_with("script-rebuilt", &[("ui/macros.dms", "macro\n")]);
+		std::fs::write(worker.project.root.join("ui/macros.dms"), "macro\n\tF1 return \"say\"\n").unwrap();
+		assert_eq!(refusals(&worker).len(), 1);
+		worker.next("looked", |event| matches!(event, Event::Looked).then_some(()));
+		worker.project.write("ui/more.dms", "macro\n");
+		let dme = std::fs::read_to_string(worker.project.dme()).unwrap();
+		worker.project.write("world.dme", &(dme + "#include \"ui/more.dms\"\n"));
+		let both: Vec<Id> = refusals(&worker).into_iter().map(|(id, _)| id).collect();
+		assert_eq!(both, [Id::ScriptsChanged, Id::ScriptEdited]);
+		worker.project.write("world.dmb", "");
+		worker.reboot();
+		assert_eq!(refusals(&worker), []);
+	}
+
+	#[test]
+	fn files_edited_after_the_build_are_found_without_hot_reload() {
+		let project = Project::new("later", &[
+			(
+				"world.dme",
+				"#include \"code/a.dm\"\n#include \"code/b.dm\"\n#include \"ui/macros.dms\"\n"
+			),
+			("code/a.dm", &body("a", "return 1")),
+			("code/b.dm", &body("b", "return 1")),
+			("ui/macros.dms", "macro\n"),
+			("world.dmb", "")
+		]);
+		let now = SystemTime::now();
+		for (file, ago) in [
+			("world.dme", 60),
+			("code/a.dm", 0),
+			("code/b.dm", 60),
+			("ui/macros.dms", 0),
+			("world.dmb", 30)
+		] {
+			let file = std::fs::File::options().write(true).open(project.root.join(file)).unwrap();
+			file.set_modified(now - Duration::from_secs(ago)).unwrap();
+		}
+		let (inputs, events) = mpsc::channel();
+		let options = Options {
+			dme: project.dme(),
+			dmb: project.root.join("world.dmb"),
+			defines: vec![],
+			hot_reload: false
+		};
+		look_for_later_edits(options, BYOND, false, inputs, 7);
+		match events.recv_timeout(Duration::from_secs(30)) {
+			Ok(Input::Code {
+				worker: 7,
+				event: Event::Macros(macros)
+			}) => assert!(macros.is_empty(), "expected no macros, got {:?}", macros),
+			_ => panic!("expected empty macro table before outdated files")
+		}
+		match events.recv_timeout(Duration::from_secs(30)) {
+			Ok(Input::Code {
+				worker: 7,
+				event: Event::Outdated(files)
+			}) => assert_eq!(files, ["code/a.dm", "ui/macros.dms"]),
+			_ => panic!("no files reported as edited after the build")
+		}
+	}
+
+	#[test]
+	fn later_edits_pass_delivers_project_macros_with_defines() {
+		let project = Project::new("later_edits_macros", &[
+			(
+				"world.dme",
+				concat!(
+					"#define TWICE(x) ((x) * 2)\n",
+					"#define REMOVED 1\n",
+					"#undef REMOVED\n",
+					"#ifdef EXTRA\n",
+					"#include \"code/extra.dm\"\n",
+					"#endif\n",
+					"#if DM_VERSION == 516 && DM_BUILD == 1689\n",
+					"#define BUILD_OK 1\n",
+					"#endif\n",
+					"#include \"code/a.dm\"\n"
+				)
+			),
+			("code/a.dm", &body("a", "return 1")),
+			("code/extra.dm", "#define FROM_EXTRA EXTRA\n"),
+			("world.dmb", "")
+		]);
+		let now = SystemTime::now();
+		for (file, ago) in [("world.dme", 60), ("code/a.dm", 60), ("code/extra.dm", 60), ("world.dmb", 0)] {
+			let file = std::fs::File::options().write(true).open(project.root.join(file)).unwrap();
+			file.set_modified(now - Duration::from_secs(ago)).unwrap();
+		}
+		let (inputs, events) = mpsc::channel();
+		let options = Options {
+			dme: project.dme(),
+			dmb: project.root.join("world.dmb"),
+			defines: vec![("EXTRA".to_owned(), Some("9".to_owned()))],
+			hot_reload: false
+		};
+		look_for_later_edits(options, BYOND, false, inputs, 11);
+		let macros = match events.recv_timeout(Duration::from_secs(30)) {
+			Ok(Input::Code {
+				worker: 11,
+				event: Event::Macros(macros)
+			}) => macros,
+			_ => panic!("expected macros from later_edits pass")
+		};
+		let names: Vec<&str> = macros.iter().map(|m| m.name.as_str()).collect();
+		assert!(names.contains(&"TWICE"), "missing TWICE: {:?}", names);
+		assert!(names.contains(&"BUILD_OK"), "missing BUILD_OK: {:?}", names);
+		assert!(names.contains(&"FROM_EXTRA"), "missing FROM_EXTRA: {:?}", names);
+		assert!(!names.contains(&"REMOVED"), "unexpected REMOVED: {:?}", names);
+		assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+	}
+
+	#[test]
+	fn reboot_reuses_cached_built_statics_until_rebuild() {
+		let project = Project::new("cached_built_statics", &[
+			("world.dme", "#include \"code/one.dm\"\n#include \"code/two.dm\"\n"),
+			("code/one.dm", "var/s = 1\n/proc/p_one()\n\tvar/static/s = 10\n\treturn s\n"),
+			(
+				"code/two.dm",
+				"/datum/d\n\tvar/static/s = 2\n/proc/p_two()\n\tvar/static/s = 20\n\treturn s\n"
+			),
+			("world.dmb", "v1")
+		]);
+		let before = SystemTime::now() - Duration::from_secs(60);
+		for file in ["world.dme", "code/one.dm", "code/two.dm", "world.dmb"] {
+			let f = std::fs::File::options().write(true).open(project.root.join(file)).unwrap();
+			f.set_modified(before).unwrap();
+		}
+		let (inputs, events) = mpsc::channel();
+		let options = Options {
+			dme: project.dme(),
+			dmb: project.root.join("world.dmb"),
+			defines: vec![],
+			hot_reload: true
+		};
+		let commands = start(options, Arc::new(Output::plain(|_| {})), inputs, 1);
+		let next_manifest = || loop {
+			match events.recv_timeout(Duration::from_secs(30)) {
+				Ok(Input::Code {
+					event: Event::BuiltStatics(manifest),
+					..
+				}) => return manifest,
+				Ok(Input::Code {
+					event: Event::Failed(why), ..
+				}) => panic!("worker failed: {why}"),
+				Ok(_) => {}
+				Err(_) => panic!("timed out waiting for BuiltStatics")
+			}
+		};
+		let wait_watching = || loop {
+			match events.recv_timeout(Duration::from_secs(30)) {
+				Ok(Input::Code { event: Event::Watching, .. }) => return,
+				Ok(Input::Code {
+					event: Event::Failed(why), ..
+				}) => panic!("worker failed: {why}"),
+				Ok(_) => {}
+				Err(_) => panic!("timed out waiting for Watching")
+			}
+		};
+
+		commands.send(Command::Connected { byond: BYOND, world: 0 }).unwrap();
+		let initial = next_manifest();
+		wait_watching();
+
+		project.write("world.dme", "#include \"code/two.dm\"\n#include \"code/one.dm\"\n");
+		commands.send(Command::Connected { byond: BYOND, world: 1 }).unwrap();
+		let on_reboot = next_manifest();
+		assert_eq!(on_reboot, initial, "reboot without rebuild must reuse cached BuiltStatics");
+
+		std::fs::write(project.root.join("world.dmb"), "v2").unwrap();
+		let rebuilt_time = SystemTime::now() + Duration::from_secs(2);
+		std::fs::File::options()
+			.write(true)
+			.open(project.root.join("world.dmb"))
+			.unwrap()
+			.set_modified(rebuilt_time)
+			.unwrap();
+		std::fs::remove_file(project.dme()).unwrap();
+		commands.send(Command::Connected { byond: BYOND, world: 2 }).unwrap();
+		loop {
+			match events.recv_timeout(Duration::from_secs(30)) {
+				Ok(Input::Code {
+					event: Event::Changed(None), ..
+				}) => break,
+				Ok(Input::Code {
+					event: Event::BuiltStatics(_),
+					..
+				}) => panic!("failed rebuild parse must not resend old BuiltStatics"),
+				Ok(_) => {}
+				Err(_) => panic!("timed out waiting for Changed(None) after failed rebuild parse")
+			}
+		}
+
+		project.write("world.dme", "#include \"code/two.dm\"\n#include \"code/one.dm\"\n");
+		commands.send(Command::Connected { byond: BYOND, world: 3 }).unwrap();
+		let on_rebuild = next_manifest();
+		assert_ne!(on_rebuild, initial, "rebuilt dmb must refresh BuiltStatics once parse succeeds");
+	}
+
+	#[test]
+	fn passive_debugging_parses_local_scopes_while_non_debug_stays_preprocessor_only() {
+		let project = Project::new("passive_scopes", &[
+			("world.dme", "#define FLAG 1\n#include \"code/a.dm\"\n"),
+			(
+				"code/a.dm",
+				"/proc/dup(a)\n\tif (a)\n\t\tvar/x = 1\n\t\treturn x\n\tif (!a)\n\t\tvar/x = 2\n\t\treturn x\n"
+			),
+			("world.dmb", "")
+		]);
+		let now = SystemTime::now();
+		for (file, ago) in [("world.dme", 60), ("code/a.dm", 60), ("world.dmb", 0)] {
+			let file = std::fs::File::options().write(true).open(project.root.join(file)).unwrap();
+			file.set_modified(now - Duration::from_secs(ago)).unwrap();
+		}
+		let dme = std::path::absolute(project.dme()).unwrap();
+		let parses_before = PARSES.lock().unwrap().iter().filter(|path| **path == dme).count();
+
+		let (inputs, events) = mpsc::channel();
+		let options = Options {
+			dme: project.dme(),
+			dmb: project.root.join("world.dmb"),
+			defines: vec![],
+			hot_reload: false
+		};
+		look_for_later_edits(options, BYOND, false, inputs, 1);
+		match events.recv_timeout(Duration::from_secs(30)) {
+			Ok(Input::Code {
+				worker: 1,
+				event: Event::Macros(macros)
+			}) => assert!(names(&macros).contains(&"FLAG".to_owned())),
+			_ => panic!("expected macros without SourceGlobals when parse_scopes is false")
+		}
+		assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+		assert_eq!(PARSES.lock().unwrap().iter().filter(|path| **path == dme).count(), parses_before);
+
+		let (inputs, events) = mpsc::channel();
+		let options = Options {
+			dme: project.dme(),
+			dmb: project.root.join("world.dmb"),
+			defines: vec![],
+			hot_reload: false
+		};
+		look_for_later_edits(options, BYOND, true, inputs, 2);
+		match events.recv_timeout(Duration::from_secs(30)) {
+			Ok(Input::Code {
+				worker: 2,
+				event: Event::SourceGlobals(globals)
+			}) => {
+				assert_eq!(globals.local_scopes.len(), 1);
+				assert_eq!(globals.local_scopes[0].proc.path, "/dup");
+			}
+			_ => panic!("expected SourceGlobals before Macros when parse_scopes is true")
+		}
+		match events.recv_timeout(Duration::from_secs(30)) {
+			Ok(Input::Code {
+				worker: 2,
+				event: Event::Macros(macros)
+			}) => assert!(names(&macros).contains(&"FLAG".to_owned())),
+			_ => panic!("expected Macros after SourceGlobals when parse_scopes is true")
+		}
+		assert_eq!(PARSES.lock().unwrap().iter().filter(|path| **path == dme).count(), parses_before + 1);
+	}
+
+	#[test]
+	fn worker_delivers_updated_local_scopes_across_save_line_move_and_reboot() {
+		let initial = "/proc/dup(a)\n\tif (a)\n\t\tvar/x = 1\n\t\treturn x\n\tif (!a)\n\t\tvar/x = 2\n\t\treturn x\n";
+		let mut worker = Worker::start_with("scopes-lifecycle", &[("code/dup.dm", initial)]);
+
+		worker.project.write("code/dup.dm", &format!("\n\n{}", initial));
+		let line_only = worker.next("line-only reload", |event| match event {
+			Event::Reload { request, .. } => Some(request.source_globals.local_scopes.clone()),
+			_ => None
+		});
+		let lines: Vec<u32> = line_only
+			.iter()
+			.find(|entry| entry.proc.path == "/dup")
+			.unwrap()
+			.declarations
+			.iter()
+			.map(|decl| decl.line)
+			.collect();
+		assert_eq!(lines, [5, 8]);
+		worker.commands.send(Command::Reloaded(true)).unwrap();
+		worker.next("looked", |event| matches!(event, Event::Looked).then_some(()));
+
+		worker.reboot();
+		let built_scopes = worker.next("built scopes on reboot", |event| match event {
+			Event::SourceGlobals(globals) => Some(globals.local_scopes.clone()),
+			_ => None
+		});
+		let built_lines: Vec<u32> = built_scopes
+			.iter()
+			.find(|entry| entry.proc.path == "/dup")
+			.unwrap()
+			.declarations
+			.iter()
+			.map(|decl| decl.line)
+			.collect();
+		assert_eq!(built_lines, [3, 6]);
+
+		let restored_scopes = worker.next("restored reload on reboot", |event| match event {
+			Event::Reload { request, .. } => Some(request.source_globals.local_scopes.clone()),
+			_ => None
+		});
+		let restored_lines: Vec<u32> = restored_scopes
+			.iter()
+			.find(|entry| entry.proc.path == "/dup")
+			.unwrap()
+			.declarations
+			.iter()
+			.map(|decl| decl.line)
+			.collect();
+		assert_eq!(restored_lines, [5, 8]);
+		worker.commands.send(Command::Reloaded(true)).unwrap();
+		worker.next("ready", |event| matches!(event, Event::Ready).then_some(()));
+	}
+
+	#[test]
+	fn rebuild_sends_local_scopes_and_macros_before_ready() {
+		let mut worker = Worker::start_with("rebuild-scopes-order", &[(
+			"code/a.dm",
+			"/proc/dup(c)\n\tif (c)\n\t\tvar/x = 1\n\tif (!c)\n\t\tvar/x = 2\n\treturn 0\n"
+		)]);
+		worker.project.write(
+			"code/a.dm",
+			"#define REBUILT_MACRO 1\n\n/proc/dup(c)\n\tif (c)\n\t\tvar/x = 1\n\tif (!c)\n\t\tvar/x = 2\n\treturn 0\n"
+		);
+		worker.project.write("world.dmb", "rebuilt");
+		worker.reboot();
+
+		let mut saw_globals = false;
+		let mut saw_macros = false;
+		loop {
+			match worker.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+				Input::Code {
+					event: Event::SourceGlobals(globals),
+					..
+				} => {
+					let lines: Vec<u32> = globals
+						.local_scopes
+						.iter()
+						.find(|entry| entry.proc.path == "/dup")
+						.unwrap()
+						.declarations
+						.iter()
+						.map(|decl| decl.line)
+						.collect();
+					assert_eq!(lines, [5, 7]);
+					saw_globals = true;
+				}
+				Input::Code { event: Event::Macros(_), .. } => {
+					assert!(saw_globals, "expected SourceGlobals before Macros on rebuild");
+					saw_macros = true;
+				}
+				Input::Code { event: Event::Ready, .. } => {
+					assert!(saw_globals, "expected SourceGlobals before Ready on rebuild");
+					assert!(saw_macros, "expected Macros before Ready on rebuild");
+					break;
+				}
+				_ => {}
+			}
+		}
 	}
 }

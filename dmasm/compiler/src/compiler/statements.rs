@@ -1,7 +1,9 @@
 use dreammaker::ast::{
-    AssignOp, Block, Expression, Follow, Spanned, Statement, Term, UnaryOp, VarStatement,
+    AssignOp, Block, Expression, Follow, ForListVar, Ident, ListAccessKind, PropertyAccessKind,
+    Spanned, Statement, Term, UnaryOp, VarStatement,
 };
 
+use super::chain_builder::Field;
 use super::procs::{LoopLabels, ProcSource};
 use super::{CompileError, Compiler, EvalKind};
 use crate::diagnostic::Id;
@@ -32,6 +34,9 @@ pub(super) fn emit_proc_body(
     }
     ctx(compiler).label_iterators = scan.labels;
 
+    ctx(compiler)
+        .later_statics
+        .push(super::procs::LaterStatics::of_block(code));
     let params = source
         .value
         .parameters
@@ -79,6 +84,7 @@ pub(super) fn emit_proc_body(
         compiler.emit_ins(Instruction::SetVar(arg));
         compiler.emit_label(skip);
     }
+    ctx(compiler).later_statics.pop();
 
     let return_type = source
         .ty
@@ -224,8 +230,15 @@ fn emit_block_inner(
     skip_first_line: bool,
 ) -> Result<(), CompileError> {
     compiler.proc.scopes.push(vec![]);
+    compiler
+        .proc
+        .later_statics
+        .push(super::procs::LaterStatics::of_block(block));
     let mut skip_next = false;
     for (i, stmt) in block.iter().enumerate() {
+        if let Some(later) = compiler.proc.later_statics.last_mut() {
+            later.at = Some((i, 0));
+        }
         if skip_next {
             skip_next = false;
             continue;
@@ -281,6 +294,7 @@ fn emit_block_inner(
         })?;
     }
     compiler.proc.scopes.pop();
+    compiler.proc.later_statics.pop();
     Ok(())
 }
 
@@ -318,14 +332,12 @@ fn emit_condition(compiler: &mut Compiler, expr: &Expression) -> Result<(), Comp
             ..
         }
     );
-    emit_value(compiler, expr)?;
+    let kind = compiler.emit_expr_or_flag(expr.clone())?;
     compiler.condition_chain = false;
-    if let (false, Some(Node::Instruction(Instruction::GetFlag, _))) =
-        (super::fold::is_logic(expr), compiler.nodes.last())
-    {
-        compiler.nodes.pop();
+    if !super::fold::is_logic(expr) && matches!(kind, EvalKind::Flag { .. }) {
         return Ok(());
     }
+    compiler.emit_move_to_stack(kind)?;
     compiler.emit_ins(Instruction::Test);
     Ok(())
 }
@@ -540,6 +552,7 @@ fn emit_statement_inner(
         }
 
         Statement::ForList(for_list) => {
+            refuse_static_loop_variable(&for_list.var_type)?;
             if let Some(Expression::BinaryOp {
                 op: dreammaker::ast::BinaryOp::To,
                 lhs,
@@ -547,8 +560,10 @@ fn emit_statement_inner(
             }) = &for_list.in_list
             {
                 let range = dreammaker::ast::ForRangeStatement {
+                    keyword: dreammaker::ast::RangeKeyword::In,
                     var_type: for_list.var_type.clone(),
-                    name: for_list.name.clone(),
+                    var: for_list.var.clone(),
+                    input_type: for_list.input_type,
                     start: (**lhs).clone(),
                     end: (**rhs).clone(),
                     step: None,
@@ -557,18 +572,45 @@ fn emit_statement_inner(
                 return emit_statement(compiler, &Statement::ForRange(Box::new(range)), line);
             }
             ctx(compiler).scopes.push(vec![]);
-            let (var, declared) = if let Some(var_type) = &for_list.var_type {
-                let ty = var_type.type_path.to_string();
-                let slot = ctx(compiler).declare_typed_local(for_list.name.as_str(), ty.clone());
-                compiler.emit_ins(Instruction::PushVal(Value::Null));
-                compiler.emit_ins(Instruction::SetVar(Variable::Local(slot)));
-                (EvalKind::Var(Variable::Local(slot)), ty)
-            } else {
-                let name_expr = Expression::from(Term::Ident(for_list.name.clone()));
-                let ty = super::procs::declared_type_path(compiler, &name_expr).unwrap_or_default();
-                (compiler.emit_find_var(for_list.name.clone())?, ty)
+            declare_place_root(compiler, &for_list.var, &for_list.var_type)?;
+            if let ForListVar::Place(place) = &for_list.var {
+                if for_list.in_list.is_none()
+                    && for_list.input_type.is_none()
+                    && !is_var_chain(&unparenthesised(place))
+                {
+                    ctx(compiler).scopes.pop();
+                    return Ok(());
+                }
+            }
+            let (var, declared) = match (&for_list.var, &for_list.var_type) {
+                (ForListVar::Name(name), Some(var_type)) => {
+                    let ty = var_type.type_path.to_string();
+                    refuse_visible_name(compiler, name.as_str())?;
+                    let slot = ctx(compiler).declare_typed_local(name.as_str(), ty.clone());
+                    compiler.emit_ins(Instruction::PushVal(Value::Null));
+                    compiler.emit_ins(Instruction::SetVar(Variable::Local(slot)));
+                    (
+                        LoopVar::Var(EvalKind::Var(Variable::Local(slot))),
+                        LoopType::declared(ty),
+                    )
+                }
+                (ForListVar::Name(name), None) => {
+                    let name_expr = Expression::from(Term::Ident(name.clone()));
+                    let ty = loop_type(compiler, &name_expr);
+                    (LoopVar::Var(compiler.emit_find_var(name.clone())?), ty)
+                }
+                (ForListVar::Place(place), _) => {
+                    let place = unparenthesised(place);
+                    refuse_dereferenced_proc_call(compiler, &place)?;
+                    refuse_dereferenced_loop_place(compiler, &place)?;
+                    let ty = loop_type(compiler, &place);
+                    (LoopVar::Place(place), ty)
+                }
             };
-            let var = lvalue_var(compiler, var)?;
+            let var = match var {
+                LoopVar::Var(kind) => LoopVar::Var(lvalue_var(compiler, kind)?),
+                LoopVar::Place(place) => LoopVar::Place(place),
+            };
             compiler.cache = None;
             let kind = match &for_list.in_list {
                 Some(list) => match iterator_kind(list) {
@@ -576,7 +618,11 @@ fn emit_statement_inner(
                         for arg in args.iter() {
                             emit_value(compiler, arg)?;
                         }
-                        let wanted = if kind == 19 { 6 } else { 2 };
+                        let wanted = if kind == crate::IteratorKind::BlockCoordinates {
+                            6
+                        } else {
+                            2
+                        };
                         for _ in args.len().min(wanted)..wanted {
                             compiler.emit_ins(Instruction::PushVal(Value::Null));
                         }
@@ -584,12 +630,12 @@ fn emit_statement_inner(
                     }
                     None => {
                         emit_value(compiler, list)?;
-                        5
+                        crate::IteratorKind::List
                     }
                 },
                 None => {
                     compiler.emit_ins(Instruction::GetVar(Variable::World));
-                    5
+                    crate::IteratorKind::List
                 }
             };
             let nested = ctx(compiler).iterators > 0;
@@ -601,10 +647,14 @@ fn emit_statement_inner(
                     .filter(|i| !i.is_empty())
             });
             let (mut filter, mut check) = match input {
-                Some(input) => (crate::TypeFilter::from_bits_truncate(input.bits()), None),
-                _ => loop_filter(compiler, &declared),
+                Some(input) => (loop_input_filter(input), None),
+                _ => loop_filter(compiler, &declared.path),
             };
-            if for_list.in_list.is_none() && filter.is_empty() && input.is_none() {
+            if for_list.in_list.is_none()
+                && input.is_none()
+                && (filter.is_empty() || is_list_path(&declared.path))
+                && !declared.checked_in_world_loop
+            {
                 if let Some(path) = check.take() {
                     compiler.emit_ins(Instruction::PushVal(Value::Path(path)));
                     filter = crate::TypeFilter::DATUM_INSTANCES;
@@ -618,10 +668,18 @@ fn emit_statement_inner(
             let end = compiler.new_label();
             compiler.emit_loop_label(head.clone());
             compiler.emit_ins(Instruction::IterNext);
-            compiler.emit_ins(Instruction::SetVar(var.clone()));
+            match &var {
+                LoopVar::Var(var) => compiler.emit_ins(Instruction::SetVar(var.clone())),
+                LoopVar::Place(place) => emit_store(compiler, place)?,
+            }
             compiler.emit_ins(Instruction::Jz(Label::Named(end.clone())));
             if let Some(path) = check {
-                compiler.emit_ins(Instruction::GetVar(var));
+                match var {
+                    LoopVar::Var(var) => compiler.emit_ins(Instruction::GetVar(var)),
+                    LoopVar::Place(place) => {
+                        emit_value(compiler, &place)?;
+                    }
+                }
                 compiler.emit_ins(Instruction::PushVal(Value::Path(path)));
                 compiler.emit_ins(Instruction::IsType);
                 compiler.emit_ins(Instruction::Test);
@@ -646,35 +704,98 @@ fn emit_statement_inner(
         }
 
         Statement::ForRange(for_range) => {
+            refuse_static_loop_variable(&for_range.var_type)?;
+            if let ForListVar::Place(place) = &for_range.var {
+                let place = unparenthesised(place);
+                warn_type_scope_write(compiler, &place);
+                refuse_dereferenced_proc_call(compiler, &place)?;
+                refuse_dereferenced_loop_place(compiler, &place)?;
+                if matches!(&place, Expression::Base { follow, .. } if follow.iter().any(|f| is_safe_follow(&f.elem)))
+                {
+                    return Err(CompileError::UnsupportedStatement(SAFE_RANGE_VARIABLE));
+                }
+            }
+            if let Some(Expression::AssignOp { .. }) = &for_range.step {
+                return Err(CompileError::UnsupportedStatement(STEP_ASSIGNMENT));
+            }
             ctx(compiler).scopes.push(vec![]);
-            let var = if let Some(var_type) = &for_range.var_type {
-                let ty = var_type.type_path.to_string();
-                let slot = ctx(compiler).declare_typed_local(for_range.name.as_str(), ty);
-                compiler.emit_ins(Instruction::PushVal(Value::Null));
-                compiler.emit_ins(Instruction::SetVar(Variable::Local(slot)));
-                EvalKind::Var(Variable::Local(slot))
-            } else {
-                compiler.emit_find_var(for_range.name.clone())?
+            declare_place_root(compiler, &for_range.var, &for_range.var_type)?;
+            let (var, declared) = match (&for_range.var, &for_range.var_type) {
+                (ForListVar::Name(name), Some(var_type)) => {
+                    let ty = var_type.type_path.to_string();
+                    refuse_visible_name(compiler, name.as_str())?;
+                    let slot = ctx(compiler).declare_typed_local(name.as_str(), ty.clone());
+                    compiler.emit_ins(Instruction::PushVal(Value::Null));
+                    compiler.emit_ins(Instruction::SetVar(Variable::Local(slot)));
+                    (
+                        StoredPlace::plain(Variable::Local(slot)),
+                        LoopType::declared(ty),
+                    )
+                }
+                (ForListVar::Name(name), None) => {
+                    let ty = loop_type(compiler, &Expression::from(Term::Ident(name.clone())));
+                    let var = compiler.emit_find_var(name.clone())?;
+                    (StoredPlace::plain(lvalue_var(compiler, var)?), ty)
+                }
+                (ForListVar::Place(place), _) => {
+                    let place = unparenthesised(place);
+                    refuse_dereferenced_call(compiler, &place)?;
+                    let ty = loop_type(compiler, &place);
+                    let stored = match place_var_without_its_code(compiler, &place, false) {
+                        Err(CompileError::ExpectedLValue) if ends_in_scoped_variable(&place) => {
+                            place_var_without_its_code(compiler, &place, true)?
+                        }
+                        stored => stored?,
+                    };
+                    (stored, ty)
+                }
             };
-            let var = lvalue_var(compiler, var)?;
+            let typed = for_range.input_type.is_some_and(|i| !i.is_empty())
+                || for_range
+                    .var_type
+                    .as_ref()
+                    .is_some_and(|v| !v.input_type.is_empty());
+            let check = match typed {
+                true => None,
+                false => loop_filter(compiler, &declared.path).1,
+            };
             emit_value(compiler, &for_range.start)?;
             emit_value(compiler, &for_range.end)?;
             let head = compiler.new_label();
             let end = compiler.new_label();
-            match &for_range.step {
+            if let Some(step) = &for_range.step {
+                refuse_step_dreammaker_misreads(step)?;
+            }
+            let step = for_range.step.as_ref().filter(|step| {
+                super::fold::value(compiler, step) != Some(super::fold::Constant::Number(1.0))
+            });
+            let exit = Label::Named(end.clone());
+            let store = match step {
                 Some(step) => {
                     emit_value(compiler, step)?;
                     compiler.emit_ins(Instruction::Check3Numbers);
-                    compiler.emit_loop_label(head.clone());
-                    compiler.emit_ins(Instruction::ForRangeStep(Label::Named(end.clone()), var));
+                    Instruction::ForRangeStep(exit, var.var.clone())
                 }
                 None => {
                     compiler.emit_ins(Instruction::Check2Numbers);
-                    compiler.emit_loop_label(head.clone());
-                    compiler.emit_ins(Instruction::ForRange(Label::Named(end.clone()), var));
+                    Instruction::ForRange(exit, var.var.clone())
                 }
+            };
+            compiler.emit_loop_label(head.clone());
+            compiler.explicit_src = var.explicit_src;
+            compiler.emit_ins(store);
+            compiler.end_assignment_statement();
+            if let Some(path) = check {
+                match &for_range.var {
+                    ForListVar::Place(place) => emit_value(compiler, &unparenthesised(place))?,
+                    ForListVar::Name(_) => compiler.emit_ins(Instruction::GetVar(var.var)),
+                }
+                compiler.emit_ins(Instruction::PushVal(Value::Path(path)));
+                compiler.emit_ins(Instruction::IsType);
+                compiler.emit_ins(Instruction::Test);
+                compiler.emit_ins(Instruction::JzLoop(Label::Named(head.clone())));
             }
-            let n = if for_range.step.is_some() { 3 } else { 2 };
+            let n = if step.is_some() { 3 } else { 2 };
             ctx(compiler).cleanups.push(Instruction::PopN(n));
             let res = emit_loop_body(compiler, &for_range.block, &head, &end);
             ctx(compiler).cleanups.pop();
@@ -694,6 +815,10 @@ fn emit_statement_inner(
         Statement::Vars(vars) => {
             let next_line = ctx(compiler).next_line;
             for (i, var) in vars.iter().enumerate() {
+                if let Some((at, _)) = ctx(compiler).later_statics.last().and_then(|l| l.at) {
+                    let later = ctx(compiler).later_statics.last_mut();
+                    later.expect("a block").at = Some((at, i));
+                }
                 let next = if i + 1 == vars.len() {
                     next_line
                 } else {
@@ -825,32 +950,12 @@ fn emit_statement_inner(
             res?;
             compiler.emit_ins(Instruction::Catch(Label::Named(end.clone())));
             compiler.emit_label(catch);
-            ctx(compiler).scopes.push(vec![]);
-            match catch_params.first() {
-                Some(param) => {
-                    let path = param.to_string();
-                    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-                    let name = parts.pop().unwrap_or("e").to_owned();
-                    if parts.first() == Some(&"var") {
-                        parts.remove(0);
-                    }
-                    let ty = if parts.is_empty() {
-                        String::new()
-                    } else {
-                        format!("/{}", parts.join("/"))
-                    };
-                    let slot = ctx(compiler).declare_typed_local(&name, ty);
-                    if !ctx(compiler).loops.is_empty() || ctx(compiler).clear_new_vars {
-                        compiler.emit_ins(Instruction::PushVal(Value::Null));
-                        compiler.emit_ins(Instruction::SetVar(Variable::Local(slot)));
-                    }
-                    compiler.emit_ins(Instruction::SetVar(Variable::Local(slot)));
-                }
-                None => compiler.emit_ins(Instruction::Pop),
+            match &catch_params[..] {
+                [] => compiler.emit_ins(Instruction::Pop),
+                [param] => emit_catch_store(compiler, param)?,
+                _ => return Err(CompileError::TooManyCatchParameters),
             }
-            let res = emit_block(compiler, catch_block);
-            ctx(compiler).scopes.pop();
-            res?;
+            emit_block(compiler, catch_block)?;
             compiler.emit_label(end);
             Ok(())
         }
@@ -927,13 +1032,34 @@ fn emit_statement_inner(
         }
 
         Statement::ForKeyValue(kv) => {
+            refuse_static_loop_variable(&kv.var_type)?;
             super::versions::require(compiler.byond, ByondVersion::is_516, "for (k, v in list)")?;
+            for var in [&kv.key, &kv.value] {
+                if let ForListVar::Place(place) = var {
+                    refuse_dereferenced_loop_place(compiler, &unparenthesised(place))?;
+                }
+            }
+            if let ForListVar::Place(value) = &kv.value {
+                if safe_place(&unparenthesised(value)).is_some() {
+                    return Err(CompileError::UnsupportedStatement(SAFE_KEY_VALUE_VALUE));
+                }
+            }
             ctx(compiler).scopes.push(vec![]);
             let (key, value) = if let Some(var_type) = &kv.var_type {
-                let k = ctx(compiler)
-                    .declare_typed_local(kv.key.as_str(), var_type.type_path.to_string());
-                compiler.emit_ins(Instruction::PushVal(Value::Null));
-                compiler.emit_ins(Instruction::SetVar(Variable::Local(k)));
+                let key = match &kv.key {
+                    ForListVar::Name(key) => {
+                        refuse_visible_name(compiler, key.as_str())?;
+                        let k = ctx(compiler)
+                            .declare_typed_local(key.as_str(), var_type.type_path.to_string());
+                        compiler.emit_ins(Instruction::PushVal(Value::Null));
+                        compiler.emit_ins(Instruction::SetVar(Variable::Local(k)));
+                        LoopVar::Var(Variable::Local(k))
+                    }
+                    ForListVar::Place(place) => {
+                        declare_place_root(compiler, &kv.key, &kv.var_type)?;
+                        LoopVar::Place(unparenthesised(place))
+                    }
+                };
                 let body_line = kv
                     .block
                     .first()
@@ -942,17 +1068,23 @@ fn emit_statement_inner(
                 if let Some(body_line) = body_line {
                     compiler.emit_ins(Instruction::DbgLine(body_line));
                 }
-                let v = ctx(compiler).declare_typed_local(kv.value.as_str(), String::new());
-                compiler.emit_ins(Instruction::PushVal(Value::Null));
-                compiler.emit_ins(Instruction::SetVar(Variable::Local(v)));
+                let value = match &kv.value {
+                    ForListVar::Name(value) => {
+                        refuse_visible_name(compiler, value.as_str())?;
+                        let v = ctx(compiler).declare_typed_local(value.as_str(), String::new());
+                        compiler.emit_ins(Instruction::PushVal(Value::Null));
+                        compiler.emit_ins(Instruction::SetVar(Variable::Local(v)));
+                        LoopVar::Var(Variable::Local(v))
+                    }
+                    ForListVar::Place(value) => LoopVar::Place(unparenthesised(value)),
+                };
                 compiler.emit_ins(Instruction::DbgLine(line));
-                (Variable::Local(k), Variable::Local(v))
+                (key, value)
             } else {
-                let k = compiler.emit_find_var(kv.key.clone())?;
-                let k = lvalue_var(compiler, k)?;
-                let v = compiler.emit_find_var(kv.value.clone())?;
-                let v = lvalue_var(compiler, v)?;
-                (k, v)
+                (
+                    loop_target(compiler, &kv.key)?,
+                    loop_target(compiler, &kv.value)?,
+                )
             };
             compiler.cache = None;
             match &kv.in_list {
@@ -969,25 +1101,56 @@ fn emit_statement_inner(
                     .map(|v| v.input_type)
                     .filter(|i| !i.is_empty())
             });
-            let declared = kv
-                .var_type
-                .as_ref()
-                .map(|v| v.type_path.to_string())
-                .unwrap_or_default();
-            let (filter, check) = match input {
-                Some(input) => (crate::TypeFilter::from_bits_truncate(input.bits()), None),
-                _ => loop_filter(compiler, &declared),
+            let declared = match (&kv.var_type, &kv.key) {
+                (Some(var_type), ForListVar::Name(_)) => {
+                    LoopType::declared(var_type.type_path.to_string())
+                }
+                (None, ForListVar::Name(name)) => {
+                    loop_type(compiler, &Expression::from(Term::Ident(name.clone())))
+                }
+                (_, ForListVar::Place(place)) => loop_type(compiler, &unparenthesised(place)),
             };
-            compiler.emit_ins(Instruction::IterLoad(20, filter));
+            let (filter, check) = match input {
+                Some(input) => (loop_input_filter(input), None),
+                _ => loop_filter(compiler, &declared.path),
+            };
+            compiler.emit_ins(Instruction::IterLoad(crate::IteratorKind::KeyValue, filter));
             let head = compiler.new_label();
             let end = compiler.new_label();
             compiler.emit_loop_label(head.clone());
             compiler.emit_ins(Instruction::IterNext);
-            compiler.emit_ins(Instruction::KeyValueIter(value));
-            compiler.emit_ins(Instruction::SetVar(key.clone()));
+            if let LoopVar::Place(place) = &value {
+                refuse_dereferenced_call(compiler, place)?;
+            }
+            let value = match value {
+                LoopVar::Var(value) => StoredPlace::plain(value),
+                LoopVar::Place(place) if !compiler.byond.evaluates_key_value_value_place() => {
+                    place_var_without_its_code(compiler, &place, true)?
+                }
+                LoopVar::Place(place) => {
+                    compiler.place = true;
+                    let kind = compiler.emit_inner_expr(place)?;
+                    StoredPlace {
+                        explicit_src: compiler.explicit_src,
+                        ..StoredPlace::plain(loop_var(compiler, kind)?)
+                    }
+                }
+            };
+            compiler.explicit_src = value.explicit_src;
+            compiler.emit_ins(Instruction::KeyValueIter(value.var));
+            compiler.end_assignment_statement();
+            match &key {
+                LoopVar::Var(key) => compiler.emit_ins(Instruction::SetVar(key.clone())),
+                LoopVar::Place(place) => emit_store(compiler, place)?,
+            }
             compiler.emit_ins(Instruction::Jz(Label::Named(end.clone())));
             if let Some(path) = check {
-                compiler.emit_ins(Instruction::GetVar(key));
+                match key {
+                    LoopVar::Var(key) => compiler.emit_ins(Instruction::GetVar(key)),
+                    LoopVar::Place(place) => {
+                        emit_value(compiler, &place)?;
+                    }
+                }
                 compiler.emit_ins(Instruction::PushVal(Value::Path(path)));
                 compiler.emit_ins(Instruction::IsType);
                 compiler.emit_ins(Instruction::Test);
@@ -1012,9 +1175,37 @@ fn emit_statement_inner(
         }
 
         Statement::Del(expr) => {
-            emit_value(compiler, expr)?;
             let target = strip_parens(expr);
-            if is_deletable_place(target) {
+            if let Expression::Base { follow, .. } = target {
+                if let Some(Follow::Field(
+                    dreammaker::ast::PropertyAccessKind::Colon
+                    | dreammaker::ast::PropertyAccessKind::SafeColon,
+                    name,
+                )) = follow.last().map(|f| &f.elem)
+                {
+                    if super::procs::is_builtin_const_unless_in_code(compiler, name.as_str()) {
+                        return Err(CompileError::UnsupportedStatement(DEL_COLON_CONSTANT));
+                    }
+                }
+            }
+            emit_value(compiler, expr)?;
+            let cleared_from = compiler.nodes.len();
+            let computed_deref = matches!(target, Expression::Base { term, follow }
+            if matches!(
+                (&term.elem, follow.first().map(|f| &f.elem)),
+                (Term::Expr(_), Some(Follow::Unary(UnaryOp::Dereference)))
+            ));
+            if let Some((_, chain)) = safe_place(target).filter(|(_, chain)| {
+                !computed_deref && chain.deref == 1 && chain.deref_change.is_none()
+            }) {
+                let clear = |var: Variable| vec![Instruction::SetVar(var)];
+                if chain.writable(&SafeWrite::Change(&clear)) {
+                    compiler.emit_ins(Instruction::PushVal(Value::Null));
+                    emit_safe_write(compiler, target, None, SafeWrite::Change(&clear), false)?;
+                }
+            } else if let Some(split) = safe_place(target).filter(|(_, chain)| chain.deref == 0) {
+                emit_safe_clear(compiler, target, split)?;
+            } else if is_deletable_place(target) && clears_place(compiler, target) {
                 compiler.emit_ins(Instruction::PushVal(Value::Null));
                 let kind = compiler.emit_inner_expr(target.clone())?;
                 if kind == EvalKind::ListRef {
@@ -1023,6 +1214,9 @@ fn emit_statement_inner(
                     let var = lvalue_var(compiler, kind)?;
                     compiler.emit_ins(Instruction::SetVar(var));
                 }
+            }
+            if dereferenced(target).is_some() && compiler.nodes.len() == cleared_from {
+                return Err(CompileError::UnsupportedStatement(DEL_COMPUTED_POINTER));
             }
             compiler.emit_ins(Instruction::Del);
             if is_src(target) {
@@ -1137,6 +1331,28 @@ fn emit_var_statement_then(
     Ok(())
 }
 
+fn refuse_visible_name(compiler: &mut Compiler, name: &str) -> Result<(), CompileError> {
+    let builtin = match name {
+        "src" | "usr" | "args" | "world" | "null" => true,
+        "caller" | "callee" => compiler.byond.has_caller_and_callee(),
+        _ => false,
+    };
+    if builtin {
+        return Err(CompileError::BuiltinVarRedefined(name.to_owned()));
+    }
+    refuse_shadowing(compiler, name)
+}
+
+fn refuse_shadowing(compiler: &mut Compiler, name: &str) -> Result<(), CompileError> {
+    if ctx(compiler).find_local(name).is_some()
+        || ctx(compiler).find_static(name).is_some()
+        || compiler.params.iter().any(|param| param == name)
+    {
+        return Err(CompileError::DuplicateDefinition(name.to_owned()));
+    }
+    Ok(())
+}
+
 fn emit_var_statement(
     compiler: &mut Compiler,
     var: &VarStatement,
@@ -1156,6 +1372,11 @@ fn emit_var_statement(
         }
         _ => var,
     };
+    if var.var_type.flags.is_static() {
+        refuse_shadowing(compiler, var.name.as_str())?;
+    } else {
+        refuse_visible_name(compiler, var.name.as_str())?;
+    }
     let folded = match &var.value {
         Some(value) if var.var_type.flags.is_const() => {
             super::fold::value(compiler, value).and_then(super::procs::local_const_value)
@@ -1176,6 +1397,24 @@ fn emit_var_statement(
             }
         };
         let constant = var.var_type.flags.is_const();
+        let reads_object = var.value.as_ref().is_some_and(|value| {
+            let mut found = false;
+            crate::syntax::walk_expression(value, &mut |node| match node {
+                crate::syntax::Node::Follow(Follow::Field(..)) => found = true,
+                crate::syntax::Node::Term(Term::Ident(name)) => {
+                    found |= !compiler.proc.ty.is_root()
+                        && super::procs::member_var(compiler.proc.ty, name.as_str()).is_some()
+                }
+                _ => {}
+            });
+            found
+        });
+        if constant && value.is_none() && reads_object && !compiler.debugger {
+            compiler.warn(
+                crate::diagnostic::Id::LocalConstNotConstant,
+                LOCAL_CONST_NOT_CONSTANT,
+            );
+        }
         let ctx = ctx(compiler);
         ctx.declare_static(var.name.as_str(), ty, value, var.value.clone(), constant);
         if let Some(folded) = folded {
@@ -1193,6 +1432,25 @@ fn emit_var_statement(
         let local = slot_var(compiler);
         compiler.emit_ins(Instruction::PushVal(Value::Null));
         compiler.emit_ins(Instruction::SetVar(local.clone()));
+        if !var.list_sizes.is_empty() {
+            compiler.implicit_type = None;
+            let element = element_of(&var.name, &var.list_sizes);
+            return match &var.value {
+                Some(value) => emit_expr_statement(
+                    compiler,
+                    &Expression::AssignOp {
+                        op: AssignOp::Assign,
+                        lhs: Box::new(element),
+                        rhs: Box::new(value.clone()),
+                    },
+                ),
+                None => {
+                    emit_value(compiler, &element)?;
+                    compiler.emit_ins(Instruction::Pop);
+                    Ok(())
+                }
+            };
+        }
         if let Some(value) = &var.value {
             emit_value(compiler, value)?;
             compiler.emit_ins(Instruction::SetVar(local));
@@ -1201,7 +1459,7 @@ fn emit_var_statement(
         return Ok(());
     }
     let sized_list = matches!(&var.value, Some(Expression::Base { term, .. })
-        if term.location.file == dreammaker::FileId::UNKNOWN && matches!(term.elem, Term::NewPrefab { .. }));
+        if matches!(term.elem, Term::SizedList(_)));
     match &var.value {
         Some(value)
             if sized_list && (!ctx(compiler).loops.is_empty() || ctx(compiler).clear_new_vars) =>
@@ -1228,10 +1486,28 @@ fn emit_var_statement(
             }
         }
     }
+    if !var.list_sizes.is_empty() {
+        emit_value(
+            compiler,
+            &Expression::from(Term::SizedList(var.list_sizes.clone())),
+        )?;
+        let in_range_loop = ctx(compiler)
+            .cleanups
+            .iter()
+            .any(|cleanup| matches!(cleanup, Instruction::PopN(_)));
+        if in_range_loop {
+            compiler.warn_bug(
+                Id::ByondSizedListLeftOnStack,
+                SIZED_LIST_LEFT_BUG,
+                REPRODUCED,
+            );
+        }
+    }
     Ok(())
 }
 
-fn iterator_kind(list: &Expression) -> Option<(u32, &[Expression])> {
+fn iterator_kind(list: &Expression) -> Option<(crate::IteratorKind, &[Expression])> {
+    use crate::IteratorKind;
     let Expression::Base { term, follow } = strip_parens(list) else {
         return None;
     };
@@ -1242,22 +1518,26 @@ fn iterator_kind(list: &Expression) -> Option<(u32, &[Expression])> {
         return None;
     };
     let kind = match name.as_str() {
-        "block" if args.len() == 2 => 6,
-        "block" if (3..=6).contains(&args.len()) => 19,
-        "view" => 7,
-        "oview" => 8,
-        "range" => 13,
-        "orange" => 14,
-        "viewers" => 15,
-        "oviewers" => 16,
-        "hearers" => 17,
-        "ohearers" => 18,
+        "block" if args.len() == 2 => IteratorKind::Block,
+        "block" if (3..=6).contains(&args.len()) => IteratorKind::BlockCoordinates,
+        "view" => IteratorKind::View,
+        "oview" => IteratorKind::OView,
+        "range" => IteratorKind::Range,
+        "orange" => IteratorKind::ORange,
+        "viewers" => IteratorKind::Viewers,
+        "oviewers" => IteratorKind::OViewers,
+        "hearers" => IteratorKind::Hearers,
+        "ohearers" => IteratorKind::OHearers,
         _ => return None,
     };
-    if args.len() > 2 && kind != 19 {
+    if args.len() > 2 && kind != IteratorKind::BlockCoordinates {
         return None;
     }
     Some((kind, args))
+}
+
+fn loop_input_filter(input: dreammaker::ast::InputType) -> crate::TypeFilter {
+    crate::TypeFilter::from_bits_truncate(input.bits() & u32::from(u16::MAX))
 }
 
 fn loop_filter(compiler: &Compiler, ty: &str) -> (crate::TypeFilter, Option<String>) {
@@ -1265,16 +1545,24 @@ fn loop_filter(compiler: &Compiler, ty: &str) -> (crate::TypeFilter, Option<Stri
     if ty.is_empty() {
         return (F::empty(), None);
     }
-    let ty = match ty.strip_prefix("/list") {
-        Some(rest) if rest.starts_with('/') => {
-            if compiler.proc.tree.find(rest).is_some() {
-                rest
-            } else {
-                "/list"
-            }
-        }
-        _ => ty,
-    };
+    if is_list_path(ty) {
+        let element: String = ty
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != "list")
+            .map(|part| format!("/{part}"))
+            .collect();
+        let (filter, check) = match compiler.proc.tree.find(&element) {
+            _ if element == "/world" => return (F::empty(), None),
+            Some(_) if !element.is_empty() => element_filter(compiler, &element),
+            _ => (F::empty(), None),
+        };
+        return (filter, check.or_else(|| Some("/list".to_owned())));
+    }
+    element_filter(compiler, ty)
+}
+
+fn element_filter(compiler: &Compiler, ty: &str) -> (crate::TypeFilter, Option<String>) {
+    use crate::TypeFilter as F;
     let path = compiler
         .proc
         .tree
@@ -1297,8 +1585,8 @@ fn loop_filter(compiler: &Compiler, ty: &str) -> (crate::TypeFilter, Option<Stri
     } else {
         F::empty()
     };
-    let exact = matches!(path.as_str(), "/mob" | "/turf" | "/area");
-    (filter, if exact { None } else { Some(path) })
+    let unchecked = matches!(path.as_str(), "/mob" | "/turf" | "/area" | "/world");
+    (filter, if unchecked { None } else { Some(path) })
 }
 
 pub(super) fn implied_for(compiler: &Compiler, ty: &str, name: &str) -> Option<super::Implied> {
@@ -1319,6 +1607,158 @@ fn implicit_type_for(compiler: &Compiler, ty: &str) -> Option<String> {
     match found {
         None if compiler.debugger => Some(ty.to_owned()),
         found => found,
+    }
+}
+
+#[derive(Default)]
+struct LoopType {
+    path: String,
+    checked_in_world_loop: bool,
+}
+
+impl LoopType {
+    fn declared(path: impl Into<String>) -> LoopType {
+        LoopType {
+            path: path.into(),
+            checked_in_world_loop: false,
+        }
+    }
+}
+
+const BUILTIN_LOOP_TYPES: [(&str, &str, &str, bool); 16] = [
+    ("/atom", "contents", "/list", false),
+    ("/atom", "appearance", "/image", true),
+    ("/atom", "icon", "", false),
+    ("/atom", "transform", "/matrix", true),
+    ("/atom/movable", "particles", "/particles", true),
+    ("/mob", "group", "/list/mob", false),
+    ("/world", "mob", "", false),
+    ("/world", "params", "/list", false),
+    ("/sound", "atom", "", false),
+    ("/image", "appearance", "/image", true),
+    ("/image", "icon", "", false),
+    ("/image", "transform", "/matrix", true),
+    ("/image", "verbs", "/list", false),
+    ("/callee", "args", "/list", false),
+    ("/callee", "usr", "/mob", false),
+    ("/pixloc", "loc", "/turf", false),
+];
+
+const COLON_LOOP_TYPES: [(&str, &str); 4] = [
+    ("contents", "/list"),
+    ("dir", ""),
+    ("loc", "/atom"),
+    ("mob", "/mob"),
+];
+
+fn loop_type(compiler: &Compiler, place: &Expression) -> LoopType {
+    if safe_place(place).is_some() || is_untyped_place(place) {
+        return LoopType::default();
+    }
+    let ctx = &compiler.proc;
+    let implicit = bare_name(place).filter(|name| {
+        ctx.find_local(name).is_none()
+            && ctx.find_static(name).is_none()
+            && !compiler.params.iter().any(|p| p == name)
+    });
+    match implicit {
+        Some("usr") => return LoopType::declared("/mob"),
+        Some("args") => return LoopType::declared("/list"),
+        Some("src") if ctx.ty.is_root() => return LoopType::default(),
+        Some("src") => return LoopType::declared(ctx.ty.get().path.clone()),
+        _ => {}
+    }
+    let colon = colon_declaration(compiler, place);
+    if let Some(colon) = colon.as_ref().filter(|c| c.untyped_receiver) {
+        let builtin = colon.decl.get().location.file == dreammaker::FileId::BUILTINS;
+        let found = place_name(place)
+            .and_then(|name| COLON_LOOP_TYPES.iter().find(|(var, _)| *var == name))
+            .filter(|_| builtin);
+        if let Some((_, path)) = found {
+            return LoopType::declared(*path);
+        }
+    }
+    let Some(path) = super::procs::declared_type_path(compiler, place).or_else(|| {
+        colon
+            .as_ref()
+            .map(|colon| colon.decl.get().var_type.type_path.to_string())
+    }) else {
+        return LoopType::default();
+    };
+    let builtin = super::procs::declared_member(compiler, place)
+        .or(colon.map(|colon| colon.decl))
+        .filter(|_| bare_name(place).is_none_or(|name| ctx.find_static(name).is_none()))
+        .filter(|decl| decl.get().location.file == dreammaker::FileId::BUILTINS)
+        .zip(place_name(place))
+        .and_then(|(decl, name)| {
+            let owner = &decl.ty().get().path;
+            BUILTIN_LOOP_TYPES
+                .iter()
+                .find(|(ty, var, ..)| ty == owner && *var == name)
+        });
+    match builtin {
+        Some(&(_, _, path, checked_in_world_loop)) => LoopType {
+            path: path.to_owned(),
+            checked_in_world_loop,
+        },
+        None => LoopType::declared(path),
+    }
+}
+
+fn is_untyped_place(place: &Expression) -> bool {
+    let Expression::Base { term, follow } = place else {
+        return false;
+    };
+    let receiver = follow
+        .split_last()
+        .map_or(&[][..], |(_, receiver)| receiver);
+    !matches!(
+        term.elem,
+        Term::Ident(_) | Term::GlobalIdent(_) | Term::Prefab(_)
+    ) || follow.iter().any(|f| matches!(f.elem, Follow::Call(..)))
+        || receiver
+            .iter()
+            .any(|f| matches!(f.elem, Follow::Index(..) | Follow::StaticField(_)))
+}
+
+struct ColonDeclaration<'a> {
+    decl: dreammaker::objtree::VarDeclarationRef<'a>,
+    untyped_receiver: bool,
+}
+
+fn colon_declaration<'a>(
+    compiler: &Compiler<'a>,
+    place: &Expression,
+) -> Option<ColonDeclaration<'a>> {
+    use dreammaker::ast::PropertyAccessKind as K;
+    let Expression::Base { term, follow } = place else {
+        return None;
+    };
+    let (last, base) = follow.split_last()?;
+    let Follow::Field(K::Colon, name) = &last.elem else {
+        return None;
+    };
+    let base = Expression::Base {
+        term: term.clone(),
+        follow: base.to_vec().into_boxed_slice(),
+    };
+    let receiver = super::procs::expr_type(compiler, &base);
+    let decl = super::procs::colon_var(compiler, receiver, name.as_str())?;
+    let untyped_receiver =
+        receiver.is_none_or(|ty| super::procs::member_var(ty, name.as_str()).is_none());
+    Some(ColonDeclaration {
+        decl,
+        untyped_receiver,
+    })
+}
+
+fn place_name(place: &Expression) -> Option<&str> {
+    let Expression::Base { term, follow } = place else {
+        return None;
+    };
+    match (follow.last().map(|f| &f.elem), &term.elem) {
+        (Some(Follow::Field(_, name)), _) | (None, Term::Ident(name)) => Some(name.as_str()),
+        _ => None,
     }
 }
 
@@ -1438,12 +1878,387 @@ fn unparenthesised(expr: &Expression) -> Expression {
     expr.clone()
 }
 
+fn emit_catch_store(compiler: &mut Compiler, param: &Expression) -> Result<(), CompileError> {
+    let declarations = crate::syntax::catch_declarations(std::slice::from_ref(param));
+    for var in &declarations {
+        if var.var_type.flags.is_const() {
+            return Err(CompileError::ExpectedLValue);
+        }
+        if var.name.as_str() == "global" && var.var_type.type_path.is_empty() {
+            return Err(CompileError::UnsupportedStatement(CATCH_GLOBAL_MALFORMED));
+        }
+        let statement = VarStatement {
+            var_type: var.var_type.clone(),
+            name: var.name.clone(),
+            value: None,
+            list_sizes: Default::default(),
+        };
+        emit_var_statement(compiler, &statement, false)?;
+    }
+    let place = unparenthesised(param);
+    let (term, follow) = match &place {
+        Expression::Base { term, follow } => (term, follow),
+        Expression::AssignOp { .. } => return Err(CompileError::UnsupportedStatement(CATCH_SKIPS)),
+        _ => return Err(CompileError::ExpectedLValue),
+    };
+    let operator = follow
+        .last()
+        .is_some_and(|f| matches!(f.elem, Follow::Unary(op) if op != UnaryOp::Dereference));
+    if operator || !follow.is_empty() && matches!(term.elem, Term::CatchVar(_)) {
+        return Err(CompileError::UnsupportedStatement(CATCH_SKIPS));
+    }
+    if follow.is_empty() {
+        match &term.elem {
+            Term::Ident(_) | Term::GlobalIdent(_) | Term::CatchVar(_) => {}
+            Term::Null | Term::ParentCall(_) | Term::SelfCall(_) => {
+                return Err(CompileError::UnsupportedStatement(CATCH_THROUGH_CACHE))
+            }
+            Term::Call(..)
+            | Term::GlobalCall(..)
+            | Term::List(_)
+            | Term::Alist(_)
+            | Term::Locate { .. }
+            | Term::Input { .. }
+            | Term::Pick(_)
+            | Term::DynamicCall(..)
+            | Term::NewImplicit { .. }
+            | Term::NewPrefab { .. }
+            | Term::NewMiniExpr { .. } => {
+                return Err(CompileError::UnsupportedStatement(CATCH_SKIPS))
+            }
+            _ => return Err(CompileError::ExpectedLValue),
+        }
+    }
+    let place = match &term.elem {
+        Term::CatchVar(var) if var.then_dot || !var.sizes.is_empty() => {
+            return Err(CompileError::UnsupportedStatement(CATCH_THROUGH_CACHE))
+        }
+        Term::CatchVar(var) => Expression::from(Term::Ident(var.name.clone())),
+        Term::Ident(name) if name.as_str() == "global" && follow.is_empty() => {
+            return Err(CompileError::UnsupportedStatement(CATCH_GLOBAL_MALFORMED))
+        }
+        _ => place.clone(),
+    };
+    let through_cache = matches!(&place, Expression::Base { term, follow }
+        if matches!(term.elem, Term::GlobalIdent(_)) && !follow.is_empty()
+            || follow.iter().any(|f| f.elem.is_safe() || matches!(&f.elem, Follow::Field(_, name) if name.as_str() == ".")));
+    if through_cache {
+        return Err(CompileError::UnsupportedStatement(CATCH_THROUGH_CACHE));
+    }
+    let (stored, evaluates) = match place_var_unevaluated(compiler, &place, false) {
+        Err(CompileError::ExpectedLValue) if ends_in_scoped_variable(&place) => {
+            place_var_unevaluated(compiler, &place, true)?
+        }
+        stored => stored?,
+    };
+    if evaluates {
+        return Err(CompileError::UnsupportedStatement(CATCH_THROUGH_CACHE));
+    }
+    compiler.emit_ins(Instruction::SetVar(stored.var));
+    Ok(())
+}
+
+const CATCH_GLOBAL_MALFORMED: &str =
+    "`catch(global)`, `catch(var/global)`, or `catch(list(global))`, because DreamMaker generates malformed bytecode for them";
+const CATCH_SKIPS: &str = "`catch` parameter with an operator, assignment, initializer, or proc call (such as `catch(a++)`, `catch(var/e = f())`, or `catch(list(a))`): DreamMaker stores the exception and skips evaluating the rest";
+const CATCH_THROUGH_CACHE: &str = "`catch` parameter that requires evaluation (such as `catch(L[1])`, `catch(a.f().n)`, `catch(a?.n)`, or `catch(null)`): DreamMaker skips evaluating the target and stores the exception through whatever the cache last held";
+
+fn is_var_chain(expr: &Expression) -> bool {
+    use dreammaker::ast::PropertyAccessKind as K;
+    let Expression::Base { term, follow } = expr else {
+        return false;
+    };
+    matches!(
+        term.elem,
+        Term::Ident(_) | Term::GlobalIdent(_) | Term::Null
+    ) && follow
+        .iter()
+        .all(|f| matches!(f.elem, Follow::Field(K::Dot | K::Colon, _)))
+}
+
+enum LoopVar<V> {
+    Var(V),
+    Place(Expression),
+}
+
+fn emit_store(compiler: &mut Compiler, place: &Expression) -> Result<(), CompileError> {
+    if let Some(split) = safe_place(place) {
+        return emit_safe_loop_store(compiler, place, split);
+    }
+    compiler.place = false;
+    let kind = compiler.emit_inner_expr(place.clone())?;
+    if kind == EvalKind::ListRef {
+        compiler.emit_ins(Instruction::ListSet);
+        return Ok(());
+    }
+    let var = loop_var(compiler, kind)?;
+    compiler.emit_ins(Instruction::SetVar(var));
+    compiler.end_assignment_statement();
+    Ok(())
+}
+
+fn loop_var(compiler: &mut Compiler, kind: EvalKind) -> Result<Variable, CompileError> {
+    match kind {
+        EvalKind::Var(Variable::Null) => Ok(Variable::Null),
+        kind => lvalue_var(compiler, kind),
+    }
+}
+
+fn loop_target(
+    compiler: &mut Compiler,
+    var: &ForListVar,
+) -> Result<LoopVar<Variable>, CompileError> {
+    match var {
+        ForListVar::Name(name) => {
+            let kind = compiler.emit_find_var(name.clone())?;
+            Ok(LoopVar::Var(lvalue_var(compiler, kind)?))
+        }
+        ForListVar::Place(place) => {
+            let place = unparenthesised(place);
+            refuse_dereferenced_proc_call(compiler, &place)?;
+            Ok(LoopVar::Place(place))
+        }
+    }
+}
+
+struct StoredPlace {
+    var: Variable,
+    explicit_src: bool,
+}
+
+impl StoredPlace {
+    fn plain(var: Variable) -> StoredPlace {
+        StoredPlace {
+            var,
+            explicit_src: false,
+        }
+    }
+}
+
+fn dereferenced(place: &Expression) -> Option<(&Term, &[Spanned<Follow>])> {
+    let Expression::Base { term, follow } = place else {
+        return None;
+    };
+    match follow.split_last() {
+        Some((last, operand)) if matches!(last.elem, Follow::Unary(UnaryOp::Dereference)) => {
+            Some((&term.elem, operand))
+        }
+        _ => None,
+    }
+}
+
+fn refuse_dereferenced_proc_call(
+    compiler: &Compiler,
+    place: &Expression,
+) -> Result<(), CompileError> {
+    let Some((term, operand)) = dereferenced(place) else {
+        return Ok(());
+    };
+    let user_proc = |ty: dreammaker::objtree::TypeRef, name: &Ident| {
+        ty.get_proc_declaration(name.as_str())
+            .is_some_and(|d| !d.location.is_builtins())
+    };
+    let calls_a_proc = match (operand.last(), term) {
+        (Some(_), Term::Expr(_)) => false,
+        (Some(last), _) => matches!(last.elem, Follow::Call(..)),
+        (None, Term::SelfCall(_)) => true,
+        (None, Term::Call(name, _)) => user_proc(compiler.proc.ty, name),
+        (None, Term::GlobalCall(name, _)) => user_proc(compiler.proc.tree.root(), name),
+        (None, _) => false,
+    };
+    if calls_a_proc {
+        return Err(CompileError::ExpectedLValue);
+    }
+    Ok(())
+}
+
+fn refuse_static_loop_variable(
+    var_type: &Option<dreammaker::ast::VarType>,
+) -> Result<(), CompileError> {
+    match var_type {
+        Some(var_type) if var_type.flags.is_static() || var_type.flags.is_const() => {
+            Err(CompileError::UnsupportedStatement(STATIC_LOOP_VARIABLE))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn refuse_dereferenced_loop_place(
+    compiler: &Compiler,
+    place: &Expression,
+) -> Result<(), CompileError> {
+    let Some((term, operand)) = dereferenced(place) else {
+        return Ok(());
+    };
+    let operand = unparenthesised(&Expression::Base {
+        term: Box::new(Spanned::new(dreammaker::Location::UNKNOWN, term.clone())),
+        follow: operand.into(),
+    });
+    let Expression::Base { term, follow } = &operand else {
+        return Ok(());
+    };
+    if matches!(follow.last().map(|f| &f.elem), Some(Follow::Index(..))) {
+        return Err(CompileError::UnsupportedStatement(
+            DEREFERENCED_LOOP_ELEMENT,
+        ));
+    }
+    if safe_place(place).is_some_and(|(_, c)| c.deref_change.is_some() || c.deref >= 2) {
+        return Err(CompileError::UnsupportedStatement(
+            DEREFERENCED_SAFE_CHANGE_LOOP,
+        ));
+    }
+    let relative_call =
+        follow.is_empty() && matches!(term.elem, Term::ParentCall(_) | Term::SelfCall(_));
+    let field_chain = matches!(
+        term.elem,
+        Term::Ident(_) | Term::GlobalIdent(_) | Term::Null
+    ) && follow.iter().all(|f| matches!(f.elem, Follow::Field(..)));
+    let computed = !compiler.byond.keeps_loop_variable_deref_chain() && !field_chain;
+    if relative_call || computed {
+        return Err(CompileError::UnsupportedStatement(DEREFERENCED_LOOP_RESULT));
+    }
+    Ok(())
+}
+
+fn refuse_dereferenced_call(compiler: &Compiler, place: &Expression) -> Result<(), CompileError> {
+    refuse_dereferenced_proc_call(compiler, place)?;
+    let Some((term, operand)) = dereferenced(place) else {
+        return Ok(());
+    };
+    if compiler.byond.keeps_loop_variable_deref_chain() {
+        return Ok(());
+    }
+    let named = matches!(
+        term,
+        Term::Ident(_) | Term::GlobalIdent(_) | Term::Prefab(_)
+    );
+    let parent_call = matches!(term, Term::ParentCall(_)) && operand.is_empty();
+    let computed_inside = operand.iter().any(|f| matches!(f.elem, Follow::Call(..)))
+        || operand[..operand.len().saturating_sub(1)]
+            .iter()
+            .any(|f| matches!(f.elem, Follow::Index(..)));
+    if (!named && !parent_call) || computed_inside {
+        return Err(CompileError::ExpectedLValue);
+    }
+    Ok(())
+}
+
+fn refuse_step_dreammaker_misreads(step: &Expression) -> Result<(), CompileError> {
+    let Expression::Base { term, follow } = step else {
+        return Ok(());
+    };
+    if matches!(term.elem, Term::ParentCall(_) | Term::SelfCall(_)) && follow.is_empty() {
+        return Err(CompileError::UnsupportedStatement(STEP_CALL_CRASHES));
+    }
+    let simple_base = matches!(
+        term.elem,
+        Term::Ident(_)
+            | Term::GlobalIdent(_)
+            | Term::Null
+            | Term::Int(_)
+            | Term::Float(_)
+            | Term::String(_)
+            | Term::Resource(_)
+    );
+    let Some((last, before)) = follow.split_last() else {
+        return Ok(());
+    };
+    let plain_fields = before.iter().all(|f| {
+        matches!(
+            f.elem,
+            Follow::Field(PropertyAccessKind::Dot | PropertyAccessKind::Colon, _)
+        )
+    });
+    if !simple_base || !plain_fields {
+        return Ok(());
+    }
+    match last.elem {
+        Follow::Call(PropertyAccessKind::Dot | PropertyAccessKind::Colon, ..) => {
+            Err(CompileError::UnsupportedStatement(STEP_CALL_CRASHES))
+        }
+        Follow::Index(ListAccessKind::Normal, _)
+        | Follow::Unary(UnaryOp::PostIncr | UnaryOp::PostDecr) => {
+            Err(CompileError::UnsupportedStatement(STEP_SUFFIX))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn element_of(name: &Ident, sizes: &[Expression]) -> Expression {
+    Expression::Base {
+        term: Box::new(Spanned::new(
+            dreammaker::Location::UNKNOWN,
+            Term::Ident(name.clone()),
+        )),
+        follow: sizes
+            .iter()
+            .map(|size| {
+                Spanned::new(
+                    dreammaker::Location::UNKNOWN,
+                    Follow::Index(ListAccessKind::Normal, Box::new(size.clone())),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn declare_place_root(
+    compiler: &mut Compiler,
+    var: &ForListVar,
+    var_type: &Option<dreammaker::ast::VarType>,
+) -> Result<(), CompileError> {
+    let (ForListVar::Place(_), Some(var_type), Some(name)) = (var, var_type, var.declared_name())
+    else {
+        return Ok(());
+    };
+    refuse_visible_name(compiler, name.as_str())?;
+    let slot = ctx(compiler).declare_typed_local(name.as_str(), var_type.type_path.to_string());
+    compiler.emit_ins(Instruction::PushVal(Value::Null));
+    compiler.emit_ins(Instruction::SetVar(Variable::Local(slot)));
+    Ok(())
+}
+
+fn place_var_without_its_code(
+    compiler: &mut Compiler,
+    place: &Expression,
+    in_place: bool,
+) -> Result<StoredPlace, CompileError> {
+    let (stored, evaluates) = place_var_unevaluated(compiler, place, in_place)?;
+    match evaluates {
+        true => Err(CompileError::UnsupportedStatement(LOOP_PLACE_CODE)),
+        false => Ok(stored),
+    }
+}
+
+fn place_var_unevaluated(
+    compiler: &mut Compiler,
+    place: &Expression,
+    in_place: bool,
+) -> Result<(StoredPlace, bool), CompileError> {
+    let (mut var, mut evaluates, explicit_src) = compiler.speculate(|compiler, start| {
+        compiler.place = in_place;
+        let kind = compiler.emit_inner_expr(place.clone())?;
+        let var = loop_var(compiler, kind)?;
+        Ok::<_, CompileError>((var, compiler.nodes.len() > start, compiler.explicit_src))
+    })?;
+    if super::unary::is_dereference(&var) && !compiler.byond.keeps_loop_variable_deref_chain() {
+        while let Variable::SetCache(_, field) = var {
+            var = *field;
+            evaluates = true;
+        }
+    }
+    Ok((StoredPlace { var, explicit_src }, evaluates))
+}
+
+fn ends_in_scoped_variable(place: &Expression) -> bool {
+    matches!(place, Expression::Base { follow, .. }
+        if matches!(follow.last().map(|f| &f.elem), Some(Follow::StaticField(_))))
+}
+
 fn lvalue_var(compiler: &mut Compiler, kind: EvalKind) -> Result<Variable, CompileError> {
     match kind {
-        EvalKind::Var(var) if super::is_writable(&var) => Ok(var),
-        EvalKind::Field(builder, field) => {
-            Ok(builder.get_field(crate::operands::DMString(field.into())))
-        }
+        EvalKind::Var(var) if compiler.is_writable(&var) => Ok(var),
+        EvalKind::Field(builder, field) => compiler.written_field(builder, field),
         EvalKind::ListRef => {
             compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
             compiler.emit_ins(Instruction::SetVar(Variable::Cache));
@@ -1453,11 +2268,39 @@ fn lvalue_var(compiler: &mut Compiler, kind: EvalKind) -> Result<Variable, Compi
     }
 }
 
+fn clears_place(compiler: &mut Compiler, place: &Expression) -> bool {
+    compiler.speculate(
+        |compiler, _| match compiler.emit_inner_expr(place.clone()) {
+            Ok(EvalKind::Var(var)) => compiler.is_writable(&var),
+            Ok(EvalKind::Field(builder, field)) => {
+                if compiler.is_constant_field(&field) {
+                    return false;
+                }
+                let mut var = builder.get_field(field);
+                while let Variable::SetCache(_, rest) = var {
+                    var = *rest;
+                }
+                match &var {
+                    Variable::Global(_) => compiler.is_writable(&var),
+                    _ => true,
+                }
+            }
+            Ok(EvalKind::ListRef) => true,
+            _ => false,
+        },
+    )
+}
+
 fn is_deletable_place(expr: &Expression) -> bool {
     let Expression::Base { term, follow } = expr else {
         return false;
     };
+    let last = follow.len().saturating_sub(1);
     match follow.last().map(|f| &f.elem) {
+        Some(Follow::Unary(UnaryOp::Dereference)) => is_deletable_place(&Expression::Base {
+            term: term.clone(),
+            follow: follow[..last].to_vec().into_boxed_slice(),
+        }),
         None => match &term.elem {
             Term::Ident(name) => name.as_str() != "world",
             Term::GlobalIdent(_) => true,
@@ -1468,10 +2311,17 @@ fn is_deletable_place(expr: &Expression) -> bool {
             name,
         )) => {
             !matches!(name.as_str(), "type" | "parent_type")
-                && follow[..follow.len() - 1]
-                    .iter()
-                    .all(|f| matches!(f.elem, Follow::Field(..)))
+                && follow[..last].iter().all(|f| {
+                    matches!(
+                        f.elem,
+                        Follow::Field(..)
+                            | Follow::StaticField(_)
+                            | Follow::Call(..)
+                            | Follow::Index(dreammaker::ast::ListAccessKind::Normal, _)
+                    )
+                })
         }
+        Some(Follow::StaticField(_)) => true,
         Some(Follow::Index(dreammaker::ast::ListAccessKind::Normal, _)) => true,
         _ => false,
     }
@@ -1498,6 +2348,8 @@ pub(super) struct SafeChain {
     last: Vec<Follow>,
     index: Option<Expression>,
     untyped: Vec<bool>,
+    deref: usize,
+    deref_change: Option<UnaryOp>,
 }
 
 pub(super) enum SafeWrite<'w> {
@@ -1518,6 +2370,25 @@ pub(super) fn is_safe_follow(f: &Follow) -> bool {
 
 pub(super) fn safe_chain(follow: &[Follow]) -> Option<SafeChain> {
     use dreammaker::ast::{ListAccessKind as L, PropertyAccessKind as K};
+    let mut end = follow.len();
+    while end > 0 && matches!(follow[end - 1], Follow::Unary(UnaryOp::Dereference)) {
+        end -= 1;
+    }
+    let deref = follow.len() - end;
+    let deref_change = if deref > 0 {
+        match follow.get(end.wrapping_sub(1)) {
+            Some(Follow::Unary(
+                op @ (UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr),
+            )) => {
+                end -= 1;
+                Some(*op)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let follow = &follow[..end];
     let mut segments: Vec<Vec<Follow>> = vec![];
     let mut untyped = vec![];
     let mut index = None;
@@ -1546,7 +2417,9 @@ pub(super) fn safe_chain(follow: &[Follow]) -> Option<SafeChain> {
                 segments.last_mut()?.push(f.clone())
             }
             Follow::Index(L::Normal, e) if last => index = Some((**e).clone()),
-            Follow::Index(L::Normal, _) => segments.last_mut()?.push(f.clone()),
+            Follow::Index(L::Normal, _) | Follow::StaticField(_) => {
+                segments.last_mut()?.push(f.clone())
+            }
             Follow::Index(L::Safe, e) if last => {
                 segments.push(vec![]);
                 index = Some((**e).clone())
@@ -1556,20 +2429,75 @@ pub(super) fn safe_chain(follow: &[Follow]) -> Option<SafeChain> {
         }
     }
     let last = segments.pop()?;
-    let calls = |s: &Vec<Follow>| s.iter().filter(|f| matches!(f, Follow::Call(..))).count();
-    if segments.iter().any(|s| calls(s) > 1) {
-        return None;
-    }
     Some(SafeChain {
         segments,
         last,
         index,
         untyped,
+        deref,
+        deref_change,
     })
 }
 
-fn safe_place(expr: &Expression) -> Option<(Expression, SafeChain)> {
-    let Expression::Base { term, follow } = expr else {
+pub(super) fn flatten_deref_operand(expr: &Expression) -> Expression {
+    let stripped = strip_parens(expr);
+    let Expression::Base { term, follow } = stripped else {
+        return stripped.clone();
+    };
+    let unwraps = match follow.as_ref() {
+        [deref] if matches!(deref.elem, Follow::Unary(UnaryOp::Dereference)) => Some(true),
+        [change]
+            if matches!(
+                change.elem,
+                Follow::Unary(
+                    UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
+                )
+            ) =>
+        {
+            Some(false)
+        }
+        [change, deref]
+            if matches!(
+                change.elem,
+                Follow::Unary(
+                    UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
+                )
+            ) && matches!(deref.elem, Follow::Unary(UnaryOp::Dereference)) =>
+        {
+            Some(false)
+        }
+        _ => None,
+    };
+    if let (Some(deref_only), Term::Expr(inner)) = (unwraps, &term.elem) {
+        let inner = flatten_deref_operand(inner);
+        if let Expression::Base {
+            term: inner_term,
+            follow: inner_follow,
+        } = &inner
+        {
+            let plain = !inner_follow
+                .iter()
+                .any(|f| matches!(f.elem, Follow::Unary(_)));
+            if plain
+                || (deref_only
+                    && (super::unary::is_safe_change(inner_follow)
+                        || super::unary::is_safe_deref(inner_follow)))
+            {
+                let combined: Box<[_]> =
+                    inner_follow.iter().chain(follow.iter()).cloned().collect();
+                return Expression::Base {
+                    term: inner_term.clone(),
+                    follow: combined,
+                };
+            }
+        }
+    }
+    stripped.clone()
+}
+
+pub(super) fn safe_place(expr: &Expression) -> Option<(Expression, SafeChain)> {
+    let flat = flatten_deref_operand(expr);
+    let Expression::Base { term, follow } = &flat else {
         return None;
     };
     let first = follow.iter().position(|f| is_safe_follow(&f.elem))?;
@@ -1582,7 +2510,24 @@ fn safe_place(expr: &Expression) -> Option<(Expression, SafeChain)> {
     Some((base, chain))
 }
 
+impl SafeWrite<'_> {
+    fn assigns_into(&self) -> bool {
+        match self {
+            SafeWrite::Change(write) => write(Variable::Cache)
+                .iter()
+                .any(|ins| matches!(ins, Instruction::AssignInto(_))),
+            _ => false,
+        }
+    }
+}
+
 impl SafeChain {
+    fn has_segment_with_several_calls(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|s| s.iter().filter(|f| matches!(f, Follow::Call(..))).count() > 1)
+    }
+
     fn fields(&self) -> Option<Vec<String>> {
         self.last
             .iter()
@@ -1609,7 +2554,14 @@ impl SafeChain {
             (Some(_), SafeWrite::Logical { .. }) => true,
             (None, SafeWrite::Assign) => self.index.is_some(),
             (None, _) => {
-                self.index.is_some() || matches!(self.last.last(), Some(Follow::Field(..)))
+                self.index.is_some()
+                    || matches!(
+                        self.last.last(),
+                        Some(Follow::Field(..) | Follow::StaticField(_))
+                    )
+                    || self.deref > 0
+                        && self.deref_change.is_none()
+                        && matches!(self.last.last(), Some(Follow::Call(..)))
             }
         }
     }
@@ -1661,16 +2613,46 @@ fn chain_type<'a>(
             Follow::Field(kind, name) => (
                 super::procs::field_var(compiler, ty, *kind, name.as_str(), after)
                     .and_then(|d| super::procs::declared_type(compiler, &d.get().var_type)),
-                After::Typed,
+                after.after_field(ty),
             ),
             Follow::Index(..) => (None, After::Index),
             Follow::Call(access, name, _) => {
                 super::procs::call_result(compiler, ty, *access, name.as_str())
             }
+            Follow::StaticField(name) => (
+                super::procs::scope_var(compiler, ty, name.as_str())
+                    .and_then(|d| super::procs::declared_type(compiler, &d.get().var_type)),
+                After::Typed,
+            ),
             _ => (None, After::Typed),
         };
     }
     (ty, after)
+}
+
+fn check_written_fields<'a>(
+    compiler: &Compiler<'a>,
+    ty: Option<dreammaker::objtree::TypeRef<'a>>,
+    after: super::procs::After,
+    fields: &[Follow],
+    written: bool,
+) -> Result<(), CompileError> {
+    let (mut ty, mut after, mut named) = (ty, after, false);
+    for (at, f) in fields.iter().enumerate() {
+        let Follow::Field(kind, name) = f else {
+            unreachable!("only fields")
+        };
+        let decl = super::procs::field_var(compiler, ty, *kind, name.as_str(), after);
+        super::procs::check_field(compiler, after, named, *kind, name.as_str(), decl.is_some())?;
+        let field = super::procs::field_of(compiler, (ty, after), name.to_string());
+        if written && at + 1 == fields.len() {
+            compiler.refuse_constant(field)?;
+        }
+        named = named && super::procs::names_declared((ty, after), name.as_str());
+        after = after.after_field(ty);
+        ty = decl.and_then(|d| super::procs::declared_type(compiler, &d.get().var_type));
+    }
+    Ok(())
 }
 
 fn fields_var<'a>(
@@ -1690,24 +2672,76 @@ fn fields_var<'a>(
             unreachable!("only fields")
         };
         let decl = super::procs::field_var(compiler, ty, *kind, name.as_str(), after);
-        let mut field = name.as_str().as_bytes().to_vec();
-        if let Some(decl) = decl.filter(|d| {
+        let field = match decl.filter(|d| {
             super::procs::is_global_member(d)
                 && matches!(kind, PropertyAccessKind::Dot | PropertyAccessKind::Colon)
         }) {
-            field = super::chain_builder::STATIC_MARKER.to_vec();
-            field.extend_from_slice(name.as_str().as_bytes());
-            field.push(0);
-            field.extend_from_slice(decl.ty().get().path.as_bytes());
-        }
-        builder.append(crate::operands::DMString(field));
+            Some(decl) => Field::Static(crate::operands::GlobalVar::named(
+                name.as_str().as_bytes(),
+                Some(crate::operands::StaticScope::of_type(&decl.ty().get().path)),
+            )),
+            None => Field::Named(name.as_str().to_owned()),
+        };
+        builder.append(field);
+        after = after.after_field(ty);
         ty = decl.and_then(|d| super::procs::declared_type(compiler, &d.get().var_type));
-        after = super::procs::After::Typed;
     }
-    builder.get_field(crate::operands::DMString(last.as_str().as_bytes().to_vec()))
+    builder.get_field(Field::Named(last.as_str().to_owned()))
+}
+
+type ChainStart<'a> = (
+    Option<dreammaker::objtree::TypeRef<'a>>,
+    super::procs::After,
+);
+
+fn emit_safe_segments<'a>(
+    compiler: &mut Compiler<'a>,
+    segments: Vec<Vec<Follow>>,
+    untyped: &[bool],
+    start: ChainStart<'a>,
+    jump: impl Fn(Label) -> Instruction,
+) -> Result<(Vec<String>, ChainStart<'a>), CompileError> {
+    let (mut ty, mut after) = start;
+    let mut untyped = untyped.iter();
+    let mut ends = vec![];
+    for segment in segments {
+        if untyped.next() == Some(&true) {
+            ty = None;
+        }
+        let end = compiler.new_label();
+        compiler.emit_ins(jump(Label::Named(end.clone())));
+        compiler.emit_ins(Instruction::PushCache);
+        ends.push(end);
+        let at = (ty, after);
+        (ty, after) = chain_type(compiler, ty, after, &segment);
+        let start = compiler.nodes.len();
+        let kind = super::follow::emit_from_cache(compiler, segment, at.0, at.1)?;
+        compiler.emit_move_to_stack(kind)?;
+        if let Some(call) = call_after_cache_use(compiler, start) {
+            restore_receiver(compiler, call);
+        }
+    }
+    if untyped.next() == Some(&true) {
+        ty = None;
+    }
+    Ok((ends, (ty, after)))
 }
 
 #[allow(clippy::too_many_arguments)]
+fn warn_safe_constant_write(compiler: &Compiler, static_var: &Option<Variable>) {
+    if static_var
+        .as_ref()
+        .is_some_and(|var| !compiler.is_writable(var))
+    {
+        compiler.warn(
+            crate::diagnostic::Id::SafeWriteToConstant,
+            SAFE_WRITE_TO_CONSTANT,
+        );
+    }
+}
+
+const SAFE_WRITE_TO_CONSTANT: &str = "safe-access write to a constant field or `::` static variable (such as `a?.c = 1` with `var/const/c`): DreamMaker refuses it with \"cannot change constant value\"";
+
 pub(super) fn emit_safe_chain_write<'a>(
     compiler: &mut Compiler<'a>,
     chain: SafeChain,
@@ -1720,83 +2754,105 @@ pub(super) fn emit_safe_chain_write<'a>(
     write: SafeWrite,
     value_form: bool,
 ) -> Result<(), CompileError> {
+    if let (None, Some(Follow::Field(_, name))) = (&chain.index, chain.last.last()) {
+        if super::procs::is_builtin_const_var(compiler, name.as_str()) {
+            return Err(CompileError::ConstantWrite(name.to_string()));
+        }
+    }
+    warn_safe_constant_write(compiler, &static_var);
+    let (deref_depth, deref_change) = match (chain.deref, chain.deref_change) {
+        (d, op) if (d >= 2 || op.is_some()) && !compiler.byond.keeps_operators_under_deref() => {
+            super::unary::warn_deref_drops_operator(compiler);
+            (1, None)
+        }
+        other => other,
+    };
+    let deref = deref_depth > 0;
+    let place = |var: Variable| match deref {
+        true => super::unary::at_last_field(var, Variable::PtrDeref),
+        false => var,
+    };
+    let set_var = |var: Variable| match value_form {
+        true => vec![Instruction::SetVarExpr(var)],
+        false => vec![Instruction::SetVar(var)],
+    };
+    let write = match write {
+        SafeWrite::Assign if deref => SafeWrite::Change(&set_var),
+        write => write,
+    };
+    let restores_after_deref = deref && compiler.byond.derefs_safe_chain_before_restoring_cache();
     let fields = chain.fields();
     let computed = chain.computed();
-    let (mut ty, mut after) = start;
-    let mut untyped = chain.untyped.iter();
-    let segment_types: Vec<_> = chain
-        .segments
-        .iter()
-        .map(|segment| {
-            if untyped.next() == Some(&true) {
-                ty = None;
-            }
-            let at = (ty, after);
-            (ty, after) = chain_type(compiler, ty, after, segment);
-            at
-        })
-        .collect();
-    if untyped.next() == Some(&true) {
-        ty = None;
-    }
-    let computed_type = (ty, after);
-    let (ty, after) = chain_type(compiler, ty, after, &computed.0);
+    let jump = |end: Label| match value_form {
+        true => Instruction::SetCacheJmpIfNull(end),
+        false => Instruction::SetCachePopJmpIfNull(end),
+    };
+    let (mut ends, computed_type) =
+        emit_safe_segments(compiler, chain.segments, &chain.untyped, start, jump)?;
+    let end = compiler.new_label();
+    compiler.emit_ins(jump(Label::Named(end.clone())));
+    compiler.emit_ins(Instruction::PushCache);
+    ends.push(end);
+    let (ty, after) = chain_type(compiler, computed_type.0, computed_type.1, &computed.0);
+    check_written_fields(
+        compiler,
+        ty,
+        after,
+        &computed.1,
+        chain.index.is_none() && (!deref || deref_change.is_some()),
+    )?;
     let last_var = match &static_var {
         Some(var) => var.clone(),
         None => fields_var(compiler, ty, after, &computed.1),
     };
-    let jump = |end: &str| {
-        let end = Label::Named(end.to_owned());
-        if value_form {
-            Instruction::SetCacheJmpIfNull(end)
-        } else {
-            Instruction::SetCachePopJmpIfNull(end)
-        }
-    };
-    let mut ends = vec![];
-    let mut segment_types = segment_types.into_iter();
-    for segment in chain.segments.into_iter().chain([vec![]]) {
-        let end = compiler.new_label();
-        compiler.emit_ins(jump(&end));
-        compiler.emit_ins(Instruction::PushCache);
-        ends.push(end);
-        if segment.is_empty() {
-            break;
-        }
-        let (ty, after) = segment_types.next().expect("a segment's type");
-        let start = compiler.nodes.len();
-        let kind = super::follow::emit_after(
-            compiler,
-            segment,
-            EvalKind::Var(Variable::Cache),
-            ty,
-            after,
-        )?;
-        compiler.emit_move_to_stack(kind)?;
-        if let Some(call) = call_after_cache_use(compiler, start) {
-            restore_receiver(compiler, call);
-        }
-    }
     let value_start = compiler.nodes.len();
     if let (Some(value), false) = (value, matches!(write, SafeWrite::Logical { .. })) {
         emit_value(compiler, value)?;
     }
-    if fields.is_none() {
-        let (computed, fields) = computed;
+    if deref_change.is_some() || deref_depth >= 2 {
+        let stores = match &write {
+            SafeWrite::Assign => true,
+            SafeWrite::Change(write) => matches!(
+                write(Variable::Cache)[..],
+                [Instruction::SetVar(_) | Instruction::SetVarExpr(_)]
+            ),
+            SafeWrite::Logical { .. } => false,
+        };
+        if value_form && stores {
+            compiler.emit_ins(Instruction::PushTop);
+        }
         let value_used_cache = compiler.nodes[value_start..]
             .iter()
             .any(|n| matches!(n, Node::Instruction(i, _) if super::procs::touches_cache(i)));
-        let copies = match &write {
-            SafeWrite::Assign => true,
-            SafeWrite::Change(write) => {
-                matches!(write(Variable::Cache)[..], [Instruction::SetVarExpr(_)])
+        let (mut computed, fields) = computed;
+        let static_target = fields.is_empty()
+            && chain.index.is_none()
+            && matches!(computed.last(), Some(Follow::StaticField(_)));
+        let mut var = None;
+        if static_target {
+            match (&static_var, computed.pop()) {
+                (Some(global), _) => var = Some(global.clone()),
+                (None, Some(Follow::StaticField(name))) => {
+                    let field = Variable::Field(crate::operands::DMString(name.as_str().into()));
+                    if deref_change.is_some() {
+                        super::follow::warn_scoped_variable_update(compiler);
+                        var = Some(field);
+                    } else {
+                        var = Some(Variable::Initial(Box::new(field)));
+                    }
+                }
+                _ => return Err(CompileError::ExpectedLValue),
             }
-            SafeWrite::Logical { .. } => false,
-        };
-        if value_form && copies {
-            compiler.emit_ins(Instruction::PushTop);
         }
-        if value_used_cache {
+        let skips_computed = static_var.is_some() && static_target && deref_change.is_none();
+        let reads_cache = !skips_computed
+            && if !computed.is_empty() {
+                super::follow::last_scoped_static_after(compiler, computed_type, &computed)
+                    .is_none()
+            } else {
+                static_var.is_none()
+            };
+        if value_used_cache && reads_cache {
             compiler.warn_bug(
                 Id::ByondSafeChainReceiver,
                 SAFE_RECEIVER_BUG,
@@ -1805,24 +2861,239 @@ pub(super) fn emit_safe_chain_write<'a>(
             compiler.emit_ins(Instruction::PopCache);
             compiler.emit_ins(Instruction::PushCache);
         }
-        let start = compiler.nodes.len();
-        let kind = super::follow::emit_after(
-            compiler,
-            computed,
-            EvalKind::Var(Variable::Cache),
-            computed_type.0,
-            computed_type.1,
-        )?;
-        compiler.emit_move_to_stack(kind)?;
-        if let Some(call) = call_after_cache_use(compiler, start) {
-            restore_receiver(compiler, call);
+        let had_computed = !skips_computed && !computed.is_empty();
+        if had_computed {
+            let start = compiler.nodes.len();
+            let (ty, after) = computed_type;
+            let kind = super::follow::emit_from_cache(compiler, computed, ty, after)?;
+            compiler.emit_move_to_stack(kind)?;
+            if let Some(call) = call_after_cache_use(compiler, start) {
+                restore_receiver(compiler, call);
+            }
+            if static_target || !fields.is_empty() {
+                compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+            }
+        }
+        if !fields.is_empty()
+            || (!had_computed && !static_target && chain.index.is_some() && var.is_none())
+        {
+            var = Some(last_var);
+        }
+        if let Some(change_op) = deref_change {
+            if let Some(index) = chain.index {
+                if let Some(var) = var {
+                    compiler.emit_ins(Instruction::GetVar(var));
+                }
+                emit_value(compiler, &index)?;
+                compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+                compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+                var = Some(Variable::CacheIndex);
+            }
+            let target = var.expect("a writable place under `*`");
+            compiler.emit_ins(deref_change_ins(change_op, target));
+            for _ in 0..deref_depth - 1 {
+                compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+                compiler.emit_ins(Instruction::GetVar(Variable::PtrDeref(Box::new(
+                    Variable::CacheKey,
+                ))));
+            }
+        } else {
+            if let Some(index) = chain.index {
+                if let Some(var) = var {
+                    compiler.emit_ins(Instruction::GetVar(var));
+                }
+                emit_value(compiler, &index)?;
+                compiler.emit_ins(Instruction::ListGet);
+                compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+                compiler.emit_ins(Instruction::GetVar(Variable::PtrDeref(Box::new(
+                    Variable::CacheKey,
+                ))));
+            } else if let Some(place) = var {
+                if !had_computed && !static_target {
+                    compiler.emit_ins(Instruction::GetVar(super::unary::at_last_field(
+                        place,
+                        Variable::PtrDeref,
+                    )));
+                } else {
+                    compiler.emit_ins(Instruction::GetVar(place));
+                    compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+                    compiler.emit_ins(Instruction::GetVar(Variable::PtrDeref(Box::new(
+                        Variable::CacheKey,
+                    ))));
+                }
+            } else {
+                compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+                compiler.emit_ins(Instruction::GetVar(Variable::PtrDeref(Box::new(
+                    Variable::CacheKey,
+                ))));
+            }
+            for _ in 0..deref_depth - 2 {
+                compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+                compiler.emit_ins(Instruction::GetVar(Variable::PtrDeref(Box::new(
+                    Variable::CacheKey,
+                ))));
+            }
+        }
+        let mut holder_saved = true;
+        if !stores {
+            compiler.emit_ins(Instruction::PopCache);
+            holder_saved = false;
+        }
+        compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+        let deref_var = Variable::PtrDeref(Box::new(Variable::CacheKey));
+        match write {
+            SafeWrite::Assign => unreachable!("converted to Change"),
+            SafeWrite::Change(write) => {
+                for ins in write(deref_var) {
+                    compiler.emit_ins(match ins {
+                        Instruction::SetVarExpr(var) => Instruction::SetVar(var),
+                        ins => ins,
+                    });
+                }
+            }
+            SafeWrite::Logical { or } => {
+                if !compiler.byond.keeps_safe_logical_null_tests() {
+                    compiler.warn_bug(
+                        Id::ByondSafeLogicalAssign,
+                        SAFE_LOGICAL_BUG,
+                        ", whereas dmasm keeps the `null` checks",
+                    );
+                }
+                let end = ends.pop().expect("a segment");
+                let label = Label::Named(end.clone());
+                compiler.emit_ins(Instruction::GetVar(deref_var.clone()));
+                match (value_form, or) {
+                    (true, true) => compiler.emit_ins(Instruction::JmpOr(label)),
+                    (true, false) => compiler.emit_ins(Instruction::JmpAnd(label)),
+                    (false, _) => {
+                        compiler.emit_ins(Instruction::Test);
+                        compiler.emit_ins(if or {
+                            Instruction::Jnz(label)
+                        } else {
+                            Instruction::Jz(label)
+                        });
+                    }
+                }
+                let start = compiler.nodes.len();
+                emit_value(compiler, value.expect("a value"))?;
+                keep_tested_place(compiler, start, &deref_var);
+                compiler.emit_ins(if value_form {
+                    Instruction::SetVarExpr(deref_var.clone())
+                } else {
+                    Instruction::SetVar(deref_var.clone())
+                });
+                super::known_bugs::safe_logical_write(compiler, &deref_var);
+                compiler.emit_label(end);
+                for end in ends.into_iter().rev() {
+                    compiler.emit_ins(Instruction::PopCache);
+                    compiler.emit_label(end);
+                }
+                return Ok(());
+            }
+        }
+        if !holder_saved {
+            if let Some(end) = ends.pop() {
+                compiler.emit_label(end);
+            }
+        }
+        for end in ends.into_iter().rev() {
+            compiler.emit_ins(Instruction::PopCache);
+            compiler.emit_label(end);
+        }
+        return Ok(());
+    }
+    if fields.is_none() {
+        let (mut computed, fields) = computed;
+        let value_used_cache = compiler.nodes[value_start..]
+            .iter()
+            .any(|n| matches!(n, Node::Instruction(i, _) if super::procs::touches_cache(i)));
+        let stores = match &write {
+            SafeWrite::Assign => true,
+            SafeWrite::Change(write) => matches!(
+                write(Variable::Cache)[..],
+                [Instruction::SetVar(_) | Instruction::SetVarExpr(_)]
+            ),
+            SafeWrite::Logical { .. } => false,
+        };
+        let static_target = fields.is_empty()
+            && chain.index.is_none()
+            && matches!(computed.last(), Some(Follow::StaticField(_)));
+        if value_form && stores {
+            compiler.emit_ins(Instruction::PushTop);
         }
         let mut var = None;
+        let mut scoped_variable = None;
+        if static_target {
+            match (&static_var, computed.pop()) {
+                (Some(global), _) => var = Some(global.clone()),
+                (None, Some(Follow::StaticField(name))) if deref || !stores => {
+                    let field = Variable::Field(crate::operands::DMString(name.as_str().into()));
+                    scoped_variable = Some(match restores_after_deref {
+                        true => Variable::Initial(Box::new(field)),
+                        false => field,
+                    })
+                }
+                _ => return Err(CompileError::ExpectedLValue),
+            }
+        }
+        let skips_computed = static_var.is_some()
+            && match deref {
+                true => static_target && restores_after_deref,
+                false => static_target && stores,
+            };
+        let reads_cache = !skips_computed
+            && super::follow::last_scoped_static_after(compiler, computed_type, &computed)
+                .is_none();
+        if value_used_cache && reads_cache {
+            compiler.warn_bug(
+                Id::ByondSafeChainReceiver,
+                SAFE_RECEIVER_BUG,
+                SAFE_RECEIVER_OURS,
+            );
+            compiler.emit_ins(Instruction::PopCache);
+            compiler.emit_ins(Instruction::PushCache);
+        }
+        if !skips_computed {
+            let start = compiler.nodes.len();
+            let (ty, after) = computed_type;
+            let kind = super::follow::emit_from_cache(compiler, computed, ty, after)?;
+            compiler.emit_move_to_stack(kind)?;
+            if let Some(call) = call_after_cache_use(compiler, start) {
+                restore_receiver(compiler, call);
+            }
+            if static_target {
+                compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+            }
+        }
         if !fields.is_empty() {
             compiler.emit_ins(Instruction::SetVar(Variable::Cache));
             var = Some(last_var);
         }
+        if scoped_variable.is_some() {
+            match deref {
+                true if !restores_after_deref => {
+                    super::follow::warn_scoped_variable_deref(compiler)
+                }
+                true => {}
+                false => super::follow::warn_scoped_variable_update(compiler),
+            }
+            var = scoped_variable;
+        }
         let mut holder_saved = true;
+        if deref && var.is_none() && chain.index.is_none() && !restores_after_deref {
+            return Err(CompileError::ExpectedLValue);
+        }
+        if restores_after_deref && chain.index.is_none() {
+            if let Some(place) = var.take() {
+                compiler.emit_ins(Instruction::GetVar(place));
+            }
+            if !stores {
+                compiler.emit_ins(Instruction::PopCache);
+                holder_saved = false;
+            }
+            compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+            var = Some(Variable::CacheKey);
+        }
         if let Some(index) = chain.index {
             if let Some(var) = var {
                 compiler.emit_ins(Instruction::GetVar(var));
@@ -1830,15 +3101,25 @@ pub(super) fn emit_safe_chain_write<'a>(
             emit_value(compiler, &index)?;
             if matches!(write, SafeWrite::Assign) {
                 compiler.emit_ins(Instruction::ListSet);
+            } else if restores_after_deref {
+                compiler.emit_ins(Instruction::ListGet);
+                if !stores {
+                    compiler.emit_ins(Instruction::PopCache);
+                    holder_saved = false;
+                }
+                compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
             } else {
                 compiler.emit_ins(Instruction::PopCache);
                 holder_saved = false;
                 compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
                 compiler.emit_ins(Instruction::SetVar(Variable::Cache));
             }
-            var = Some(Variable::CacheIndex);
+            var = Some(match restores_after_deref {
+                true => Variable::CacheKey,
+                false => Variable::CacheIndex,
+            });
         }
-        let var = var.expect("a field or an element");
+        let var = place(var.expect("a field or an element"));
         match write {
             SafeWrite::Assign => {}
             SafeWrite::Change(write) => {
@@ -1873,7 +3154,10 @@ pub(super) fn emit_safe_chain_write<'a>(
                 }
                 let start = compiler.nodes.len();
                 emit_value(compiler, value.expect("a value"))?;
-                let written = keep_tested_place(compiler, start, &var);
+                let written = match keep_tested_place(compiler, start, &var) {
+                    _ if deref => var.clone(),
+                    written => written,
+                };
                 compiler.emit_ins(if value_form {
                     Instruction::SetVarExpr(written)
                 } else {
@@ -1899,9 +3183,27 @@ pub(super) fn emit_safe_chain_write<'a>(
     }
     match (write, chain.index) {
         (SafeWrite::Change(write), None) => {
-            compiler.emit_ins(Instruction::PopCache);
-            for ins in write(last_var.clone()) {
-                compiler.emit_ins(ins);
+            let pop_after = restores_after_deref
+                || deref
+                    && value.is_some()
+                    && matches!(
+                        write(Variable::Cache)[..],
+                        [Instruction::SetVar(_) | Instruction::SetVarExpr(_)]
+                    );
+            if !pop_after {
+                compiler.emit_ins(Instruction::PopCache);
+            }
+            for ins in write(place(last_var.clone())) {
+                match ins {
+                    Instruction::SetVarExpr(var) if deref => {
+                        compiler.emit_ins(Instruction::PushTop);
+                        compiler.emit_ins(Instruction::SetVar(var));
+                    }
+                    ins => compiler.emit_ins(ins),
+                }
+            }
+            if pop_after {
+                compiler.emit_ins(Instruction::PopCache);
             }
             if let Some(end) = ends.pop() {
                 compiler.emit_label(end)
@@ -1915,6 +3217,44 @@ pub(super) fn emit_safe_chain_write<'a>(
             compiler.emit_ins(Instruction::GetVar(last_var.clone()));
             emit_value(compiler, &index)?;
             compiler.emit_ins(Instruction::ListSet);
+            if let Some(end) = ends.pop() {
+                compiler.emit_label(end)
+            }
+        }
+        (SafeWrite::Change(write), Some(index)) if deref => {
+            let assigns = value.is_some()
+                && matches!(
+                    write(Variable::Cache)[..],
+                    [Instruction::SetVar(_) | Instruction::SetVarExpr(_)]
+                );
+            if assigns && value_form {
+                compiler.emit_ins(Instruction::PushTop);
+            }
+            compiler.emit_ins(Instruction::GetVar(last_var.clone()));
+            emit_value(compiler, &index)?;
+            if restores_after_deref {
+                compiler.emit_ins(Instruction::ListGet);
+            }
+            if !assigns {
+                compiler.emit_ins(Instruction::PopCache);
+            }
+            compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+            let element = match restores_after_deref {
+                true => Variable::CacheKey,
+                false => {
+                    compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+                    Variable::CacheIndex
+                }
+            };
+            for ins in write(place(element)) {
+                compiler.emit_ins(match ins {
+                    Instruction::SetVarExpr(var) => Instruction::SetVar(var),
+                    ins => ins,
+                });
+            }
+            if assigns {
+                compiler.emit_ins(Instruction::PopCache);
+            }
             if let Some(end) = ends.pop() {
                 compiler.emit_label(end)
             }
@@ -1949,8 +3289,12 @@ pub(super) fn emit_safe_chain_write<'a>(
                     ", whereas dmasm keeps the `null` checks",
                 );
             }
-            let restore_first = index.is_none() || compiler.byond.restores_cache_for_safe_element();
-            if !restore_first {
+            let element_deref = restores_after_deref && index.is_some();
+            let pops_after = restores_after_deref && !element_deref;
+            let restore_first = !pops_after
+                && !element_deref
+                && (index.is_none() || compiler.byond.restores_cache_for_safe_element());
+            if !restore_first && !pops_after && !element_deref {
                 warn_list_from_cache(compiler);
             }
             if restore_first {
@@ -1960,16 +3304,29 @@ pub(super) fn emit_safe_chain_write<'a>(
             if let Some(index) = index {
                 compiler.emit_ins(Instruction::GetVar(var));
                 emit_value(compiler, &index)?;
-                if !restore_first {
+                if element_deref {
+                    compiler.emit_ins(Instruction::ListGet);
+                }
+                if !restore_first && !pops_after {
                     compiler.emit_ins(Instruction::PopCache);
                 }
                 compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
-                compiler.emit_ins(Instruction::SetVar(Variable::Cache));
-                var = Variable::CacheIndex;
+                var = match element_deref {
+                    true => Variable::CacheKey,
+                    false => {
+                        compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+                        Variable::CacheIndex
+                    }
+                };
             }
+            let var = place(var);
             compiler.emit_ins(Instruction::GetVar(var.clone()));
             let end = ends.pop().expect("a segment");
-            let label = Label::Named(end.clone());
+            let tested = match pops_after {
+                true => compiler.new_label(),
+                false => end.clone(),
+            };
+            let label = Label::Named(tested.clone());
             match (value_form, or) {
                 (true, true) => compiler.emit_ins(Instruction::JmpOr(label)),
                 (true, false) => compiler.emit_ins(Instruction::JmpAnd(label)),
@@ -1984,13 +3341,20 @@ pub(super) fn emit_safe_chain_write<'a>(
             }
             let start = compiler.nodes.len();
             emit_value(compiler, value.expect("a value"))?;
-            let written = keep_tested_place(compiler, start, &var);
+            let written = match keep_tested_place(compiler, start, &var) {
+                _ if deref => var.clone(),
+                written => written,
+            };
             compiler.emit_ins(if value_form {
                 Instruction::SetVarExpr(written)
             } else {
                 Instruction::SetVar(written)
             });
             super::known_bugs::safe_logical_write(compiler, &var);
+            if pops_after {
+                compiler.emit_label(tested);
+                compiler.emit_ins(Instruction::PopCache);
+            }
             compiler.emit_label(end);
         }
         _ => unreachable!("not writable"),
@@ -2000,6 +3364,16 @@ pub(super) fn emit_safe_chain_write<'a>(
         compiler.emit_label(end);
     }
     Ok(())
+}
+
+fn deref_change_ins(op: UnaryOp, var: Variable) -> Instruction {
+    match op {
+        UnaryOp::PreIncr => Instruction::PreInc(var),
+        UnaryOp::PostIncr => Instruction::PostInc(var),
+        UnaryOp::PreDecr => Instruction::PreDec(var),
+        UnaryOp::PostDecr => Instruction::PostDec(var),
+        _ => unreachable!(),
+    }
 }
 
 fn safe_start<'a>(
@@ -2042,16 +3416,37 @@ fn place_start<'a>(
     }
 }
 
+fn deref_place_follows(place: &Expression) -> Option<(Spanned<Term>, Vec<Follow>)> {
+    let flat = flatten_deref_operand(place);
+    let Expression::Base { term, follow } = flat else {
+        return None;
+    };
+    let mut follow: Vec<Follow> = follow.iter().map(|f| f.elem.clone()).collect();
+    let mut derefed = false;
+    while matches!(follow.last(), Some(Follow::Unary(UnaryOp::Dereference))) {
+        follow.pop();
+        derefed = true;
+    }
+    if derefed
+        && matches!(
+            follow.last(),
+            Some(Follow::Unary(
+                UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
+            ))
+        )
+    {
+        follow.pop();
+    }
+    Some((*term, follow))
+}
+
 pub(super) fn static_place(
     compiler: &Compiler,
     place: &Expression,
     indexed: bool,
 ) -> Option<Variable> {
-    let Expression::Base { term, follow } = place else {
-        return None;
-    };
-    let follow: Vec<Follow> = follow.iter().map(|f| f.elem.clone()).collect();
-    let (ty, after) = place_start(compiler, term);
+    let (term, follow) = deref_place_follows(place)?;
+    let (ty, after) = place_start(compiler, &term);
     static_member(compiler, ty, &follow, indexed, after)
 }
 
@@ -2062,15 +3457,82 @@ pub(super) fn static_member(
     indexed: bool,
     after: super::procs::After,
 ) -> Option<Variable> {
+    let (name, decl) = last_member(compiler, ty, follow, indexed, after)?;
+    if !super::procs::is_global_member(&decl) {
+        return None;
+    }
+    Some(Variable::Global(crate::operands::GlobalVar::named(
+        name.as_str().as_bytes(),
+        Some(crate::operands::StaticScope::of_type(&decl.ty().get().path)),
+    )))
+}
+
+fn declares_scoped_variable(compiler: &Compiler, place: &Expression) -> bool {
+    let Some((term, follow)) = deref_place_follows(place) else {
+        return false;
+    };
+    let (ty, after) = place_start(compiler, &term);
+    matches!(follow.last(), Some(Follow::StaticField(_)))
+        && last_member(compiler, ty, &follow, false, after)
+            .is_some_and(|(_, decl)| !super::procs::is_global_member(&decl))
+}
+
+fn ends_at_constant_field(compiler: &Compiler, place: &Expression) -> bool {
+    let Expression::Base { term, follow } = place else {
+        return false;
+    };
+    let follow: Vec<Follow> = follow.iter().map(|f| f.elem.clone()).collect();
+    let Some((Follow::Field(kind, name), before)) = follow.split_last() else {
+        return false;
+    };
+    if super::procs::is_builtin_const_var(compiler, name.as_str()) {
+        return true;
+    }
+    if *kind == dreammaker::ast::PropertyAccessKind::SafeColon {
+        return false;
+    }
+    let (ty, after) = place_start(compiler, term);
+    let receiver = chain_type(compiler, ty, after, before);
+    matches!(
+        super::procs::field_of(compiler, receiver, name.to_string()),
+        Field::Constant(_)
+    )
+}
+
+fn scoped_constant(compiler: &Compiler, place: &Expression) -> Option<String> {
+    let (term, follow) = deref_place_follows(place)?;
+    let (ty, after) = place_start(compiler, &term);
+    let (name, decl) = last_member(compiler, ty, &follow, false, after)?;
+    let constant = super::procs::is_builtin_const_var(compiler, name.as_str())
+        || super::procs::is_builtin_const_decl(decl.get());
+    constant.then(|| name.to_string())
+}
+
+fn last_member<'a, 'f>(
+    compiler: &Compiler<'a>,
+    ty: Option<dreammaker::objtree::TypeRef<'a>>,
+    follow: &'f [Follow],
+    indexed: bool,
+    after: super::procs::After,
+) -> Option<(
+    &'f dreammaker::ast::Ident,
+    dreammaker::objtree::VarDeclarationRef<'a>,
+)> {
+    if matches!(
+        follow.last(),
+        Some(Follow::Index(dreammaker::ast::ListAccessKind::Safe, _))
+    ) {
+        return None;
+    }
     let follow = &follow[..follow.len().checked_sub(indexed as usize)?];
     let (mut ty, mut after, mut decl) = (ty, after, None);
     for f in follow {
         match f {
             Follow::Field(kind, name) => {
                 let found = super::procs::field_var(compiler, ty, *kind, name.as_str(), after)?;
+                after = after.after_field(ty);
                 ty = super::procs::declared_type(compiler, &found.get().var_type);
                 decl = Some((name, found));
-                after = super::procs::After::Typed;
             }
             Follow::Index(..) => {
                 (ty, after, decl) = (None, super::procs::After::Index, None);
@@ -2079,17 +3541,125 @@ pub(super) fn static_member(
                 (ty, after) = super::procs::call_result(compiler, ty, *access, name.as_str());
                 decl = None;
             }
+            Follow::StaticField(name) => {
+                let found = super::procs::scope_var(compiler, ty, name.as_str())?;
+                ty = super::procs::declared_type(compiler, &found.get().var_type);
+                decl = Some((name, found));
+                after = super::procs::After::Typed;
+            }
             _ => return None,
         }
     }
-    let (name, decl) = decl?;
-    if !super::procs::is_global_member(&decl) {
-        return None;
+    decl
+}
+
+fn emit_safe_loop_store(
+    compiler: &mut Compiler,
+    place: &Expression,
+    split: (Expression, SafeChain),
+) -> Result<(), CompileError> {
+    let assignment = Expression::AssignOp {
+        op: AssignOp::Assign,
+        lhs: Box::new(place.clone()),
+        rhs: Box::new(Expression::from(Term::Null)),
+    };
+    compiler.speculate(|compiler, _| emit_expr_statement(compiler, &assignment))?;
+    if split.1.deref > 0 {
+        let store = |var: Variable| vec![Instruction::SetVar(var)];
+        emit_safe_write(compiler, place, None, SafeWrite::Change(&store), false)?;
+    } else {
+        emit_safe_store(compiler, place, split)?;
     }
-    Some(Variable::Global(crate::operands::GlobalVar::named(
-        name.as_str().as_bytes(),
-        Some(crate::operands::StaticScope::of_type(&decl.ty().get().path)),
-    )))
+    compiler.cache = None;
+    Ok(())
+}
+
+fn emit_safe_clear(
+    compiler: &mut Compiler,
+    place: &Expression,
+    split: (Expression, SafeChain),
+) -> Result<(), CompileError> {
+    let chain = &split.1;
+    let static_var = static_place(compiler, place, chain.index.is_some());
+    let writable = static_var
+        .as_ref()
+        .is_none_or(|var| compiler.is_writable(var));
+    let clears = chain.index.is_some()
+        || match chain.last.last() {
+            Some(Follow::Field(..)) => writable && !ends_at_constant_field(compiler, place),
+            Some(Follow::StaticField(_)) => writable && static_var.is_some(),
+            _ => false,
+        };
+    if !clears {
+        return Ok(());
+    }
+    compiler.emit_ins(Instruction::PushVal(Value::Null));
+    emit_safe_store(compiler, place, split)
+}
+
+fn emit_safe_store(
+    compiler: &mut Compiler,
+    place: &Expression,
+    (base, chain): (Expression, SafeChain),
+) -> Result<(), CompileError> {
+    let static_var = static_place(compiler, place, chain.index.is_some());
+    warn_safe_constant_write(compiler, &static_var);
+    let (computed, fields) = chain.computed();
+    let plain = chain.fields().is_some();
+    let SafeChain {
+        segments,
+        last,
+        index,
+        untyped,
+        ..
+    } = chain;
+    emit_value(compiler, &base)?;
+    let start = safe_start(compiler, &base);
+    let (ends, (ty, after)) = emit_safe_segments(
+        compiler,
+        segments,
+        &untyped,
+        start,
+        Instruction::SetCachePopJmpIfNull,
+    )?;
+    let end = compiler.new_label();
+    compiler.emit_ins(Instruction::SetCachePopJmpIfNull(Label::Named(end.clone())));
+    match (index, plain) {
+        (None, true) => {
+            let var = static_var.unwrap_or_else(|| fields_var(compiler, ty, after, &fields));
+            compiler.emit_ins(Instruction::SetVar(var));
+        }
+        (Some(index), _) => {
+            compiler.emit_ins(Instruction::PushCache);
+            let kind = super::follow::emit_from_cache(compiler, last, ty, after)?;
+            compiler.emit_move_to_stack(kind)?;
+            emit_value(compiler, &index)?;
+            compiler.emit_ins(Instruction::ListSet);
+            compiler.emit_ins(Instruction::PopCache);
+        }
+        (None, false) if fields.is_empty() => {
+            compiler.emit_ins(Instruction::PushCache);
+            compiler.emit_ins(Instruction::PopCache);
+            compiler.emit_ins(Instruction::SetVar(static_var.expect("a static")));
+        }
+        (None, false) => {
+            compiler.emit_ins(Instruction::PushCache);
+            let (field_ty, field_after) = chain_type(compiler, ty, after, &computed);
+            let kind = super::follow::emit_from_cache(compiler, computed, ty, after)?;
+            compiler.emit_move_to_stack(kind)?;
+            compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+            let var =
+                static_var.unwrap_or_else(|| fields_var(compiler, field_ty, field_after, &fields));
+            compiler.emit_ins(Instruction::SetVar(var));
+            compiler.emit_ins(Instruction::PopCache);
+        }
+    }
+    compiler.emit_label(end);
+    for end in ends.into_iter().rev() {
+        compiler.emit_ins(Instruction::PopCache);
+        compiler.emit_label(end);
+    }
+    Ok(())
 }
 
 pub(super) fn emit_safe_write(
@@ -2105,11 +3675,200 @@ pub(super) fn emit_safe_write(
     if !chain.writable(&write) {
         return Ok(false);
     }
-    emit_value(compiler, &base)?;
     let static_var = static_place(compiler, place, chain.index.is_some());
+    let scoped_variable_target = chain.index.is_none()
+        && static_var.is_none()
+        && matches!(chain.last.last(), Some(Follow::StaticField(_)));
+    if write.assigns_into() && (chain.has_segment_with_several_calls() || scoped_variable_target) {
+        return Err(CompileError::ExpectedLValue);
+    }
+    if scoped_variable_target && !declares_scoped_variable(compiler, place) {
+        return Err(CompileError::ExpectedLValue);
+    }
+    if let Some(name) = scoped_variable_target
+        .then(|| scoped_constant(compiler, place))
+        .flatten()
+    {
+        return Err(CompileError::ConstantWrite(name));
+    }
+    emit_value(compiler, &base)?;
     let start = safe_start(compiler, &base);
     emit_safe_chain_write(compiler, chain, start, static_var, value, write, value_form)?;
     Ok(true)
+}
+
+pub(super) fn emit_safe_assign_into(
+    compiler: &mut Compiler,
+    place: &Expression,
+    value: &Expression,
+    value_form: bool,
+) -> Result<bool, CompileError> {
+    let Some((base, chain)) = safe_place(place) else {
+        return Ok(false);
+    };
+    if chain.deref > 0 {
+        return Err(CompileError::UnsupportedStatement(SAFE_DEREF_ASSIGN_INTO));
+    }
+    if !chain.writable(&SafeWrite::Change(&|_| vec![])) {
+        return Ok(false);
+    }
+    if let (None, Some(Follow::Field(_, name))) = (&chain.index, chain.last.last()) {
+        if super::procs::is_builtin_const_var(compiler, name.as_str()) {
+            return Err(CompileError::ConstantWrite(name.to_string()));
+        }
+    }
+    let static_var = static_place(compiler, place, chain.index.is_some());
+    let scoped_before_target = chain
+        .segments
+        .iter()
+        .flatten()
+        .chain(chain.last.iter().rev().skip(1))
+        .any(|f| matches!(f, Follow::StaticField(_)));
+    if static_var.is_some() && scoped_before_target {
+        return Err(CompileError::UnsupportedStatement(SAFE_SCOPED_ASSIGN_INTO));
+    }
+    if chain.index.is_none()
+        && static_var.is_none()
+        && matches!(chain.last.last(), Some(Follow::StaticField(_)))
+    {
+        if !declares_scoped_variable(compiler, place) {
+            return Err(CompileError::ExpectedLValue);
+        }
+        if let Some(name) = scoped_constant(compiler, place) {
+            return Err(CompileError::ConstantWrite(name));
+        }
+    }
+    let mut at = safe_start(compiler, &base);
+    emit_value(compiler, value)?;
+    emit_value(compiler, &base)?;
+    compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+    let mut receivers = SavedReceivers::default();
+    let mut untyped = chain.untyped.iter();
+    for segment in chain.segments.iter().cloned() {
+        if untyped.next() == Some(&true) {
+            at.0 = None;
+        }
+        let next = chain_type(compiler, at.0, at.1, &segment);
+        receivers.emit(compiler, segment, None, at)?;
+        at = next;
+    }
+    if untyped.next() == Some(&true) {
+        at.0 = None;
+    }
+    let var = match &chain.index {
+        Some(index) => {
+            receivers.emit(compiler, chain.last, Some(index), at)?;
+            Variable::CacheIndex
+        }
+        None => {
+            let (mut computed, fields) = chain.computed();
+            let static_target =
+                fields.is_empty() && matches!(computed.last(), Some(Follow::StaticField(_)));
+            let var = if static_target {
+                match (static_var, computed.pop()) {
+                    (Some(var), _) => var,
+                    (None, Some(Follow::StaticField(name))) => {
+                        super::follow::warn_scoped_variable_update(compiler);
+                        Variable::Field(crate::operands::DMString(name.as_str().into()))
+                    }
+                    _ => return Err(CompileError::ExpectedLValue),
+                }
+            } else {
+                match static_var {
+                    Some(var) => var,
+                    None => {
+                        let (ty, after) = chain_type(compiler, at.0, at.1, &computed);
+                        check_written_fields(compiler, ty, after, &fields, true)?;
+                        fields_var(compiler, ty, after, &fields)
+                    }
+                }
+            };
+            if !computed.is_empty() {
+                receivers.emit(compiler, computed, None, at)?;
+            }
+            var
+        }
+    };
+    let restores = std::iter::repeat_n(Instruction::PopCache, receivers.saved);
+    let mut write = vec![Instruction::AssignInto(var.clone())];
+    if value_form {
+        write.push(Instruction::PushEval);
+    }
+    if receivers.moved_after_save && !matches!(var, Variable::Global(_)) {
+        compiler.warn_bug(
+            Id::ByondSafeAssignIntoTarget,
+            SAFE_ASSIGN_INTO_BUG,
+            SAFE_ASSIGN_INTO_OURS,
+        );
+        write.extend(restores);
+    } else {
+        write.splice(0..0, restores);
+    }
+    for ins in write {
+        compiler.emit_ins(ins);
+    }
+    Ok(true)
+}
+
+#[derive(Default)]
+struct SavedReceivers {
+    saved: usize,
+    moved_after_save: bool,
+}
+
+impl SavedReceivers {
+    fn emit<'a>(
+        &mut self,
+        compiler: &mut Compiler<'a>,
+        follows: Vec<Follow>,
+        index: Option<&Expression>,
+        at: ChainStart<'a>,
+    ) -> Result<(), CompileError> {
+        let call = matches!(follows.split_last(), Some((Follow::Call(..), receiver))
+            if receiver.iter().all(|f| matches!(f, Follow::Field(..))));
+        let moves = !follows.is_empty();
+        compiler.emit_ins(Instruction::PushCache);
+        if !call {
+            self.saved += 1;
+        }
+        self.moved_after_save |= self.saved > 0 && moves;
+        let start = compiler.nodes.len();
+        let kind = super::follow::emit_from_cache(compiler, follows, at.0, at.1)?;
+        compiler.emit_move_to_stack(kind)?;
+        if call {
+            let restore = compiler.nodes[start..]
+                .iter()
+                .rposition(|n| matches!(n, Node::Instruction(Instruction::Call(..), _)))
+                .map_or(compiler.nodes.len(), |at| start + at);
+            compiler
+                .nodes
+                .insert(restore, Node::Instruction(Instruction::PopCache, ()));
+        }
+        if let Some(index) = index {
+            emit_value(compiler, index)?;
+            compiler.emit_ins(Instruction::SetVar(Variable::CacheKey));
+        }
+        compiler.emit_ins(Instruction::SetVar(Variable::Cache));
+        Ok(())
+    }
+}
+
+fn emit_safe_deref_statement(
+    compiler: &mut Compiler,
+    expr: &Expression,
+) -> Result<bool, CompileError> {
+    let Expression::Base { follow, .. } = expr else {
+        return Ok(false);
+    };
+    if !matches!(
+        follow.last().map(|f| &f.elem),
+        Some(Follow::Unary(UnaryOp::Dereference))
+    ) {
+        return Ok(false);
+    }
+    let read = |var: Variable| vec![Instruction::GetVar(var), Instruction::Pop];
+    Ok(safe_place(expr).is_some_and(|(_, chain)| chain.deref > 0)
+        && emit_safe_write(compiler, expr, None, SafeWrite::Change(&read), false)?)
 }
 
 fn emit_expr_statement(compiler: &mut Compiler, expr: &Expression) -> Result<(), CompileError> {
@@ -2134,29 +3893,15 @@ fn emit_expr_statement(compiler: &mut Compiler, expr: &Expression) -> Result<(),
             return Ok(());
         }
     }
+    if emit_safe_deref_statement(compiler, expr)? {
+        return Ok(());
+    }
     if let Expression::AssignOp { op, lhs, .. } = expr {
         compiler.implicit_type = Some(compiler.assignment_destination(*op, lhs));
     }
     let emitted = emit_expr_statement_inner(compiler, expr);
     compiler.implicit_type = None;
     emitted?;
-    let n = compiler.nodes.len();
-    if n >= 3
-        && matches!(
-            compiler.nodes[n - 1],
-            Node::Instruction(Instruction::Pop, _)
-        )
-        && matches!(
-            compiler.nodes[n - 2],
-            Node::Instruction(Instruction::GetFlag, _)
-        )
-        && !matches!(
-            compiler.nodes[n - 3],
-            Node::Instruction(Instruction::Pop, _)
-        )
-    {
-        compiler.nodes.truncate(n - 2);
-    }
     let assignment = match strip_parens(expr) {
         Expression::BinaryOp {
             op: dreammaker::ast::BinaryOp::RShift,
@@ -2209,6 +3954,9 @@ fn emit_expr_statement_inner(
                 && safe_place(lhs).is_some() =>
         {
             let op = *op;
+            if op == AssignOp::AssignInto && emit_safe_assign_into(compiler, lhs, rhs, false)? {
+                return Ok(());
+            }
             let element = safe_place(lhs).is_some_and(|(_, c)| c.index.is_some());
             let to_field = move |var: Variable| {
                 vec![if op == AssignOp::Assign {
@@ -2245,6 +3993,8 @@ fn emit_expr_statement_inner(
         {
             emit_value(compiler, rhs)?;
             warn_pointer_index(compiler, lhs);
+            warn_dereferenced_proc_call(compiler, lhs);
+            warn_type_scope_write(compiler, lhs);
             compiler.place = *op != AssignOp::Assign;
             let kind = compiler.emit_inner_expr(unparenthesised(lhs))?;
             if *op == AssignOp::Assign {
@@ -2257,6 +4007,7 @@ fn emit_expr_statement_inner(
                 return Ok(());
             }
             let var = lvalue_var(compiler, kind)?;
+            super::unary::warn_deref_update_receiver(compiler, &var);
             compiler.emit_ins(aug_instruction(*op, var));
             Ok(())
         }
@@ -2287,8 +4038,10 @@ fn emit_expr_statement_inner(
             if emit_safe_write(compiler, &inner, None, SafeWrite::Change(&step), false)? {
                 return Ok(());
             }
+            compiler.place = true;
             let kind = compiler.emit_inner_expr(inner)?;
             let var = lvalue_var(compiler, kind)?;
+            super::unary::warn_deref_update_receiver(compiler, &var);
             match op {
                 UnaryOp::PreIncr | UnaryOp::PostIncr => compiler.emit_ins(Instruction::Inc(var)),
                 _ => compiler.emit_ins(Instruction::Dec(var)),
@@ -2309,6 +4062,7 @@ fn emit_expr_statement_inner(
                     Instruction::Jz(Label::Named(end.to_owned()))
                 }
             };
+            compiler.place = true;
             let kind = compiler.emit_inner_expr((**lhs).clone())?;
             if matches!(kind, EvalKind::ListRef | EvalKind::Field(..)) {
                 let field = matches!(kind, EvalKind::Field(..));
@@ -2334,11 +4088,25 @@ fn emit_expr_statement_inner(
                 return Ok(());
             }
             let var = lvalue_var(compiler, kind)?;
+            super::unary::warn_deref_update_receiver(compiler, &var);
+            let before = compiler.cache.clone();
             compiler.emit_ins(Instruction::GetVar(var.clone()));
+            if super::unary::is_dereference(&var) {
+                compiler.cache = before;
+            }
             compiler.emit_ins(Instruction::Test);
             compiler.emit_ins(jump(&end));
             compiler.end_assignment_statement();
+            let held = super::follow::holds_scoped_static(compiler, lhs)
+                || matches!(var, Variable::SetCache(..)) && super::unary::is_dereference(&var);
+            if held {
+                compiler.global_field = false;
+            }
+            let start = compiler.nodes.len();
             emit_value(compiler, rhs)?;
+            if held {
+                keep_cache_across_value(compiler, start, rhs, false);
+            }
             compiler.emit_ins(Instruction::SetVar(var));
             compiler.emit_label(end);
             Ok(())
@@ -2381,23 +4149,14 @@ fn emit_expr_statement_inner(
         }
 
         other => {
-            emit_value(compiler, other)?;
-            let n = compiler.nodes.len();
             let parenthesized = matches!(other, Expression::Base { term, follow }
                 if follow.is_empty() && matches!(term.elem, Term::Expr(_)));
-            let keep_call = parenthesized
-                || n >= 2
-                    && matches!(
-                        compiler.nodes[n - 2],
-                        Node::Instruction(Instruction::PopCache, _)
-                    );
-            if let Some(Node::Instruction(ins @ Instruction::Call(..), _)) =
-                compiler.nodes.last_mut().filter(|_| !keep_call)
-            {
-                if let Instruction::Call(var, count) = ins.clone() {
-                    *ins = Instruction::CallStatement(var, count);
-                }
+            compiler.value_discarded = !parenthesized;
+            let kind = compiler.emit_expr_or_flag(other.clone())?;
+            if kind == (EvalKind::Flag { after_pop: false }) {
+                return Ok(());
             }
+            compiler.emit_move_to_stack(kind)?;
             if !matches!(
                 compiler.nodes.last(),
                 Some(Node::Instruction(Instruction::Missile, _))
@@ -2521,26 +4280,33 @@ pub(super) fn aug_instruction(op: AssignOp, var: Variable) -> Instruction {
 }
 
 fn keep_tested_place(compiler: &mut Compiler, start: usize, var: &Variable) -> Variable {
+    let saves = saves_cache(compiler, start);
     let value = &compiler.nodes[start..];
-    let touches = |f: fn(&Instruction) -> bool| {
-        value
-            .iter()
-            .any(|n| matches!(n, Node::Instruction(i, _) if f(i)))
-    };
-    let key = *var == Variable::CacheIndex && touches(touches_cache_key);
-    if touches(super::procs::touches_cache) {
+    let key = var_uses_cache_key(var)
+        && value.iter().any(|n| {
+            matches!(
+                n,
+                Node::Instruction(i, _)
+                    if matches!(i, Instruction::ListGet) || touches_cache_key(i)
+            )
+        });
+    if saves || key {
         if key {
             compiler
                 .nodes
                 .insert(start, Node::Instruction(Instruction::PushCacheKey, ()));
         }
-        compiler
-            .nodes
-            .insert(start, Node::Instruction(Instruction::PushCache, ()));
+        if saves {
+            compiler
+                .nodes
+                .insert(start, Node::Instruction(Instruction::PushCache, ()));
+        }
         if key {
             compiler.emit_ins(Instruction::PopCacheKey);
         }
-        compiler.emit_ins(Instruction::PopCache);
+        if saves {
+            compiler.emit_ins(Instruction::PopCache);
+        }
     }
     let mut last = var;
     while let Variable::SetCache(_, rest) = last {
@@ -2549,21 +4315,22 @@ fn keep_tested_place(compiler: &mut Compiler, start: usize, var: &Variable) -> V
     last.clone()
 }
 
-fn touches_cache_key(ins: &Instruction) -> bool {
-    fn uses(var: &Variable) -> bool {
-        match var {
-            Variable::CacheKey | Variable::CacheIndex => true,
-            Variable::SetCache(a, b) => uses(a) || uses(b),
-            Variable::Initial(v)
-            | Variable::IsSaved(v)
-            | Variable::PtrRef(v)
-            | Variable::PtrDeref(v) => uses(v),
-            _ => false,
-        }
+fn var_uses_cache_key(var: &Variable) -> bool {
+    match var {
+        Variable::CacheKey | Variable::CacheIndex => true,
+        Variable::SetCache(a, b) => var_uses_cache_key(a) || var_uses_cache_key(b),
+        Variable::Initial(v)
+        | Variable::IsSaved(v)
+        | Variable::PtrRef(v)
+        | Variable::PtrDeref(v) => var_uses_cache_key(v),
+        _ => false,
     }
+}
+
+fn touches_cache_key(ins: &Instruction) -> bool {
     let mut ins = ins.clone();
     matches!(ins, Instruction::PushCacheKey | Instruction::PopCacheKey)
-        || super::procs::var_operand(&mut ins).is_some_and(|v| uses(v))
+        || super::procs::var_operand(&mut ins).is_some_and(|v| var_uses_cache_key(v))
 }
 
 pub(super) fn emit_safe_logical_assign(
@@ -2578,7 +4345,7 @@ pub(super) fn emit_safe_logical_assign(
     let Some(fields) = chain.fields() else {
         return Ok(false);
     };
-    if !chain.segments.is_empty() || chain.index.is_some() || fields.is_empty() {
+    if !chain.segments.is_empty() || chain.index.is_some() || fields.is_empty() || chain.deref > 0 {
         return Ok(false);
     }
     if !compiler.byond.keeps_safe_logical_null_tests() {
@@ -2588,14 +4355,16 @@ pub(super) fn emit_safe_logical_assign(
             ", whereas dmasm keeps the `null` checks",
         );
     }
-    let var = match static_place(compiler, place, false) {
+    let static_var = static_place(compiler, place, false);
+    emit_value(compiler, &base)?;
+    let var = match static_var {
         Some(var) => var,
         None => {
             let (ty, after) = safe_start(compiler, &base);
+            check_written_fields(compiler, ty, after, &chain.last, true)?;
             fields_var(compiler, ty, after, &chain.last)
         }
     };
-    emit_value(compiler, &base)?;
     let end = compiler.new_label();
     compiler.emit_ins(Instruction::SetCacheJmpIfNull(Label::Named(end.clone())));
     compiler.emit_ins(Instruction::PushCache);
@@ -2651,6 +4420,19 @@ fn warn_list_from_cache(compiler: &Compiler) {
     }
 }
 
+const REPRODUCED: &str = ", and dmasm reproduces this behavior";
+const LOOP_PLACE_CODE: &str = "range loop variable, or key-value loop value before 516.1670, that requires evaluation (such as `for (l[1] = 1 to 3)` or `for (k, f().y in L)`): DreamMaker skips evaluating it and stores through whatever the cache last held";
+const SAFE_RANGE_VARIABLE: &str = "safe access (`?.`, `?:`, or `?[`) in a range loop variable (such as `for (a?.y = 1 to 3)`): DreamMaker omits `=` loops and skips the code before the safe access in `in` loops";
+const SAFE_KEY_VALUE_VALUE: &str = "safe access (`?.`, `?:`, or `?[`) in the value of a key-value loop (such as `for (k, a?.n?.y in L)`): DreamMaker omits the `null` check and writes into an earlier object in the chain";
+const DEREFERENCED_LOOP_RESULT: &str = "dereferenced `..()` or `.()` as a loop variable, or a dereferenced proc result before 516.1668 (such as `for (*..() in L)` or `for (*length(l) in L)`): DreamMaker stores through the proc reference or the call's first argument instead";
+const STATIC_LOOP_VARIABLE: &str = "`var/static` or `var/const` declared as a loop variable (such as `for (var/static/i in 1 to 3)`): DreamMaker stores `var/static` in its global slot and refuses `var/const`";
+const DEREFERENCED_LOOP_ELEMENT: &str = "dereferenced list element as a loop variable (such as `for (*l[1] in L)`): DreamMaker omits the index, or skips evaluating the list before 516.1668";
+const DEREFERENCED_SAFE_CHANGE_LOOP: &str = "dereferenced safe increment, decrement, or nested dereference as a loop variable (such as `for (*a?.v++ in L)`): DreamMaker skips storing through the pointer on `null` without popping the item pushed by `IterNext`";
+const SIZED_LIST_LEFT_BUG: &str = "`var/L[n] = x` inside a range loop (`for (i in 1 to 3)`): DreamMaker leaves the sized list on the stack, ending the loop after its first iteration";
+const STEP_ASSIGNMENT: &str = "assignment in a range loop's `step` (such as `for (i = 1 to 3 step s = 2)`): DreamMaker omits the entire loop";
+const STEP_SUFFIX: &str = "range loop `step` ending in an index, `++`, or `--` on a variable or field (such as `step l[2]` or `step s++`): DreamMaker drops the suffix and steps by the preceding value";
+const STEP_CALL_CRASHES: &str = "proc call as a range loop's `step` (`step a.g()`, `step ..()`): DreamMaker compiles it as a proc read that crashes DreamDaemon";
+
 pub(super) const POINTER_INDEX_BUG: &str =
     "`*p[i]`: from 516.1668, DreamMaker omits the index, causing a \"bad index\" error on a list \
      of pointers";
@@ -2661,10 +4443,45 @@ pub(super) const SAFE_RECEIVER_BUG: &str =
      receiver left by the arguments or assigned value (`b`)";
 pub(super) const SAFE_RECEIVER_OURS: &str = ", whereas dmasm uses `a`";
 
+const DEL_COLON_CONSTANT: &str = "`del` of a `:` field whose name is both a built-in constant and a writable variable declared in code (such as `del c:realtime` with `var/realtime` on a datum): DreamMaker does not clear it to `null`";
+const DEL_COMPUTED_POINTER: &str = "`del` through a pointer whose operand has operators, parentheses, or a call (such as `del *(p)`, `del *p++`, `del *(a?.v)`, or `del *(f())`): DreamMaker writes `null` through the pointer before deleting, and clears operator and parenthesized operands differently before and from BYOND 516.1668";
+const SAFE_DEREF_ASSIGN_INTO: &str = "`:=` through a dereferenced safe chain (such as `*a?.o?.x := 1`): DreamMaker omits the `null` check and writes through an earlier object in the chain";
+const SAFE_SCOPED_ASSIGN_INTO: &str = "`:=` with `?.` into a static variable reached through a `::` variable (such as `a?.o::o::sv := 1`): DreamMaker reads the `::` variable from a different object";
+const SAFE_ASSIGN_INTO_BUG: &str = "`:=` through a safe chain (such as `a?.o?.x := 1` or `a?.g()?.o?.x := 1`): DreamMaker writes to an earlier object in the chain (`a.x` or `a.g().x`)";
+const SAFE_ASSIGN_INTO_OURS: &str =
+    ", whereas dmasm writes the target in the source (`a.o.x` or `a.g().o.x`)";
+
 const SAFE_LOGICAL_BUG: &str =
     "`?.` in `||=` or `&&=`: before 516.1673, DreamMaker omits the `null` checks (causing a \
      runtime error on `null`, or accessing the first object's variable when two `?.` operators are \
      chained)";
+
+const LOCAL_CONST_NOT_CONSTANT: &str = "local `const` variable whose initializer reads a variable on an object (such as `var/const/K = world.view`): DreamMaker refuses it with \"constant initializer required\"";
+
+pub(super) fn warn_type_scope_write(compiler: &Compiler, place: &Expression) {
+    let scoped_type = matches!(unparenthesised(place), Expression::Base { term, follow }
+        if matches!(&term.elem, Term::Ident(name) if name.as_str() == "type")
+            && matches!(follow.first().map(|f| &f.elem), Some(Follow::StaticField(_))));
+    if scoped_type && !compiler.debugger {
+        compiler.warn(
+            crate::diagnostic::Id::WriteThroughTypeScope,
+            WRITE_THROUGH_TYPE_SCOPE,
+        );
+    }
+}
+
+const WRITE_THROUGH_TYPE_SCOPE: &str = "write through `type::` (such as `type::sd = 1` or `for (type::sd = 1 to 10)`): DreamMaker refuses it as an undefined variable";
+
+pub(super) fn warn_dereferenced_proc_call(compiler: &Compiler, place: &Expression) {
+    if refuse_dereferenced_proc_call(compiler, &unparenthesised(place)).is_err() {
+        compiler.warn(
+            crate::diagnostic::Id::AssignmentToDereferencedCall,
+            ASSIGNMENT_TO_DEREFERENCED_CALL,
+        );
+    }
+}
+
+const ASSIGNMENT_TO_DEREFERENCED_CALL: &str = "assignment through a dereferenced proc call (such as `*g() = 3` or `*a.g() = 3`): DreamMaker refuses it with \"cannot assign a proc!\"";
 
 pub(super) fn warn_pointer_index(compiler: &Compiler, place: &Expression) {
     if let Expression::Base { follow, .. } = strip_parens(place) {

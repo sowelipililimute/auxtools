@@ -16,6 +16,7 @@
 #include <setjmp.h>
 #endif
 
+#include <stdint.h>
 #include <string>
 
 #ifdef USE_SJLJ
@@ -27,7 +28,7 @@ struct Value {
 	uint32_t value;
 };
 
-static void clean(Value& val) {
+static inline void clean(Value& val) {
     val.type &= 0xFF;
 }
 
@@ -40,6 +41,7 @@ struct AuxtoolsException {
 };
 
 extern "C" bool runtime_intercepted;
+extern "C" bool runtime_detour_enabled;
 
 struct RuntimeContext {
     bool outer;
@@ -58,3 +60,38 @@ struct RuntimeContext {
     RuntimeContext& operator=(const RuntimeContext&) = delete;
     RuntimeContext& operator=(RuntimeContext&&) = delete;
 };
+
+#define INTERCEPT_RUNTIMES          \
+    if (!runtime_detour_enabled)    \
+        return 0;                   \
+    RuntimeContext ctx(true)
+
+#ifdef __MINGW32__
+
+struct RestoreJmpBuf
+{
+	jmp_buf *to_restore;
+
+	RestoreJmpBuf() : to_restore(current_jmp) {}
+	~RestoreJmpBuf() { current_jmp = to_restore; }
+	RestoreJmpBuf(const RestoreJmpBuf &) = delete;
+	RestoreJmpBuf(RestoreJmpBuf &&) = delete;
+	RestoreJmpBuf &operator=(const RestoreJmpBuf &) = delete;
+	RestoreJmpBuf &operator=(RestoreJmpBuf &&) = delete;
+};
+
+#define BYOND_TRY              \
+	RestoreJmpBuf restore;     \
+	jmp_buf jmp;               \
+	current_jmp = &jmp;        \
+	int jmp_val = setjmp(jmp); \
+	if (jmp_val == 0)
+#define BYOND_CATCH \
+	else
+
+#else
+
+#define BYOND_TRY try
+#define BYOND_CATCH catch (AuxtoolsException _)
+
+#endif

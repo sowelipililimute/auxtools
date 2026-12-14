@@ -55,14 +55,19 @@ pub fn run() {
 	ok("client script text reload");
 
 	world.marks.edit("script.dm", "\"<style>second {}</style>\"", "'a.css'");
-	world.wait_output(
-		"client script not reloaded (keeping the current script): client/script references resource file 'a.css', which requires a rebuild"
-	);
+	world.wait_output("client script not reloaded: client/script references resource file 'a.css'");
 	assert_eq!(script(&mut world).2, full);
+	let problems = world.problems_until("for the resource-file script", |problems| !problems.is_empty());
+	assert!(
+		problems.len() == 1 && problems[0]["until"] == "rebuild" && problems[0]["message"].as_str().is_some_and(|said| said.contains("'a.css'")),
+		"{:?}",
+		problems
+	);
 	ok("resource-file script requires rebuild");
 
 	world.marks.edit("script.dm", "'a.css'", "null");
 	told(&mut world);
+	world.problems_until("cleared by a reloadable script", <[_]>::is_empty);
 	let (text, back, full) = script(&mut world);
 	assert_eq!((text.as_str(), &back), ("none", &files));
 	assert_eq!(full, "<style>x {}</style>\n\n");
@@ -72,6 +77,18 @@ pub fn run() {
 	told(&mut world);
 	assert_eq!(script(&mut world).2, "<style>x {}</style>\n\n<style>third {}</style>");
 	ok("client script restoration");
+
+	std::fs::write(dir.join("x.dms"), "<style>y {}</style>\n").unwrap();
+	let problems = world.problems_until("for the edited .dms script", |problems| !problems.is_empty());
+	assert!(
+		problems.len() == 1 && problems[0]["until"] == "rebuild" && problems[0]["file"].as_str().is_some_and(|file| file.ends_with("x.dms")),
+		"{:?}",
+		problems
+	);
+	assert_eq!(script(&mut world).2, "<style>x {}</style>\n\n<style>third {}</style>");
+	std::fs::write(dir.join("x.dms"), "<style>x {}</style>\n").unwrap();
+	world.problems_until("cleared by putting the .dms script back", <[_]>::is_empty);
+	ok("edited .dms script requires rebuild");
 
 	world.drop_events("auxtoolsReload");
 	world.run("reboot");

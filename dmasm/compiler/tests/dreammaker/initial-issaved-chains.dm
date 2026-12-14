@@ -1,0 +1,92 @@
+// Guards: `initial()` and `issaved()` on `?.` chains, `::` statics, and non-static `::` variables
+/datum/w
+	var/v
+	var/x
+	var/d
+	var/datum/w/o
+	var/list/l
+	var/static/sv
+	var/static/n = 4
+	var/static/datum/w/s
+/datum/w/proc/g(q) as /datum/w
+	return src
+/proc/mk() as /datum/w
+	return new /datum/w
+/proc/f()
+	return 1
+var/gp
+var/list/gl
+/proc/t01(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::n)
+/proc/t02(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::s.x)
+/proc/t03(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::s?.x)
+/proc/t04(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.x)
+/proc/t05(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o.x)
+/proc/t06(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o::n)
+/proc/t07(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a::s?.x)
+/proc/t08(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a.o::n)
+/proc/t09(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o::s.x)
+/proc/t10(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o::s?.x)
+/proc/t11(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.x)
+/proc/t12(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o.x)
+/proc/t13(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a::s?.x)
+/proc/t14(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a.x)
+/proc/t15(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a::n)
+/proc/t16(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a.o::s.x)
+/proc/t17(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o?.x)
+/proc/t18(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o?.x)
+/proc/t19(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::x)
+/proc/t20(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.s.x)
+/proc/t21(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(mk()::n)
+/proc/t22(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(mk()::n)
+/proc/t23(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::s.o?.x)
+/proc/t24(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::s.o::s.x)
+/proc/t25(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::o.x)
+/proc/t26(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.s?.x)
+/proc/t27(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.s?.sv)
+/proc/t28(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::type)
+/proc/t29(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::s.o::n)
+/proc/t30(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o?.s::n)
+/proc/t31(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::s::s?.x)
+/proc/t32(datum/w/a, datum/w/b, list/l, p, i)
+	return initial(a?.o::s::s.x)
+/proc/t33(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o::x)
+/proc/t34(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.s.x)
+/proc/t35(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o::o.x)
+/proc/t36(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.s?.x)
+/proc/t37(datum/w/a, datum/w/b, list/l, p, i)
+	return issaved(a?.o?.s::n)

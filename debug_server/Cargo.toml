@@ -13,14 +13,14 @@ license = "GPL-3.0"
 crate-type = ["cdylib"]
 
 [dependencies]
-auxtools = { path = "../auxtools" }
+auxtools = { path = "../auxtools", features = ["internals"] }
+byond-scan = { workspace = true }
 auxtools-protocol = { path = "../auxtools-protocol" }
 auxtools-dm = { path = "../auxtools-dm" }
 instruction_hooking = { path = "../instruction_hooking" }
-lazy_static = { workspace = true }
 dmasm = { workspace = true }
 dreammaker = { workspace = true }
-interprocess = "=2.4.7"
+interprocess = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 region = "3"

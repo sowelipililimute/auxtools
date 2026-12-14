@@ -76,11 +76,12 @@ printed format follows four rules:
 | `u32` | 1 | Decimal | The word itself |
 | `i32` | 1 | Signed decimal | The word's bits interpreted as signed |
 | `Label` | 1 | `LAB_0012` or a name | Absolute word offset in the proc |
-| `DMString` | 1 | `"text"` | String-table ID. An ID in `0xFFCD..=0xFFEF` is stored with bit `0x1000_0000` set so it cannot be read as an access modifier |
+| `DMString` | 1 | `"text"` | String-table ID. When used as a field name in a `Variable` operand, an ID in `0xFFCD..=0xFFF1` is stored with bit `0x1000_0000` set so it cannot be read as an access modifier. Other string operands are stored as plain IDs |
 | `Proc` | 1 | The proc's path | Proc-table ID |
 | `Value` | 2, or 3 for a Number | See [Value](#value) | See [Value](#value) |
 | `Variable` | 1 or more | See [Variable](#variable) | See [Variable](#variable) |
 | `TypeFilter` | 1 | `(mob \| obj \| )` | Bit flags (see [Type filter](#type-filter)) |
+| `IteratorKind` | 1 | Decimal | Iterator kind word (`5` list, `6` block, `7` view, `8` oview, `13` range, `14` orange, `15` viewers, `16` oviewers, `17` hearers, `18` ohearers, `19` block coordinates, `20` key-value). Unknown numeric values are preserved as-is |
 | `IsInParams` | 1 | `Range`, `Value`, `BlockCorners`, `BlockCoords` | `0x0B`, `0x05`, `0x06`, `0x13` |
 | `SwitchParams` | Varies | `default => L, v => L, ` | Count, then `(Value, Label)` pairs, then the default `Label` |
 | `PickSwitchParams` | Varies | Same | Count, then `(u32 threshold, Label)` pairs, then the default `Label`. Each threshold is the cumulative weight so far, scaled so all weights sum to 65535 |
@@ -118,9 +119,9 @@ error on any other tag:
 A `Variable` operand names a location to read, write, or call, with its first word selecting the
 form:
 
-- Any word outside `0xFFCD..=0xFFEF` is a string ID naming a field of the value in `cache`, printed
+- Any word outside `0xFFCD..=0xFFF1` is a string ID naming a field of the value in `cache`, printed
   as `cache["name"]`.
-- Any word inside `0xFFCD..=0xFFEF` is an access modifier, followed by its own operands.
+- Any word inside `0xFFCD..=0xFFF1` is an access modifier, followed by its own operands.
 
 | Word | Form | Extra operands | Refers to |
 | --- | --- | --- | --- |
@@ -145,6 +146,8 @@ form:
 | `0xFFE7` | `initial(var)` | A `Variable` | The variable's compile-time default |
 | `0xFFE8` | `issaved(var)` | A `Variable` | Whether the variable is saved |
 | `0xFFEF` | `&var` | A `Variable` | Pointer to the variable |
+| `0xFFF0` | `caller` | - | The built-in `caller` variable |
+| `0xFFF1` | `callee` | - | The built-in `callee` variable |
 
 Words `0xFFD1`–`0xFFD4`, `0xFFD6`, `0xFFD7`, `0xFFE1`, `0xFFE2`, and `0xFFE9`–`0xFFEE` fall inside
 the modifier range but have no form in dmasm, so disassembly stops on any of them.
@@ -172,15 +175,25 @@ The second operand of `IterLoad` encodes the broad category of a typed loop vari
 
 | Bit | Name | Bit | Name |
 | --- | --- | --- | --- |
-| `0x1` | mob | `0x200` | icon |
-| `0x2` | obj | `0x400` | sound |
-| `0x4` | text | `0x800` | message |
-| `0x8` | num | `0x1000` | anything |
+| `0x1` | mob | `0x400` | sound |
+| `0x2` | obj | `0x800` | message |
+| `0x4` | text | `0x1000` | anything |
+| `0x8` | num | `0x2000` | unused (never emitted by DreamMaker or tested by `IterLoad`) |
 | `0x10` | file | `0x4000` | datum instances |
 | `0x20` | turf | `0x8000` | password |
 | `0x40` | key | `0x10000` | command text |
 | `0x80` | null | `0x20000` | color |
 | `0x100` | area | | |
+| `0x200` | icon | | |
+
+No `as` input type, alias, or combination emits `0x2000` across supported BYOND builds (`515.1637`
+through `516.1689`). DreamMaker's `as` clause parser masks loop filters with `0x39FFF` (clearing
+`0x2000` and `0x4000`) and then truncates the `for`-loop filter to 16 bits, so `command_text`
+(`0x10000`) and `color` (`0x20000`) are dropped before `IterLoad` is emitted. In the interpreter,
+`IterLoad` clears `0x80`, clears the whole mask when `0x1000` is set, folds text-like bits
+(`0x38844`, including `0x10000` and `0x20000`) into `text` (`0x4`), folds file-like bits (`0x610`)
+into `file` (`0x10`), and handles `0x4000` specially for datum-instance iteration. It never tests
+`0x2000`.
 
 ## Instructions
 
@@ -243,7 +256,7 @@ Table conventions:
 | `0x27` | `BrowseRsc` | 3 -> 0 | `target << browse_rsc(file, name)`. Stack is `target, file, name`. The compiler pushes `null` when `name` is omitted | dm |
 | `0x28` | `IsIcon` | 1 -> 1 | `isicon(x)`. Not a tag check: reads the resource to inspect the icon header | read |
 | `0x29` | `Call(proc: Variable, arg_count: u32)` | n -> 1 | Calls the proc named by `Variable`. `a.f(x)` encodes as `cache = a; dynamic_proc("f")`, while a bare `dynamic_proc` uses whatever is in `cache`. See [Argument counts and the 65535 marker](#argument-counts-and-the-65535-marker) for 65535 | jit |
-| `0x2A` | `CallStatement(proc: Variable, arg_count: u32)` | n -> 1 | Same shape as `Call` and still pushes a result (the compiler emits a `Pop` after it). What distinguishes it from `Call` is not established, though it is **not** value position versus statement position | jit |
+| `0x2A` | `CallStatement(proc: Variable, arg_count: u32)` | n -> 0 | Same operand shape as `Call`. When the callee returns without sleeping, the handler skips pushing the return value and advances the program counter by an extra word over the trailing `Pop` the compiler emits (the `Pop` still runs if the callee sleeps and later resumes, which pushes a result onto the caller's stack) | read |
 | `0x2B` | `CallPath(arg_count: u32)` | n+1 -> 1 | `call(p)(args)`. Stack is `proc, arg0..argN-1`. A proc path calls like `CallGlob`, while a string passes through `text2path()` first so only full paths like `"/proc/foo"` work | read |
 | `0x2C` | `CallParent` | 0 -> 1 | `..()` with no arguments written, forwarding the proc's own arguments. Calls BYOND's built-in proc of the same name when there is no DM parent | jit |
 | `0x2D` | `CallParentArgs(arg_count: u32)` | n -> 1 | `..(a, b)` | jit |
@@ -282,7 +295,7 @@ Table conventions:
 | `0x4E` | `AugRShift(var: Variable)` | 1 -> 0 | `var >>= x` | jit |
 | `0x50` | `PushInt(value: i32)` | 0 -> 1 | Pushes the integer as a Number | jit |
 | `0x51` | `Pop` | 1 -> 0 | Discards the top of the stack | jit |
-| `0x52` | `IterLoad(unk0: u32, types: TypeFilter)` | 1, 2, or 6 -> 0 | Starts a `for ... in` loop. The first operand is the iterator kind: 5 for a list or list-like value (takes 1), 20 for `for(k, v in L)` (takes 1), 6 for `block(a, b)` (takes 2), 7 for `view`, 8 for `oview`, 13 for `range`, 14 for `orange`, and 15–18 for the rest of that family (each takes 2), and 19 for six-argument `block()` (takes 6). Lists are copied here so later mutations do not affect the iteration. `null`, numbers, and strings iterate zero times | read |
+| `0x52` | `IterLoad(kind: IteratorKind, types: TypeFilter)` | 1, 2, or 6 -> 0 | Starts a `for ... in` loop. The first operand is the iterator kind: 5 for a list or list-like value (takes 1), 20 for `for(k, v in L)` (takes 1), 6 for `block(a, b)` (takes 2), 7 for `view`, 8 for `oview`, 13 for `range`, 14 for `orange`, and 15–18 for the rest of that family (each takes 2), and 19 for six-argument `block()` (takes 6). Lists are copied here so later mutations do not affect the iteration. `null`, numbers, and strings iterate zero times | read |
 | `0x53` | `IterNext` | 0 -> 1, flag | Sets the test flag to whether an element remained and pushes that element (or `null` when exhausted), skipping elements rejected by the type filter. Kind 20 pushes two Values: key, then value | read |
 | `0x54` | `IterPush` | 0 -> 0 | Saves the active iterator before entering a nested loop | read |
 | `0x55` | `IterPop` | 0 -> 0 | Frees the active iterator and restores the saved one. Emitted only to close a nested loop, as a top-level loop gets neither this nor `IterPush` | read |
@@ -390,12 +403,12 @@ Table conventions:
 | `0xBE` | `HtmlEncode` | 1 -> 1 | `html_encode(t)` | dmasm |
 | `0xBF` | `HtmlDecode` | 1 -> 1 | `html_decode(t)` | dmasm |
 | `0xC0` | `Time2Text` | 2 -> 1 | `time2text(t)` and `time2text(t, format)`. The compiler pushes a `null` format for the one-argument form. Still the common form in BYOND 516 | read |
-| `0xC1` | `Input(unk0: u32, unk1: u32, unk2: u32)` | 4 or 5 -> 1 | `input()`. Stack is `recipient, message, title, default`, with the `in` list beneath those four when `unk2` is 64. `unk0` holds the `as` type as type-filter bits (`0` for none). `unk2` selects the choice source: `0` for none, `64` for a list on the stack, `16` for `in world`. `unk1` was `0` in every probe except `127` for `in world` and `3` for `in view(3, M)`, suggesting a distance (unconfirmed). When the recipient is omitted, the compiler pushes the other three values one slot early, pads with `null`, and the handler uses `usr`. Parks the proc once the prompt is sent | asm |
+| `0xC1` | `Input(types: u32, range: u32, source: u32)` | 4 or 5 -> 1 | `input()`. Stack is `recipient, message, title, default`, with the `in` list beneath those four when `source` is `64`. `types` holds the `as` type as type-filter bits (`0` for none). `source` selects the choice source: `0` none, `1` `view`, `2` `oview`, `5` `range`, `6` `orange`, `8` `usr` or `usr.contents`, `16` `world`, and `64` a list on the stack. `range` is the range given for `view`, `oview`, `range`, or `orange`, `125` (`0x7D`) when omitted, and `127` (`0x7F`) for built-in sources that take no range (`in world`, `in usr`), matching the range byte of a verb argument's `in` clause. The compiler emits `0` when `source` is `0` (no list) or `64` (a list on the stack), except that it emits `125` (`0x7D`) with `source` `64` when the list is a one-argument `view`, `oview`, `range`, or `orange` call that is not a built-in source and is evaluated onto the stack. When the recipient is omitted, the compiler pushes the other three values one slot early, pads with `null`, and the handler uses `usr`. Parks the proc once the prompt is sent | asm |
 | `0xC2` | `Sin` | 1 -> 1 | `sin(x)` in degrees | jit |
 | `0xC3` | `Cos` | 1 -> 1 | `cos(x)` in degrees | jit |
 | `0xC4` | `ArcSin` | 1 -> 1 | `arcsin(x)` with result in degrees | jit |
 | `0xC5` | `ArcCos` | 1 -> 1 | `arccos(x)` with result in degrees | jit |
-| `0xC6` | `InputColor(unk0: u32, unk1: u32, unk2: u32)` | 5 or 6 -> 1 | `input() as color`. Shares code with `Input`, taking one additional number at the bottom of its stack block to carry type bits in place of `unk0` (the compiler pushes `131072` for `as color`) | asm |
+| `0xC6` | `InputColor(types: u32, range: u32, source: u32)` | 5 or 6 -> 1 | `input() as color`. Shares code with `Input`, taking an extra Number at the bottom of its stack block for the type-filter bits instead of `types` (the compiler pushes `131072` for `as color`) | asm |
 | `0xC7` | `Crash` | 1 -> 0 | `CRASH(msg)` | dm |
 | `0xC8` | `NewAssocList(arg_count: u32)` | 2n -> 1 | `list(k1 = v1, k2 = v2)`. Stack is `k1, v1, k2, v2, ...`. Also constructs the argument list for named-argument calls | jit |
 | `0xC9` | `CallParentArgList` | 1 -> 1 | `..(arglist(L))` and `..(a = 1)`. Takes the argument list. Shape comes from `dm.exe` output, and the handler was not read | read |
@@ -512,7 +525,7 @@ Table conventions:
 | `0x13C` | `PushTop` | 0 -> 1 | Duplicates the top of the stack | asm |
 | `0x13D` | `SetCacheJmpIfNull(destination: Label)` | 1 -> 0, or stays on the jump | `a?.b` for a read or call. Stores the value into `cache` either way. If `null`, keeps it on the stack as the result and jumps, otherwise pops it | read |
 | `0x13E` | `SetCachePopJmpIfNull(destination: Label)` | 1 -> 0 | `a?.b = v` for a write. Pops `null` and jumps, otherwise moves the value into `cache` | asm |
-| `0x13F` | `PushEval` | 0 -> 1 | Pushes the result of the immediately preceding compound assignment, for value-position expressions like `(x += 1)`. Takes no operand: the interpreter steps back and re-reads the **previous instruction's** `Variable`. A resumed frame must never start on this instruction | read |
+| `0x13F` | `PushEval` | 0 -> 1 | Re-reads and pushes the `Variable` operand at the interpreter loop's saved program counter, used for value-position compound assignments such as `(x += 1)`. Only instructions that read and write a `Variable` update that saved offset: the eleven `Aug*` instructions, `AssignInto`, the six increment and decrement instructions (`PreInc`, `PostInc`, `PreDec`, `PostDec`, `Inc`, `Dec`, where `PushEval` reads the updated value), and the eleven in-place icon mutations (`TurnOrFlipIcon`, `IconBlendSimple`, `IconIntensity`, `IconSwapColor`, `ShiftIcon`, `IconDrawBox`, `IconInsert`, `IconMapColors`, `IconScale`, `IconCrop`, `IconBlend`). Other instructions such as `SetVar`, `SetVarExpr`, `GetVar`, `PushInt`, `Pop`, `Call`, and `CallStatement` leave the saved offset stale, and on Windows unrelated handlers including `CallGlob` and `CallGlobalArgList` reuse that stack slot as a temporary. Because the saved offset lives on the interpreter's C stack rather than in `ExecutionContext`, a resumed frame must never start on this instruction | read |
 | `0x140` | `TestEquiv` | 2 -> 1, flag | `a ~= b`. Sets the test flag **and** pushes the Number | asm |
 | `0x141` | `TestNotEquiv` | 2 -> 1, flag | `a ~! b`. Same as `TestEquiv`, with the result inverted | asm |
 | `0x142` | `PushCache` | 0 -> 0 | Saves `cache` at index 0 of the operand stack beneath all live operands, growing stack depth by one | read |

@@ -50,6 +50,14 @@ fn main() {
 		panic!("TESTS FAILED\n{}", errors.join("\n"));
 	}
 
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	assert!(
+		!res.contains("BUG:") && !stdout.contains("BUG:"),
+		"BYOND reported an internal error\n{}\n{}",
+		stdout,
+		res
+	);
+
 	let successes = res.lines().filter(|x| x.starts_with("SUCCESS: ")).collect::<Vec<&str>>();
 	assert_eq!(successes.len(), 1, "Tests didn't output success message");
 	assert!(

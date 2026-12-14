@@ -9,13 +9,14 @@ use winapi::{
 		memoryapi::{ReadProcessMemory, VirtualAllocEx, VirtualProtectEx, WriteProcessMemory},
 		processthreadsapi::{FlushInstructionCache, OpenThread, ResumeThread},
 		tlhelp32::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32},
-		winnt::{HANDLE, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, THREAD_SUSPEND_RESUME}
+		winnt::{HANDLE, IMAGE_DOS_HEADER, IMAGE_NT_HEADERS32, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, THREAD_SUSPEND_RESUME}
 	}
 };
 
+use crate::entry_stub::{entry_patch, Stub, CODE_LEN, PATCH_LEN};
+
 const ATTACH_EXPORT: &[u8] = b"auxtools_debug_attach\0";
 
-const PATCH_LEN: usize = 6;
 const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
 
 fn last_error(what: &str) -> String {
@@ -57,6 +58,14 @@ struct ProcessBasicInformation {
 	inherited_from_unique_process_id: usize
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Peb32Start {
+	flags: [u8; 4],
+	mutant: u32,
+	image_base_address: u32
+}
+
 type NtQueryInformationProcess = unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
 
 fn entry_point(process: HANDLE) -> Result<usize, String> {
@@ -82,11 +91,11 @@ fn entry_point(process: HANDLE) -> Result<usize, String> {
 		return Err(format!("could not find process PEB (NTSTATUS {:#x})", status));
 	}
 
-	let image_base: u32 = read(process, info.peb_base_address + 8)?;
-	let image_base = image_base as usize;
-	let pe_header: u32 = read(process, image_base + 0x3C)?;
-	let entry_rva: u32 = read(process, image_base + pe_header as usize + 0x28)?;
-	Ok(image_base + entry_rva as usize)
+	let peb: Peb32Start = read(process, info.peb_base_address)?;
+	let image_base = peb.image_base_address as usize;
+	let dos: IMAGE_DOS_HEADER = read(process, image_base)?;
+	let nt: IMAGE_NT_HEADERS32 = read(process, image_base + dos.e_lfanew as usize)?;
+	Ok(image_base + nt.OptionalHeader.AddressOfEntryPoint as usize)
 }
 
 fn kernel32(name: &[u8]) -> Result<u32, String> {
@@ -109,7 +118,6 @@ pub fn attach_on_entry(process: HANDLE, library: &Path) -> Result<(), String> {
 
 	let path: Vec<u8> = OsStr::new(library).encode_wide().chain([0]).flat_map(u16::to_le_bytes).collect();
 
-	const CODE_LEN: usize = 64;
 	let size = CODE_LEN + PATCH_LEN + path.len() + ATTACH_EXPORT.len();
 	let stub = unsafe { VirtualAllocEx(process, null_mut(), size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
 	if stub == 0 {
@@ -119,36 +127,15 @@ pub fn attach_on_entry(process: HANDLE, library: &Path) -> Result<(), String> {
 	let path_at = saved + PATCH_LEN;
 	let name_at = path_at + path.len();
 
-	let le = |v: usize| (v as u32).to_le_bytes();
-	let mut code = vec![];
-	code.extend([0x60, 0x9C]);
-	code.push(0x68);
-	code.extend(le(path_at));
-	code.push(0xB8);
-	code.extend(le(load_library as usize));
-	code.extend([0xFF, 0xD0]);
-	code.extend([0x85, 0xC0, 0x74, 0x13]);
-	code.push(0x68);
-	code.extend(le(name_at));
-	code.push(0x50);
-	code.push(0xB8);
-	code.extend(le(get_proc_address as usize));
-	code.extend([0xFF, 0xD0]);
-	code.extend([0x85, 0xC0, 0x74, 0x02]);
-	code.extend([0xFF, 0xD0]);
-	code.push(0xBE);
-	code.extend(le(saved));
-	code.push(0xBF);
-	code.extend(le(entry));
-	code.push(0xB9);
-	code.extend(le(PATCH_LEN));
-	code.extend([0xFC, 0xF3, 0xA4]);
-	code.extend([0x9D, 0x61]);
-	code.push(0x68);
-	code.extend(le(entry));
-	code.push(0xC3);
-	assert!(code.len() <= CODE_LEN);
-	code.resize(CODE_LEN, 0xCC);
+	let mut code = Stub {
+		load_library,
+		get_proc_address,
+		library_path: path_at as u32,
+		export_name: name_at as u32,
+		saved_entry: saved as u32,
+		entry: entry as u32
+	}
+	.code();
 	code.extend(original);
 	code.extend(&path);
 	code.extend(ATTACH_EXPORT);
@@ -158,10 +145,7 @@ pub fn attach_on_entry(process: HANDLE, library: &Path) -> Result<(), String> {
 	if unsafe { VirtualProtectEx(process, entry as *mut c_void, PATCH_LEN, PAGE_EXECUTE_READWRITE, &mut old) } == FALSE {
 		return Err(last_error("could not make target process entry point writable"));
 	}
-	let mut patch = vec![0x68];
-	patch.extend(le(stub));
-	patch.push(0xC3);
-	write(process, entry, &patch)?;
+	write(process, entry, &entry_patch(stub as u32))?;
 
 	unsafe {
 		FlushInstructionCache(process, entry as *const c_void, PATCH_LEN);

@@ -50,6 +50,8 @@ extern "C" {
 	pub static mut runtime_byond: *const c_void;
 }
 
+pub const PROC_TYPE_DIRECT_CALL: u32 = 2;
+
 extern "C" {
 	pub fn call_proc_by_id(
 		out: *mut values::Value,

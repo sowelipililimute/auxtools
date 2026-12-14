@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde_json::{json, Value};
-use test_support::cli::{Background, Cli, Ran};
+use test_support::cli::{Background, Cli, Ran, TIMEOUT};
 
 use super::{journal::paused_at, line_of};
 
@@ -101,14 +101,23 @@ fn eval_failures(pid: &str, code: &Path) {
 	assert!(said.contains("use `new` and assign the variables"), "unexpected eval output: {}", said);
 	println!("ok: eval's type proc references");
 
+	let background_msg = "evaluation aborted: BYOND moved the code to the background. The code is still running. Use `auxtools eval --spawn --wait` \
+	                      to wait for a result";
+	let slept_msg = "evaluation aborted: the code slept. The code is still running. Use `auxtools eval --spawn --wait` to wait for a result";
+	let slept = fails(pid, &["eval", "sleep(1)"]);
+	assert_eq!(slept.trim(), slept_msg, "unexpected eval output for sleep: {}", slept);
 	let looped = "var/x = 0; for(var/i in 1 to 2000000) x++; return x";
 	let said = fails(pid, &["eval", looped]);
-	assert!(
-		said.starts_with("evaluation aborted") && said.contains("background") && said.contains("eval --spawn --wait"),
-		"unexpected eval output: {}",
+	assert_eq!(said.trim(), background_msg, "unexpected eval output: {}", said);
+	assert_eq!(run(pid, &["eval", "--spawn", "--wait", looped], 0).out, "2000000\n");
+	let said = fails(pid, &["eval", "spin()"]);
+	assert_eq!(
+		said.trim(),
+		background_msg,
+		"unexpected eval output for a loop in a called proc: {}",
 		said
 	);
-	assert_eq!(run(pid, &["eval", "--spawn", "--wait", looped], 0).out, "2000000\n");
+	assert_eq!(run(pid, &["eval", "1 + 1"], 0).out, "2\n");
 	println!("ok: background loop evaluation");
 
 	assert_eq!(run(pid, &["eval", "\"\\improper AI \\bold Chamber\""], 0).out, "\"AI Chamber\"\n");
@@ -295,7 +304,7 @@ fn where_breakpoints_bound(pid: &str, code: &Path) {
 	assert_eq!(
 		ran.err,
 		format!(
-			"breakpoint set at /value  attach_host.dm:{} (moved from line {}, which has no code)\n",
+			"breakpoint set at /value  attach_host.dm:{} (moved from line {})\n",
 			declared + 1,
 			declared
 		)
@@ -457,6 +466,9 @@ fn json_of(pid: &str, args: &[&str]) -> Value {
 	}
 }
 
+const BUILDS_WITH_UNREADABLE_IMAGE_VARS: std::ops::RangeInclusive<u64> = 1665..=1668;
+const IMAGE_VAR_UNREADABLE: &str = "BYOND 516.1665 to 516.1668 cannot read this variable";
+
 fn as_json(pid: &str, dir: &Path) {
 	let eval = |expression: &str, more: &[&str]| {
 		let args: Vec<&str> = ["eval", "--json", expression].iter().chain(more).copied().collect();
@@ -507,6 +519,14 @@ fn as_json(pid: &str, dir: &Path) {
 	assert!(shut.get("vars").is_none(), "{}", shut);
 	let in_list = eval("list(new /datum/twice)", &[]);
 	assert!(in_list[0]["type"] == "/datum/twice" && in_list[0].get("vars").is_none(), "{}", in_list);
+	let image = eval("new /image", &[]);
+	assert!(image["type"] == "/image" && image["vars"]["alpha"] == 255, "{}", image);
+	let build: u64 = eval("world.byond_build", &[]).as_u64().unwrap();
+	if BUILDS_WITH_UNREADABLE_IMAGE_VARS.contains(&build) {
+		assert_eq!(image["vars"]["pixloc"], IMAGE_VAR_UNREADABLE, "{}", image);
+		let listed = eval("(new /image).vars", &[]);
+		assert!(listed["alpha"] == 255 && listed["pixloc"] == IMAGE_VAR_UNREADABLE, "{}", listed);
+	}
 	assert_eq!(fails(pid, &["eval", "--json", "1/0"]), "runtime error: Division by zero");
 	assert_eq!(fails(pid, &["eval", "--depth", "1", "1"]), "--depth requires --json.");
 	let printed = json_of(pid, &["proc", "--json", "/datum/twice/act#1"]);
@@ -717,6 +737,35 @@ fn spawned(pid: &str, code: &Path) {
 	);
 	println!("ok: spawn ID and journal result");
 
+	let refs = |text: &str| run(pid, &["eval", &format!("#string-refs {}", text)], 0).out.trim().to_owned();
+	let held = "while (!spawn_release)\n\tsleep(1)\nreturn length(\"spawn_held_text\")";
+	let number = run(pid, &["eval", "--spawn", held], 0).out;
+	let number = number
+		.trim()
+		.strip_prefix("spawn ")
+		.unwrap_or_else(|| panic!("eval --spawn printed {}", number))
+		.to_owned();
+	let running: u32 = refs("spawn_held_text").parse().unwrap();
+	run(pid, &["eval", "spawn_release = TRUE"], 0);
+	let mut ended = false;
+	for _ in 0..100 {
+		let printed = run(pid, &["log", "--spawned", "--last", "1"], 0).out;
+		if printed.contains(&format!(" spawn {}: ", number)) {
+			ended = true;
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(100));
+	}
+	assert!(ended, "spawn {} never ended", number);
+	assert_eq!(refs("spawn_held_text"), (running - 1).to_string(), "after the spawned evaluation ended");
+	for n in 0..260 {
+		run(pid, &["eval", &format!("{} + 0", n)], 0);
+	}
+	assert_eq!(refs("spawn_held_text"), "1", "once only the spawn stub's code names the string");
+	let listing = run(pid, &["disassemble", "/proc/auxtools_spawn_stub"], 0).out;
+	assert!(listing.contains("\"spawn_held_text\""), "disassemble said {}", listing);
+	println!("ok: a spawned evaluation holds its strings until it ends, and the spawn stub's code until it is replaced");
+
 	assert_eq!(run(pid, &["eval", "--spawn", "--wait", "slow_double(5)"], 0).out, "10\n");
 	let reference = run(pid, &["eval", "ref(held)"], 0).out.trim().trim_matches('"').to_owned();
 	assert_eq!(
@@ -795,6 +844,27 @@ fn spawned(pid: &str, code: &Path) {
 		"runtime error: Division by zero"
 	);
 	println!("ok: spawned runtime error stacks");
+
+	let other = run(
+		pid,
+		&[
+			"eval",
+			"--spawn",
+			"var/n = length(woken)\nwhile(length(woken) == n) sleep(1)\nreturn fail_in(3)"
+		],
+		0
+	)
+	.out;
+	let other: u64 = other
+		.trim()
+		.strip_prefix("spawn ")
+		.and_then(|number| number.parse().ok())
+		.unwrap_or_else(|| panic!("eval --spawn printed {}", other));
+	let ran = run(pid, &["eval", "--spawn", "--wait", "slow_double(1)\nsleep(10)\nreturn 7"], 0);
+	assert_eq!((ran.out.as_str(), ran.err.as_str()), ("7\n", ""), "unexpected eval output");
+	let entry = json_of(pid, &["log", "--runtimes", "--last", "1", "--json"]);
+	assert!(entry["spawn"] == other && entry["proc"] == "/fail_deeper", "log said {}", entry);
+	println!("ok: waiting on a spawn leaves out another spawn's runtime errors");
 
 	let numbered = |number: &str| {
 		assert_eq!(
@@ -924,6 +994,7 @@ fn steps_that_end_elsewhere(pid: &str, dir: &Path) {
 	run(pid, &["continue"], 0);
 	println!("ok: a step reports the runtime error that ended its proc");
 
+	run(pid, &["eval", "woken = list()"], 0);
 	paused_at(number, "/proc/slow_double", || {
 		run(pid, &["eval", "--spawn", "slow_double(6, 40)"], 0);
 	});
@@ -943,7 +1014,7 @@ fn steps_that_end_elsewhere(pid: &str, dir: &Path) {
 	let state: Value = serde_json::from_str(&ran.out).unwrap_or_else(|e| panic!("step-over --json printed {}: {}", ran.out, e));
 	assert!(state["pid"] == number && state["paused"] == false, "{}", state);
 	assert!(
-		ran.err.starts_with("error: timed out after 1 second waiting for the step to complete."),
+		ran.err.starts_with("error: timed out after 1 second waiting for the step to complete\n"),
 		"step-over said {}",
 		ran.err
 	);
@@ -955,11 +1026,20 @@ fn steps_that_end_elsewhere(pid: &str, dir: &Path) {
 	assert_eq!(ran.out, format!("pid {}: running\n", pid));
 	assert!(
 		ran.err
-			.starts_with("error: timed out after 0.5 seconds waiting for the step to complete."),
+			.starts_with("error: timed out after 0.5 seconds waiting for the step to complete\n"),
 		"step-over said {}",
 		ran.err
 	);
-	std::thread::sleep(std::time::Duration::from_millis(3500));
+	let deadline = std::time::Instant::now() + TIMEOUT;
+	while run(pid, &["eval", "(6 in woken) && (7 in woken)"], 0).out != "1\n" {
+		assert_eq!(
+			json_of(pid, &["status", "--json"])["paused"],
+			false,
+			"a step left behind paused a slow_double"
+		);
+		assert!(std::time::Instant::now() < deadline, "the slow_double calls didn't wake");
+		std::thread::sleep(std::time::Duration::from_millis(100));
+	}
 	assert_eq!(json_of(pid, &["status", "--json"])["paused"], false);
 	println!("ok: step timeout preserves execution state");
 }

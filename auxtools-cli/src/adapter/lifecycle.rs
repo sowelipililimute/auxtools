@@ -5,6 +5,16 @@ const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 const EXIT_INTERVAL: Duration = Duration::from_millis(100);
 const REBOOT_PATIENCE: Duration = Duration::from_secs(60);
 
+#[derive(serde::Serialize)]
+struct UnavailableEvent<'a> {
+	reason: &'a str,
+	detached: bool
+}
+
+impl Event for UnavailableEvent<'_> {
+	const EVENT: &'static str = "auxtoolsUnavailable";
+}
+
 #[derive(Deserialize)]
 pub(super) struct RestartArguments {
 	arguments: Option<Value>
@@ -12,6 +22,7 @@ pub(super) struct RestartArguments {
 
 pub(super) struct Prepared {
 	program: PathBuf,
+	server: Server,
 	dmb: PathBuf,
 	dme: Option<PathBuf>,
 	library: PathBuf,
@@ -47,6 +58,7 @@ impl Prepared {
 		game_args.extend(args.args.clone().unwrap_or_else(|| default_args(server)));
 		Ok(Self {
 			program,
+			server,
 			dmb,
 			dme,
 			library,
@@ -107,6 +119,7 @@ pub(super) struct Lifecycle {
 	pub(super) ending: bool,
 	pub(super) unavailable: bool,
 	pub(super) waiting_for_code: bool,
+	pub(super) configured: bool,
 	pub(super) startup: Startup
 }
 
@@ -134,8 +147,23 @@ impl Adapter {
 		self.debugging = !args.no_debug;
 		self.sleeping_threads = args.sleeping_threads.unwrap_or(aux::DEFAULT_SLEEPING_STACKS);
 		let same_code = self.world.launched.as_ref().is_some_and(|old| {
-			(&old.dme, &old.dmb, &old.defines, &old.build_flags, old.hot_reload, &old.byond_path)
-				== (&args.dme, &args.dmb, &args.defines, &args.build_flags, args.hot_reload, &args.byond_path)
+			(
+				&old.dme,
+				&old.dmb,
+				&old.defines,
+				&old.build_flags,
+				old.hot_reload,
+				&old.byond_path,
+				old.no_debug
+			) == (
+				&args.dme,
+				&args.dmb,
+				&args.defines,
+				&args.build_flags,
+				args.hot_reload,
+				&args.byond_path,
+				args.no_debug
+			)
 		});
 		if !same_code {
 			self.drop_code();
@@ -150,6 +178,15 @@ impl Adapter {
 			self.wanted_defines = None;
 		}
 
+		let warned = self.world.launched.as_ref().is_some_and(|old| old.server == args.server);
+		if !prepared.server.passes_on_output() && !warned {
+			let note = format!(
+				"World output appears in the {} window and is not captured. Use the dreamdaemon server (dd.exe) to capture it.",
+				prepared.program.file_name().unwrap_or(prepared.program.as_os_str()).to_string_lossy()
+			);
+			self.out.console(&note);
+			self.journal_output(vec![note]);
+		}
 		let launch = Launch {
 			program: prepared.program,
 			dmb: &prepared.dmb,
@@ -167,10 +204,10 @@ impl Adapter {
 				}
 				match runtime_place(&line) {
 					Some((file, number)) => {
-						let path = files.lock().unwrap().path(file);
+						let source = with_files(&files, &out, |files| source_named(files, file));
 						out.output_event(OutputEvent {
 							category: Some(category.to_owned()),
-							source: Some(source_at(&path)),
+							source: Some(source),
 							line: Some(number),
 							output: line,
 							..Default::default()
@@ -238,6 +275,7 @@ impl Adapter {
 		match stream {
 			Some(stream) => {
 				self.world.generation += 1;
+				self.cancel_stale_evaluation("evaluation canceled: the world restarted");
 				let _ = self.inputs.send(Input::Connected {
 					generation: self.world.generation,
 					stream
@@ -252,6 +290,7 @@ impl Adapter {
 			return;
 		};
 		self.world.generation += 1;
+		self.cancel_stale_evaluation("evaluation canceled: the world restarted");
 		let generation = self.world.generation;
 		let inputs = self.inputs.clone();
 		let launched = self.world.game.is_some();
@@ -270,6 +309,8 @@ impl Adapter {
 	}
 
 	pub(super) fn connected(&mut self, stream: Stream) {
+		self.cancel_stale_evaluation("evaluation canceled: the world restarted");
+		self.world.configured = false;
 		self.progress_end(STARTING);
 		self.progress_end(RESTARTING);
 		let debuggee = Debuggee::new(
@@ -290,19 +331,27 @@ impl Adapter {
 		}
 		self.set.lock().unwrap().clear();
 		self.removed_by_reload.clear();
-		self.refused_at.clear();
+		self.refused_breakpoint_places.clear();
 		self.relocated.clear();
 		self.watches_lost();
 
+		if self.leaving.load(Ordering::Relaxed) {
+			return;
+		}
 		let byond = match self.request(&AuxRequest::ByondVersion) {
 			Ok(AuxResponse::ByondVersion { version, build }) => (version, build),
 			_ => return
 		};
+		if self.leaving.load(Ordering::Relaxed) {
+			return;
+		}
 		self.world.shutting_down = false;
 		self.world.rebooting = false;
 		self.record_coverage();
 		self.send_output();
+		let passive_refreshed = self.refresh_passive_macros(byond);
 		self.give_macros();
+		self.give_passive_globals();
 		self.follow_reloads();
 		if !self.debugging {
 			let _ = self.ack(&AuxRequest::Watcher);
@@ -328,15 +377,21 @@ impl Adapter {
 		}
 
 		match self.code_settings.take() {
-			Some(settings) => self.start_code(settings),
-			None => self.out.console("Reconnected to the world")
+			Some(settings) => self.start_code(settings, byond),
+			None => {
+				self.world_files(files::WorldFiles::forget);
+				self.out.console("Reconnected to the world");
+			}
 		}
+		let wait_for_macros = self.world.startup != Startup::Starting
+			&& self.macros_pending
+			&& (self.debugging || !self.hot_reload || self.has_pending_macro_breakpoints());
 		self.world.waiting_for_code = match &self.code {
 			Some(code) => {
 				let world = self.world.generation;
-				code.send(code::Command::Connected { byond, world }).is_ok() && self.code_read
+				code.send(code::Command::Connected { byond, world }).is_ok() && (self.code_read || wait_for_macros)
 			}
-			None => false
+			None => passive_refreshed || wait_for_macros
 		};
 		if !self.world.waiting_for_code {
 			self.ready();
@@ -371,6 +426,7 @@ impl Adapter {
 		if self.debugging && self.debuggee.is_some() {
 			self.catch_runtimes()?;
 			self.ack(&AuxRequest::Configured)?;
+			self.world.configured = true;
 			self.catch_up_on_pause();
 			self.announce_world();
 			return Ok(Value::Null);
@@ -389,6 +445,9 @@ impl Adapter {
 	}
 
 	pub(super) fn configure(&mut self) {
+		if self.leaving.load(Ordering::Relaxed) {
+			return;
+		}
 		if self.debugging {
 			let _ = self.catch_runtimes();
 			let files: Vec<String> = self.breakpoints.keys().filter(|file| !self.deferred.contains(*file)).cloned().collect();
@@ -399,15 +458,16 @@ impl Adapter {
 					self.waiting.insert(file);
 					continue;
 				}
-				let breakpoints = self.apply_breakpoints(&file);
+				let (breakpoints, _) = self.apply_breakpoints(&file);
 				self.tell(breakpoints, false);
 			}
-			let breakpoints = self.apply_function_breakpoints();
+			let (breakpoints, _) = self.apply_function_breakpoints();
 			self.tell(breakpoints, false);
 			self.rewatch();
 			let _ = self.apply_instruction_breakpoints();
 		}
 		let _ = self.ack(&AuxRequest::Configured);
+		self.world.configured = self.debugging && self.debuggee.is_some();
 		self.catch_up_on_pause();
 		self.world.startup = self.world.startup.max(Startup::Configured);
 		self.announce_world();
@@ -415,16 +475,17 @@ impl Adapter {
 	}
 
 	pub(super) fn say_ready(&mut self) {
-		if self.world.startup == Startup::Configured && (self.code.is_none() || self.watching) {
+		if self.world.startup == Startup::Configured && ((self.code.is_none() && !self.macros_pending) || self.watching) {
 			self.world.startup = Startup::Ready;
 			self.out.ready();
 		}
 	}
 
 	pub(super) fn catch_up_on_pause(&mut self) {
-		if self.debugging {
+		if self.debugging && !self.leaving.load(Ordering::Relaxed) {
+			let leaving = self.leaving.clone();
 			if let Some(debuggee) = &mut self.debuggee {
-				let _ = debuggee.catch_up_on_pause();
+				let _ = debuggee.catch_up_on_pause(Some(&leaving));
 			}
 		}
 	}
@@ -433,11 +494,24 @@ impl Adapter {
 		if self.debuggee.as_ref().is_none_or(|d| d.generation != generation) {
 			return;
 		}
+		self.world.configured = false;
+		self.cancel_pending_evaluation("evaluation canceled: the connection closed");
 		if let Some(mut debuggee) = self.debuggee.take() {
 			debuggee.gone();
 		}
 		self.world.waiting_for_code = false;
 		self.set.lock().unwrap().clear();
+		if self.world.relaunching.is_some() {
+			self.profile_ended(profile::ProfileEnd::Restarted);
+		} else if self.world.ending {
+			self.profile_stopped_with_the_world();
+		} else if self.world.shutting_down {
+			self.profile_ended(profile::ProfileEnd::ShutDown);
+		} else if self.world.rebooting {
+			self.profile_ended(profile::ProfileEnd::Rebooted);
+		} else {
+			self.profile_ended(profile::ProfileEnd::Disconnected);
+		}
 
 		if self.world.pid.is_some() && !self.world.ending && !self.outliving_its_world() {
 			if !self.world.shutting_down && !self.world.rebooting {
@@ -452,6 +526,8 @@ impl Adapter {
 		if self.debuggee.as_ref().is_none_or(|d| d.generation != generation) {
 			return;
 		}
+		self.world.configured = false;
+		self.cancel_pending_evaluation("evaluation canceled: debugger initialization failed");
 		if let Some(mut debuggee) = self.debuggee.take() {
 			debuggee.gone();
 		}
@@ -463,7 +539,9 @@ impl Adapter {
 		let process = self.world_process().unwrap_or_default();
 		self.out
 			.console(format!("Debugger initialization failed for process {}: {}", process, reason));
-		if self.world.game.is_none() {
+		let detached = self.world.game.is_none();
+		self.out.event(UnavailableEvent { reason, detached });
+		if detached {
 			self.out.console("The world is running without debugging. Detaching from this session.");
 			self.world.pid = None;
 			self.out.event(TerminatedEvent::default());
@@ -479,6 +557,8 @@ impl Adapter {
 	}
 
 	pub(super) fn disconnect(&mut self, terminate: Option<bool>) {
+		self.world.configured = false;
+		self.cancel_pending_evaluation("evaluation canceled: debugger disconnected");
 		if let Some(debuggee) = &mut self.debuggee {
 			debuggee.leave();
 		}
@@ -510,6 +590,7 @@ impl Adapter {
 	}
 
 	pub(super) fn terminate(&mut self) -> Handled {
+		self.cancel_pending_evaluation("evaluation canceled: the world is stopping");
 		let Some(process) = self.world_process() else {
 			return Ok(Value::Null);
 		};
@@ -582,6 +663,7 @@ impl Adapter {
 		if self.world.ending {
 			return Err("the world is already stopping".to_owned());
 		}
+		self.cancel_pending_evaluation("evaluation canceled: the world is rebooting");
 		self.debuggee()?.end(Ending::Reboot)?;
 		self.world.rebooting = true;
 		self.out.console("Rebooting the world");
@@ -598,18 +680,18 @@ impl Adapter {
 		if self.world.rebooting && self.debuggee.as_ref().is_some_and(|d| d.generation == generation) {
 			self.world.rebooting = false;
 			self.progress_end(RESTARTING);
-			self.out.console(format!(
-				"The world has not rebooted after {} seconds. Its world/Reboot() proc may still be running, or it may have returned without \
-				 rebooting.",
-				REBOOT_PATIENCE.as_secs()
-			));
+			self.out
+				.console(format!("The world has not rebooted after {} seconds.", REBOOT_PATIENCE.as_secs()));
 		}
 	}
 
 	pub(super) fn relaunched(&mut self, args: LaunchArguments, prepared: Prepared) {
+		self.world.configured = false;
+		self.cancel_pending_evaluation("evaluation canceled: the world restarted");
 		if let Some(mut debuggee) = self.debuggee.take() {
 			debuggee.gone();
 		}
+		self.profile_ended(profile::ProfileEnd::Restarted);
 		self.joined.world_ended();
 		self.world.pid = None;
 		self.world.ending = false;
@@ -704,6 +786,8 @@ impl Adapter {
 	}
 
 	pub(super) fn ended(&mut self, exit_code: i32) {
+		self.world.configured = false;
+		self.cancel_pending_evaluation("evaluation canceled: the world ended");
 		self.world.pid = None;
 		self.joined.world_ended();
 		if let Some(mut debuggee) = self.debuggee.take() {

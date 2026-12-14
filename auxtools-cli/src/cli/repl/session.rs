@@ -658,7 +658,7 @@ impl Repl {
 					let _ = self.pause_world(Expect::Reload);
 				}
 			}
-			JournalEvent::Runtime { message, caught, stack } if self.settings.runtimes => {
+			JournalEvent::Runtime { message, caught, stack, .. } if self.settings.runtimes => {
 				let place = stack
 					.first()
 					.map(|frame| match (&frame.file, frame.line) {

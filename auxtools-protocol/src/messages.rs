@@ -4,6 +4,8 @@ pub const WORLD_SHUTTING_DOWN: &str = "the world is shutting down";
 
 pub const GLOBAL_INIT: &str = "(global init)";
 
+pub const EVALUATION_FRAME: &str = "(evaluation)";
+
 pub const HELPER_FILE: &str = "auxtools_launcher.dm";
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -155,6 +157,17 @@ pub enum Request {
 	Coverage,
 	GuestKey {
 		key: String
+	},
+	SourceGlobals(SourceGlobals),
+	BuiltStatics(BuiltStatics),
+	EvalInteractive {
+		frame_id: Option<u32>,
+		command: String,
+		filter: RuntimeFilter
+	},
+	FinishEval {
+		token: u64,
+		abandon: bool
 	}
 }
 
@@ -178,7 +191,7 @@ pub enum Response {
 		skipped: u32
 	},
 	Offset {
-		offset: Option<u32>
+		offset_words: Option<u32>
 	},
 	Stacks {
 		stacks: Vec<Stack>,
@@ -253,7 +266,7 @@ pub enum Response {
 	Uptime {
 		loaded: u64,
 		up: f64,
-		world_time: f64,
+		world_time_ds: f64,
 		loads: u32,
 		last_reload: Option<JournalEntry>,
 		started: bool
@@ -277,7 +290,19 @@ pub enum Response {
 	Breakpoints(Vec<PlacedBreakpoint>),
 	Coverage(Result<(), String>),
 	CoverageEnded(Coverage),
-	GuestKey(Result<(), String>)
+	GuestKey(Result<(), String>),
+	Heartbeat,
+	EvalPaused {
+		token: u64,
+		stop: Stop
+	},
+	EvalFinished {
+		result: Result<EvalResponse, EvalError>,
+		outer: Option<Stop>
+	},
+	EvalBusy {
+		message: String
+	}
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -355,7 +380,7 @@ pub struct ProfiledTotal {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProfiledInstruction {
-	pub offset: u16,
+	pub offset_words: u16,
 	pub hits: u64,
 	pub own_ns: u64,
 	pub callee_ns: u64
@@ -369,13 +394,22 @@ pub struct Coverage {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CoveredFile {
 	pub file: String,
-	pub lines: Vec<CoveredLine>
+	pub lines: Vec<CoveredLine>,
+	pub branches: Vec<CoveredBranch>
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoveredLine {
 	pub line: u32,
 	pub hits: u64
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CoveredBranch {
+	pub line: u32,
+	pub proc: ProcRef,
+	pub decision: u32,
+	pub hits: Vec<u64>
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -387,8 +421,8 @@ pub enum Reconnected {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct JournalEntry {
 	pub number: u64,
-	pub time: u64,
-	pub world_time: f64,
+	pub unix_ms: u64,
+	pub world_time_ds: f64,
 	pub event: JournalEvent
 }
 
@@ -397,7 +431,8 @@ pub enum JournalEvent {
 	Runtime {
 		message: String,
 		caught: bool,
-		stack: Vec<JournalFrame>
+		stack: Vec<JournalFrame>,
+		spawn: Option<u64>
 	},
 	Reload {
 		applied: bool,
@@ -456,7 +491,7 @@ pub struct JournalFrame {
 	pub line: Option<u32>
 }
 
-#[derive(Serialize, Deserialize, Debug, Hash, PartialEq, Eq, Clone)]
+#[derive(Serialize, Deserialize, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Clone)]
 pub struct ProcRef {
 	pub path: String,
 	pub override_id: u32
@@ -465,25 +500,40 @@ pub struct ProcRef {
 #[derive(Serialize, Deserialize, Debug, Hash, PartialEq, Eq, Clone)]
 pub struct InstructionRef {
 	pub proc: ProcRef,
-	pub offset: u32
+	pub offset_words: u32
 }
+
+pub type InstructionAddress = u128;
+
+pub const CURRENT_CODE: u32 = 0;
+pub const UNNUMBERED: u32 = u32::MAX;
+pub const MAX_OLD_CODE: u32 = UNNUMBERED - 1;
+pub const MAX_INSTRUCTION_ADDRESS: InstructionAddress = (1u128 << 80) - 1;
 
 #[derive(Serialize, Deserialize, Debug, Hash, PartialEq, Eq, Clone, Copy)]
 pub struct CodeRef {
 	pub proc: u32,
-	pub old: u16
+	pub old: u32
 }
 
-pub const fn address(code: CodeRef, offset: u16) -> u64 {
-	(code.proc as u64) << 32 | (code.old as u64) << 16 | offset as u64
+pub const fn address(code: CodeRef, offset_words: u16) -> InstructionAddress {
+	(code.proc as u128) << 48 | (code.old as u128) << 16 | offset_words as u128
 }
 
-pub const fn from_address(address: u64) -> (CodeRef, u16) {
+pub const fn from_address(address: InstructionAddress) -> (CodeRef, u16) {
 	let code = CodeRef {
-		proc: (address >> 32) as u32,
-		old: (address >> 16) as u16
+		proc: ((address >> 48) & 0xFFFF_FFFF) as u32,
+		old: ((address >> 16) & 0xFFFF_FFFF) as u32
 	};
 	(code, address as u16)
+}
+
+pub const fn address_with_offset(address: InstructionAddress, offset_words: u16) -> InstructionAddress {
+	(address & MAX_INSTRUCTION_ADDRESS & !0xFFFF) | offset_words as u128
+}
+
+pub const fn shift_address(address: InstructionAddress, delta_words: i128) -> InstructionAddress {
+	address.wrapping_add(delta_words as u128) & MAX_INSTRUCTION_ADDRESS
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -496,7 +546,7 @@ pub struct Disassembly {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct BytecodeInstruction {
-	pub offset: u16,
+	pub offset_words: u16,
 	pub words: Vec<u32>,
 	pub text: String,
 	pub line: Option<u32>
@@ -807,7 +857,8 @@ pub struct HotReloadRequest {
 	pub global_init: Option<dmasm::reload::GlobalInit>,
 	pub shadowing_procs: Vec<ShadowingProc>,
 	#[serde(default)]
-	pub local_reads: Vec<LocalReads>
+	pub local_reads: Vec<LocalReads>,
+	pub source_globals: SourceGlobals
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -816,15 +867,62 @@ pub struct LocalReads {
 	pub name: String,
 	pub reads: Vec<Option<u32>>,
 	#[serde(default)]
-	pub parsed: Option<ParsedReads>,
+	pub parsed: Vec<ParsedRead>,
 	#[serde(default)]
 	pub kept: Vec<(u32, u32)>
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParsedReads {
-	Only(u32),
-	Unknown
+pub struct ParsedRead {
+	pub first_line: u32,
+	pub last_line: u32,
+	pub of: ReadOf
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOf {
+	Local(u32),
+	Global,
+	Either
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct SourceGlobals {
+	pub names: Vec<String>,
+	pub shadowing_procs: Vec<ShadowingProc>,
+	pub local_scopes: Vec<ProcLocalScopes>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ProcLocalScopes {
+	pub proc: dmasm::reload::ProcKey,
+	pub files: Vec<String>,
+	pub declarations: Vec<LocalDeclaration>,
+	pub blocks: Vec<LocalBlock>,
+	pub statements: Vec<LocalStatement>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalDeclaration {
+	pub name: String,
+	pub block: u32,
+	pub statement: u32,
+	pub line: u32
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalBlock {
+	pub parent: Option<u32>,
+	pub first_statement: u32,
+	pub end_statement: u32
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalStatement {
+	pub block: u32,
+	pub file: Option<u32>,
+	pub first_line: u32,
+	pub last_line: u32
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -832,7 +930,80 @@ pub struct ShadowingProc {
 	pub global: String,
 	pub proc: dmasm::reload::ProcKey,
 	#[serde(default)]
-	pub reads: Vec<Option<u32>>
+	pub reads: Vec<Option<u32>>,
+	#[serde(default)]
+	pub parsed: Vec<ParsedRead>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuiltStatics {
+	pub procs: Vec<BuiltProcStatics>,
+	pub names: Vec<BuiltStaticName>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BuiltProcStatics {
+	pub proc: dmasm::reload::ProcKey,
+	pub locals: Vec<BuiltStaticLocal>,
+	#[serde(default)]
+	pub reads: Vec<BuiltLocalReads>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BuiltStaticLocal {
+	pub name: String,
+	pub nth: u32,
+	pub constant: bool
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BuiltLocalReads {
+	pub name: String,
+	#[serde(default)]
+	pub reads: Vec<Option<u32>>,
+	#[serde(default)]
+	pub parsed: Vec<ParsedRead>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BuiltStaticName {
+	pub name: String,
+	pub slots: Vec<BuiltStaticSlot>,
+	#[serde(default)]
+	pub inits: Vec<BuiltStaticInit>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BuiltStaticSlot {
+	pub kind: BuiltStaticKind,
+	pub constant: bool,
+	pub computed: bool,
+	#[serde(default)]
+	pub literal: Option<BuiltStaticValue>
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum BuiltStaticValue {
+	Null,
+	Number(u32),
+	String(String),
+	Path(String),
+	Resource(String)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BuiltStaticKind {
+	Global,
+	Type(String),
+	Proc { proc: dmasm::reload::ProcKey, nth: u32 }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BuiltStaticInit {
+	pub kind: BuiltStaticKind,
+	pub code_hash: Option<u64>,
+	#[serde(default)]
+	pub reads: Vec<(String, Option<u32>)>
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

@@ -35,7 +35,7 @@ impl Adapter {
 		let mut notes: Vec<String> = self.waiting_clients(reloaded.clients, reloaded.hosted, "skin").into_iter().collect();
 		if !images.is_empty() {
 			notes.push(format!(
-				"{} {} new to the skin and need{} a rebuild.",
+				"{} {} not in the built skin and require{} a rebuild.",
 				images.iter().map(|name| format!("'{}'", name)).collect::<Vec<_>>().join(", "),
 				if images.len() == 1 { "is" } else { "are" },
 				if images.len() == 1 { "s" } else { "" }
@@ -59,10 +59,7 @@ impl Adapter {
 		let how = if self.out.to_client() { "" } else { " Run 'auxtools reconnect'." };
 		match (clients, hosted) {
 			(0, _) => None,
-			(_, true) => Some(format!(
-				"Reboot the world to load the new {}, since DreamSeeker is hosting it.{}",
-				what, how
-			)),
+			(_, true) => Some(format!("Reboot the world to load the new {}.{}", what, how)),
 			(1, false) => Some(format!("1 connected client needs to reconnect to load the new {}.{}", what, how)),
 			(_, false) => Some(format!(
 				"{} connected clients need to reconnect to load the new {}.{}",

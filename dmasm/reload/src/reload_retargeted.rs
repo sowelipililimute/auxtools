@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use dreammaker::ast::{
-    Case, Expression, Follow, Ident, PathOp, Prefab, Spanned, Statement, Term, VarStatement,
-    VarType,
+    Case, Expression, Follow, ForListVar, Ident, PathOp, Prefab, Spanned, Statement, Term,
+    VarStatement, VarType,
 };
 
 use super::*;
@@ -79,10 +79,7 @@ fn last_definition(s: &Snapshot, ty: &str, name: &str) -> Option<ProcKey> {
 }
 
 fn type_call(s: &Snapshot, ty: &str, name: &str) -> Option<ProcKey> {
-    let mut at = s.find_type(ty)?;
-    while !at.get().procs.contains_key(name) {
-        at = at.parent_type()?;
-    }
+    let at = s.find_type(ty)?.get_proc(name)?.ty();
     match at.is_root() {
         true => resolve(s, &format!("/proc/{name}")),
         false => last_definition(s, &at.get().path, name),
@@ -91,16 +88,19 @@ fn type_call(s: &Snapshot, ty: &str, name: &str) -> Option<ProcKey> {
 
 fn declared_from(s: &Snapshot, ty: &str, kind: &str, name: &str) -> Option<String> {
     let mut at = s.find_type(ty)?;
+    let mut hide_builtin = false;
     loop {
         if at
             .get()
             .procs
             .get(name)
-            .is_some_and(|p| p.declaration.is_some())
+            .and_then(|p| p.declaration.as_ref())
+            .is_some_and(|d| !(hide_builtin && d.location.is_builtins()))
         {
             let ty = if at.is_root() { "" } else { &at.get().path };
             return Some(format!("{ty}/{kind}/{name}"));
         }
+        hide_builtin |= at.hides_builtin_procs();
         match at.parent_type() {
             Some(parent) => at = parent,
             None => break,
@@ -161,14 +161,9 @@ pub(super) fn retargeted<'s>(
         )
         .collect();
     let has_member_proc = |s: &Snapshot, ty: &str, name: &str| {
-        let mut at = s.find_type(ty);
-        while let Some(t) = at.filter(|t| !t.is_root()) {
-            if t.get().procs.contains_key(name) {
-                return true;
-            }
-            at = t.parent_type();
-        }
-        false
+        s.find_type(ty)
+            .and_then(|t| t.get_proc(name))
+            .is_some_and(|p| !p.ty().is_root())
     };
     let is_global_proc = |name: &str| {
         [old, new]
@@ -487,13 +482,13 @@ struct Scan<'r, 's> {
     own: Option<&'r str>,
     ty: Option<&'r str>,
     value: Option<&'r ProcValue>,
-    locals: Option<HashSet<(usize, String)>>,
+    locals: Option<HashSet<(NodeId, String)>>,
     resolved: HashSet<*const Follow>,
     found: bool,
 }
 
 impl<'r, 's> Scan<'r, 's> {
-    fn rebinds_var(&mut self, at: usize, name: &str) -> bool {
+    fn rebinds_var(&mut self, at: NodeId, name: &str) -> bool {
         if !self
             .ty
             .is_some_and(|ty| self.r.rebinds(&self.r.member_vars, ty, name))
@@ -552,13 +547,14 @@ impl<'r, 's> Scan<'r, 's> {
                     || (self.own.is_none() && r.changed_defaults.contains(name.as_str()))
             }
             syntax::Node::Term(Term::Prefab(prefab)) => r.prefab_might_name(prefab, self.ty),
-            syntax::Node::Term(term @ Term::Ident(name)) => self.rebinds_var(address(term), name),
+            syntax::Node::Term(term @ Term::Ident(name)) => {
+                self.rebinds_var(NodeId::term(term), name)
+            }
             syntax::Node::Term(term @ Term::NewMiniExpr { expr, .. }) => {
-                self.rebinds_var(address(term), &expr.ident)
+                self.rebinds_var(NodeId::term(term), &expr.ident)
             }
-            syntax::Node::Statement(statement) => {
-                loop_targets(statement).any(|name| self.rebinds_var(address(statement), name))
-            }
+            syntax::Node::Statement(statement) => assigned_names(statement)
+                .any(|name| self.rebinds_var(NodeId::statement(statement), name)),
             syntax::Node::Term(Term::Call(name, _)) => self
                 .ty
                 .is_some_and(|ty| r.rebinds(&r.member_procs, ty, name.as_str())),
@@ -576,15 +572,11 @@ impl<'r, 's> Scan<'r, 's> {
     }
 }
 
-fn address<T>(node: &T) -> usize {
-    node as *const T as usize
-}
-
-pub(super) fn local_reads(value: &ProcValue) -> HashSet<(usize, String)> {
+pub(super) fn local_reads(value: &ProcValue) -> HashSet<(NodeId, String)> {
     local_read_types(value).into_keys().collect()
 }
 
-pub(super) fn local_read_types(value: &ProcValue) -> HashMap<(usize, String), String> {
+pub(super) fn local_read_types(value: &ProcValue) -> HashMap<(NodeId, String), String> {
     walk_scopes(value, &mut |_, _| {})
 }
 
@@ -597,15 +589,15 @@ pub(super) struct InScope<'a> {
 pub(super) fn walk_scopes<'a>(
     value: &'a ProcValue,
     declared: &mut dyn FnMut(&'a VarStatement, &[Vec<InScope<'a>>]),
-) -> HashMap<(usize, String), String> {
+) -> HashMap<(NodeId, String), String> {
     struct Locals<'a, 'h> {
         scopes: Vec<Vec<InScope<'a>>>,
-        reads: HashMap<(usize, String), String>,
+        reads: HashMap<(NodeId, String), String>,
         declared: &'h mut dyn FnMut(&'a VarStatement, &[Vec<InScope<'a>>]),
     }
 
     impl<'a> Locals<'a, '_> {
-        fn read(&mut self, at: usize, name: &str) {
+        fn read(&mut self, at: NodeId, name: &str) {
             let declared = self
                 .scopes
                 .iter()
@@ -632,9 +624,9 @@ pub(super) fn walk_scopes<'a>(
 
         fn expression(&mut self, expression: &'a Expression) {
             syntax::walk_expression(expression, &mut |node| match node {
-                syntax::Node::Term(term @ Term::Ident(name)) => self.read(address(term), name),
+                syntax::Node::Term(term @ Term::Ident(name)) => self.read(NodeId::term(term), name),
                 syntax::Node::Term(term @ Term::NewMiniExpr { expr, .. }) => {
-                    self.read(address(term), &expr.ident)
+                    self.read(NodeId::term(term), &expr.ident)
                 }
                 _ => {}
             });
@@ -654,15 +646,22 @@ pub(super) fn walk_scopes<'a>(
             self.scopes.pop();
         }
 
-        fn target(&mut self, at: usize, declared: Option<&VarType>, name: &'a str) {
+        fn target(&mut self, at: NodeId, declared: Option<&VarType>, name: &'a str) {
             match declared {
                 Some(ty) => self.declare(name, Some(ty), None),
                 None => self.read(at, name),
             }
         }
 
+        fn loop_var(&mut self, at: NodeId, declared: Option<&VarType>, var: &'a ForListVar) {
+            match var {
+                ForListVar::Name(name) => self.target(at, declared, name),
+                ForListVar::Place(place) => self.expression(place),
+            }
+        }
+
         fn statement(&mut self, statement: &'a Statement) {
-            let at = address(statement);
+            let at = NodeId::statement(statement);
             match statement {
                 Statement::Expr(value) | Statement::Throw(value) | Statement::Del(value) => {
                     self.expression(value)
@@ -708,15 +707,15 @@ pub(super) fn walk_scopes<'a>(
                 Statement::ForList(f) => {
                     self.scopes.push(vec![]);
                     self.optional(&f.in_list);
-                    self.target(at, f.var_type.as_ref(), &f.name);
+                    self.loop_var(at, f.var_type.as_ref(), &f.var);
                     self.block(&f.block);
                     self.scopes.pop();
                 }
                 Statement::ForKeyValue(f) => {
                     self.scopes.push(vec![]);
                     self.optional(&f.in_list);
-                    self.target(at, f.var_type.as_ref(), &f.key);
-                    self.target(at, f.var_type.as_ref(), &f.value);
+                    self.loop_var(at, f.var_type.as_ref(), &f.key);
+                    self.loop_var(at, f.var_type.as_ref(), &f.value);
                     self.block(&f.block);
                     self.scopes.pop();
                 }
@@ -725,7 +724,7 @@ pub(super) fn walk_scopes<'a>(
                     self.expression(&f.start);
                     self.expression(&f.end);
                     self.optional(&f.step);
-                    self.target(at, f.var_type.as_ref(), &f.name);
+                    self.loop_var(at, f.var_type.as_ref(), &f.var);
                     self.block(&f.block);
                     self.scopes.pop();
                 }
@@ -764,12 +763,16 @@ pub(super) fn walk_scopes<'a>(
                     catch_block,
                 } => {
                     self.block(try_block);
-                    self.scopes.push(vec![]);
-                    if let Some(name) = catch_params.first().and_then(|path| path.iter().last()) {
-                        self.declare(name, None, None);
+                    for var in syntax::catch_declarations(catch_params) {
+                        self.declare(&var.name, Some(&var.var_type), None);
+                    }
+                    for param in catch_params.iter() {
+                        if let Some(name) = syntax::catch_stored_name(param) {
+                            self.read(at, name);
+                        }
+                        self.expression(param);
                     }
                     self.block(catch_block);
-                    self.scopes.pop();
                 }
                 Statement::Continue(_) | Statement::Break(_) | Statement::Goto(_) => {}
                 Statement::Label { block, .. } => self.block(block),
@@ -800,11 +803,15 @@ pub(super) fn walk_scopes<'a>(
     locals.reads
 }
 
-fn loop_targets(statement: &Statement) -> impl Iterator<Item = &str> {
+fn assigned_names(statement: &Statement) -> impl Iterator<Item = &str> {
     let names: [Option<&Ident>; 2] = match statement {
-        Statement::ForList(f) if f.var_type.is_none() => [Some(&f.name), None],
-        Statement::ForRange(f) if f.var_type.is_none() => [Some(&f.name), None],
-        Statement::ForKeyValue(f) if f.var_type.is_none() => [Some(&f.key), Some(&f.value)],
+        Statement::TryCatch { catch_params, .. } => match &catch_params[..] {
+            [param] => [syntax::catch_stored_name(param), None],
+            _ => [None, None],
+        },
+        Statement::ForList(f) if f.var_type.is_none() => [f.var.name(), None],
+        Statement::ForRange(f) if f.var_type.is_none() => [f.var.name(), None],
+        Statement::ForKeyValue(f) if f.var_type.is_none() => [f.key.name(), f.value.name()],
         _ => [None, None],
     };
     IntoIterator::into_iter(names)

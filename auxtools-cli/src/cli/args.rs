@@ -1,5 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
+pub use auxtools_cli::client::DEFAULT_RESPONSE_TIMEOUT;
+
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use super::{help, hold, json, launch};
@@ -7,7 +9,6 @@ use super::{help, hold, json, launch};
 pub const JSON: &str = "Emit one JSON value on stdout.";
 const HOLD_MAX: &str = "Resume after SECONDS with no debugger connected.";
 
-pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_KILL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_REBOOT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -172,11 +173,10 @@ pub struct Launch {
 	#[arg(
 		long,
 		value_name = "PROGRAM",
-		help = "Select the BYOND host: dreamdaemon, dreamdaemon-gui, or\ndreamseeker. [default: dreamdaemon]\nWindows: dreamdaemon runs dd.exe and \
-		        dreamdaemon-gui runs\nwindowed dreamdaemon.exe. Linux supports DreamDaemon only."
+		help = "Select the BYOND host: dreamdaemon, dreamdaemon-gui, or\ndreamseeker. [default: dreamdaemon]"
 	)]
 	pub server: Option<String>,
-	#[arg(long, value_name = "N", value_parser = port, help = "Listen on port N (DreamDaemon only).")]
+	#[arg(long, value_name = "N", value_parser = port, help = "Listen on port N.")]
 	pub port: Option<u16>,
 	#[arg(
 		long,
@@ -184,17 +184,9 @@ pub struct Launch {
 		help = "Use the BYOND installation at PATH.\n[default: BYOND_SYSTEM, then standard install locations]"
 	)]
 	pub byond: Option<PathBuf>,
-	#[arg(
-		long,
-		value_name = "FILE",
-		help = "Record line coverage for the entire run and write\nan LCOV tracefile to FILE when the world exits."
-	)]
+	#[arg(long, value_name = "FILE", help = "Write LCOV line and branch coverage to FILE on exit.")]
 	pub lcov: Option<PathBuf>,
-	#[arg(
-		long,
-		value_name = "FILE",
-		help = "Record line coverage for the entire run and write\na Cobertura XML report to FILE when the world exits."
-	)]
+	#[arg(long, value_name = "FILE", help = "Write Cobertura XML line and branch coverage to FILE on exit.")]
 	pub cobertura: Option<PathBuf>,
 	#[arg(long, hide = true)]
 	pub detached: bool,
@@ -382,7 +374,7 @@ pub struct Continue {
 
 #[derive(Args)]
 pub struct StepOver {
-	#[arg(long, help = "Step one bytecode instruction, over proc calls,\nand report the next instruction.")]
+	#[arg(long, help = "Step one bytecode instruction, over proc calls.")]
 	pub instruction: bool,
 	#[arg(long, value_name = "SECONDS", value_parser = seconds, help = "Wait up to SECONDS for the step.\n[default: unlimited]")]
 	pub timeout: Option<Duration>,
@@ -394,7 +386,7 @@ pub struct StepOver {
 
 #[derive(Args)]
 pub struct StepIn {
-	#[arg(long, help = "Step one bytecode instruction, into proc calls,\nand report the next instruction.")]
+	#[arg(long, help = "Step one bytecode instruction, into proc calls.")]
 	pub instruction: bool,
 	#[arg(long, value_name = "SECONDS", value_parser = seconds, help = "Wait up to SECONDS for the step.\n[default: unlimited]")]
 	pub timeout: Option<Duration>,
@@ -438,7 +430,8 @@ pub struct WaitPause {
 	#[arg(
 		long = "change",
 		value_name = "EXPR",
-		help = "Set a data breakpoint on a variable or list entry.\nRepeatable."
+		help = "Set a data breakpoint on a variable or list entry.\nPauses when the watched value changes. Assigning\nthe same value does not pause \
+		        or count as a hit.\nRepeatable."
 	)]
 	pub changes: Vec<String>,
 	#[arg(
@@ -477,7 +470,7 @@ pub struct WaitPause {
 		help = hold_max_help(HOLD_MAX)
 	)]
 	pub hold_max: Option<Duration>,
-	#[arg(long, help = "Emit one JSON object with pause details.")]
+	#[arg(long, help = JSON)]
 	pub json: bool
 }
 
@@ -531,7 +524,7 @@ pub struct Trace {
 	pub by: Option<String>,
 	#[arg(long = "for", value_name = "SECONDS", value_parser = seconds, help = "Stop after SECONDS. [default: unlimited]")]
 	pub duration: Option<Duration>,
-	#[arg(long, value_name = "N", value_parser = positive, help = "Stop after N recorded hits (positive integer).")]
+	#[arg(long, value_name = "N", value_parser = positive, help = "Stop after N recorded hits.")]
 	pub count: Option<u64>,
 	#[arg(long, help = "Emit JSON Lines: bound, hit, and summary events.")]
 	pub json: bool
@@ -639,13 +632,17 @@ pub struct Version {
 	pub json: bool
 }
 
-pub const MANY_SECONDS: f64 = 1e9;
+pub const MAX_TIMEOUT_SECONDS: f64 = 1e9;
+
+pub fn parse_seconds(text: &str) -> Option<Duration> {
+	match text.trim().parse::<f64>() {
+		Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Some(Duration::from_secs_f64(seconds.min(MAX_TIMEOUT_SECONDS))),
+		_ => None
+	}
+}
 
 fn seconds(text: &str) -> Result<Duration, String> {
-	match text.trim().parse::<f64>() {
-		Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Ok(Duration::from_secs_f64(seconds.min(MANY_SECONDS))),
-		_ => Err("expected a non-negative number of seconds".to_owned())
-	}
+	parse_seconds(text).ok_or_else(|| "expected a non-negative number of seconds".to_owned())
 }
 
 fn whole<T: std::str::FromStr>(text: &str) -> Result<T, String> {

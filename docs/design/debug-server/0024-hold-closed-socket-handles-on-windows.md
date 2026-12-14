@@ -4,23 +4,15 @@ On Windows, DreamDaemon keeps callbacks for links whose sockets were closed. Whe
 closed socket's handle, hub traffic can go to a client link, or the hub's 60-second timeout can
 close another client's socket.
 
-In a launched world on Windows, the debugger replaces `byondcore.dll`'s imports of `wsock32.dll`'s
-`closesocket` with its own function. That replacement function:
+In a launched world on Windows, `byondcore.dll`'s imports of `wsock32.dll`'s `closesocket` are
+replaced. The replacement shuts the socket down immediately with `SD_BOTH` so the connection ends
+without releasing the handle, queues the handle, and closes it only after `HOLD`. `HOLD` must stay
+longer than the hub's 60-second timeout, though the size of the margin has no recorded reason.
 
-1. Shuts the socket down immediately with `SD_BOTH`, ending the connection without releasing the
-   handle.
-2. Queues the handle and returns `0`. A second close of a held handle also returns `0`.
-3. Closes queued handles that have been held for `HOLD` (90 seconds), performing this cleanup on
-   later close calls.
-
-Setting `AUXTOOLS_HOLD_SOCKETS=0` disables this workaround. The 90-second hold is longer than the
-hub's 60-second timeout, though the size of the margin has no recorded reason.
-
-Two consequences follow from how the workaround is installed and drained:
-
-- A held handle is closed only when a later `closesocket` call arrives after its hold has passed.
-- If `byondcore.dll` or `wsock32.dll` is missing, or if no import is found, the workaround is not
-  installed and the reason is printed.
+A second close of an already held handle returns `0` without queuing it again, because queuing it
+twice would close it twice, the second time after Windows may have reused the handle. Held handles
+are closed only when a later `closesocket` call arrives after their hold has passed, with no timer
+thread. Setting `AUXTOOLS_HOLD_SOCKETS=0` disables the workaround.
 
 ## Applies to
 

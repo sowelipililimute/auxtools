@@ -4,7 +4,7 @@ use std::{
 	time::{Instant, SystemTime, UNIX_EPOCH}
 };
 
-use auxtools::{byond_string, Value};
+use auxtools::byond_string;
 
 use auxtools_protocol::{JournalEntry, JournalEvent, JournalKind};
 
@@ -34,7 +34,7 @@ fn now_ms() -> u64 {
 }
 
 pub fn world_time() -> f64 {
-	Value::WORLD.get_number(byond_string!("time")).map_or(0.0, f64::from)
+	crate::byond().world().get_number(byond_string!("time")).map_or(0.0, f64::from)
 }
 
 pub fn add(event: JournalEvent) -> JournalEntry {
@@ -43,8 +43,8 @@ pub fn add(event: JournalEvent) -> JournalEntry {
 	let mut journal = JOURNAL.lock().unwrap();
 	let entry = JournalEntry {
 		number: journal.next_number,
-		time: now_ms(),
-		world_time,
+		unix_ms: now_ms(),
+		world_time_ds: world_time,
 		event
 	};
 	journal.next_number += 1;

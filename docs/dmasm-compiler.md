@@ -48,8 +48,39 @@ DreamMaker's builds. Differential fuzzing compared 1,536 worlds of 80 generated 
 
 The codebase harness, its bytecode patcher, and the fuzzer live outside this repository. This
 repository includes the `compare_dreammaker` example, which performs the same comparison against the
-small worlds in `dmasm/compiler/tests/dreammaker/`. See
-[Comparing with DreamMaker](dmasm.md#comparing-with-dreammaker) for how to run it.
+small worlds in `dmasm/compiler/tests/dreammaker/`.
+
+### Comparing with DreamMaker
+
+`dmasm/compiler/tests/dreammaker/` holds small worlds that dmasm must compile the same way
+DreamMaker does, drawn from reduced fuzzer findings and code compiled by the tests. The
+`compare_dreammaker` example compiles each world with the DreamMaker binary you supply, compiles
+every proc with dmasm for the same BYOND build, and compares the resulting bytecode.
+
+```sh
+cargo run --release -p dmasm-compiler --example compare_dreammaker -- BYOND/bin/DreamMaker
+```
+
+A proc passes when its bytecode matches DreamMaker's, is equivalent, or is a known difference.
+Equivalent code differs only in encoding (for example, spelling out a cache load, calling a proc by
+name instead of by ID, or placing labels differently). Any other difference fails the run. The
+comparison skips debug line records and the global init proc.
+
+CI runs this comparison on Linux against every BYOND build it tests, and a run fails if no test case
+applies to its build.
+
+Each test case begins with a `// Guards:` comment explaining what the case covers and runs until the
+next `// Guards:` line. Optional directives can follow:
+
+- `// Builds: A-B` gives the build range whose DreamMaker accepts the case.
+- `// Known [A-B]: PATH  WHY` marks a proc that differs intentionally, with `WHY` stating the reason.
+  It can also mark an unfixed bug, in which case `WHY` notes that. The proc must still compile and
+  assemble. If the bytecode differs, both versions must disassemble completely.
+- `// Known [A-B] on glibc 2.41: PATH  WHY` marks a proc that differs only when DreamMaker rounds
+  inverse trigonometric radians to `f32`, which Linux DreamMaker does on glibc 2.41 and later. The
+  comparison detects this by compiling `arctan(2)` first. dmasm must still compile and assemble the
+  proc and warn on each folded angle. Only the pushed angles may differ, and each of DreamMaker's
+  values must match the value reported in its warning.
 
 ## Equivalent encodings
 
@@ -71,10 +102,12 @@ Cache reuse through fields is not normalized because it changes runtime behavior
 | Parameter default `a.b/10` without spaces | Parses a path and drops the division. `x/-10` becomes a subtraction | Divides |
 | `a?.f(b?.x)?.y = v` | Calls `f` on the object that evaluating the argument left in the cache | Calls `f` on its own object |
 | `a?.b \|\|= v` or `&&=` before 516.1673 | Drops the null checks. With multiple `?.` accesses, reads and writes the variable of the first object | Keeps the null checks and the final target |
+| `:=` through a safe chain (such as `a?.o?.x := 1`, `a?.l[1] := 1`, or `a?.g()?.o?.x := 1`) | Restores the cache before `AssignInto` and writes to the object held at the earliest save not restored before a call (`a.x`, `a[1]`, or `a.g().x`) | Writes the target in the source |
 | `/T/name` subtype block where `name` is a proc of `T` | Adds the block to the proc | Parses a subtype |
 | Empty proc at the end of a file | Names the next included file in debug information | Names the proc's own source file |
 | `*p[i] = x` from 516.1668 | Drops the index and writes through the cache | Writes the indexed element |
-| `*(&x)` before 516.1668 | Reads or writes `*x`, dereferencing `x`'s value (a "bad pointer" error unless `x` holds a pointer) | Reads or writes `x` |
+| `*(&x)`, `*&x`, and `*-&x` before 516.1668 | Reads or writes `*x`, dereferencing `x`'s value (a "bad pointer" error unless `x` holds a pointer) | Reads or writes `x` |
+| In-place update of a dereferenced field (such as `*a.v += 1`, `(*a.v)++`, or `*a.v \|\|= 1`) before 516.1668 | Omits loading `a` into the cache and operates on whatever object the cache happens to hold | Loads `a` into the cache first |
 | `isnan()` or `isinf()` of a non-constant value, in 516.1670 | Does not read the test flag, crashing the server | Reads the flag |
 | Out-of-range constants in `&`, `\|`, `^`, `<<`, `>>` | Converts to 24 bits in ways that vary across builds and cases | Uses the low 24 bits of the nearest 32-bit integer |
 | `pick()` ending in a weight-zero entry, before 516.1689 | Jumps outside the proc if no earlier entry is chosen | Selects the last entry whose weight is not a constant zero |
@@ -83,6 +116,11 @@ Cache reuse through fields is not normalized because it changes runtime behavior
 dmasm rejects hexadecimal literals longer than eight digits and octal literals that do not fit in an
 `i32`. DreamMaker converts them in an unusual way that dmasm does not replicate (for example,
 `0x100000000` becomes `2**60`).
+
+dmasm also refuses some DM that compiles only through quirks in DreamMaker's grammar or code
+generation, where reproducing DreamMaker would be costly or would hide a broken result. Each error
+starts with `unsupported:` and names the form along with what DreamMaker does with it, and hot
+reload keeps the proc as the running world has it. The design notes list these forms.
 
 ## Warnings
 
@@ -94,18 +132,25 @@ DreamMaker quirks that dmasm replicates. Hot reload forwards these diagnostics.
 `CompiledProc::byond_bugs` filters down to bugs in DreamMaker builds, omitting dmasm workaround
 details and compatibility-only differences. It covers the bugs listed under
 [Bugs affecting both DreamMaker and reloads](#bugs-affecting-both-dreammaker-and-reloads), division
-in parameter defaults, safe-call objects, logical assignment before 516.1673, indexed pointers from
-516.1668, `*(&x)` before 516.1668, the copied quirks below, and `pick()` ending in a zero weight
-before 516.1689. `Snapshot::known_bugs` collects these across a project for `auxtools check`.
+in parameter defaults, safe-call objects, logical assignment before 516.1673, `:=` through safe
+chains where DreamMaker writes to the first object, indexed pointers from 516.1668, `*(&x)` and
+related `&` forms before 516.1668, in-place updates of dereferenced fields before 516.1668, the
+copied quirks below, and `pick()` ending in a zero weight before 516.1689. `Snapshot::known_bugs`
+collects these across a project for `auxtools check`.
 
 Every warning is a `diagnostic::Diagnostic` carrying a source line and an ID. Compatibility
 differences each have a distinct ID, while each BYOND bug has a `Byond` ID shared by its warning and
 its `byond_bugs` entry.
 
 Specifically, the compiler warns on division in parameter defaults, safe-call objects, logical
-assignment before 516.1673, indexed pointer assignment from 516.1668, `*(&x)` before 516.1668,
-out-of-range bit operands, `pick()` ending in a zero weight before 516.1689, angles that fold
-differently on glibc 2.41, and colors that fold differently on Windows.
+assignment before 516.1673, `:=` through safe chains where DreamMaker writes to the first object,
+indexed pointer assignment from 516.1668, `*(&x)` and related `&` forms before 516.1668, in-place
+updates of dereferenced fields before 516.1668, unary operators under `*` that DreamMaker omits,
+multi-segment safe chains ending in a field or a non-static `::` variable inside `initial()` or
+`issaved()`, in-place updates of non-static `::` variables, `*` dereferences of non-static `::`
+variables before 516.1668, out-of-range bit operands, `pick()` ending in a zero weight before
+516.1689, angles that fold differently on glibc 2.41, colors that fold differently on Windows, and
+the other copied quirks below.
 
 Differences only in debug locations or encoding do not emit warnings. Across the validation
 codebases, most warnings come from divisions in tgstation's parameter defaults, while older builds
@@ -113,13 +158,48 @@ also trigger the safe list assignment quirk.
 
 ### Copied DreamMaker quirks
 
-dmasm replicates and warns on two DreamMaker quirks:
+dmasm replicates and warns on these DreamMaker quirks:
 
 - In 516.1648–516.1669 and 516.1671, a constant `isnan` or `isinf` test emits its result followed by
   `GetFlag`, returning the flag from the preceding test. From 516.1670 onward (including 516.1671),
   a test inside another constant expression such as `!isnan(1)` folds with that expression.
 - Before 516.1685, modifying a list element through `?.` when the right-hand value uses the cache
   takes the target list from the cache value left behind by that expression.
+- Unary operators under `*` (`ByondDerefDropsOperator`): from 516.1668, `*X++` and `*X--` compile as
+  a plain read of `*X` without incrementing or decrementing `X` when `X` is a variable or a chain of
+  plain fields from a variable (locals, arguments, globals, fields, and statics reached by name or
+  with `.`), while chains involving a call, list element, `::` static, safe access, or parentheses
+  keep the operator. Before 516.1668, DreamMaker omits every unary operator written directly under
+  `*`, including nested runs and parentheses (such as `*++p`, `*-p`, `*(p++)`, `*-(-p)`, `*(-p)++`,
+  `*-*p`, and `*(*p++)`). When `-`, `!`, or `~` is omitted under `*` before 516.1668, DreamMaker
+  also omits the `null` tests of `?.` accesses in the operand (`*-a?.v`, `*!a?.o.v`), while `++` and
+  `--` keep them (`*a?.v++`, `*++a?.v`, `*(a?.v++)`). dmasm reproduces these cases except the `&`
+  forms (`*(&x)`, `*&x`, and `*-&x`) and the pre-516.1668 `-`, `!`, or `~` operands with more than
+  one `?.`, a list element after `?.`, or a safe index (`*-a?.o?.v`, `*-a?.o.o?.v`, `*-a?.l[1]`,
+  `*-a?[1]`, `*-l?[1]`), as well as `*-(a?.v++)`. For those forms, DreamMaker restores the cache to
+  the first object (reading `v` from `a` in `*-a?.o?.v`, and omitting the `null` test inside
+  `*-(a?.v++)`), while dmasm reads the place written in the source (keeping the `null` test in
+  `*-(a?.v++)`) and warns without claiming to reproduce DreamMaker.
+- Safe chains inside `initial()` and `issaved()` (`ByondSafeInitialReceiver`): when the argument has
+  more than one segment and ends in a field or a non-static `::` variable (such as
+  `initial(a?.o?.x)`, `initial(a?.o::s.x)`, or `initial(a?.o::x)`), DreamMaker restores the cache
+  before the final read, reading that variable from the object before the first `?.`. Chains ending
+  in a `::` static or a static reached with `.` do not warn because their default is the static's
+  own.
+- In-place updates of non-static `::` variables (`ByondScopedVariableUpdate`): `++`, `--`, augmented
+  assignments (such as `+=`), `||=`, `&&=`, and `:=` on a non-static `::` variable (on a variable,
+  after `.`, through `?.`, after a `::` static, or after a type path, as in `a::v++`, `a::v += 1`,
+  `a::v := 1`, `a?.o::v++`, `a::s::v++`, or `/datum/w::v++`) modify the receiver's own variable even
+  though reading `a::v` or `/datum/w::v` returns its declared default value. Plain `=` is refused,
+  and plain reads do not warn. For `:=` through `?.` where DreamMaker restores the cache to an
+  earlier object (`a?.o::v := 1`, `a?.o::s::v := 1`), dmasm writes the target in the source and also
+  emits `ByondSafeAssignIntoTarget`.
+- Dereferencing non-static `::` variables before 516.1668 (`ByondScopedVariableDeref`): before
+  516.1668, `*` on a non-static `::` variable (for reads and writes such as `*a::v`, `*a.o::v`,
+  `*mk()::v`, `*/datum/w::v`, `*a?.o::v`, `*a::v = 1`, `*/datum/w::v = 1`, and `*a?.o::v = 1`)
+  dereferences the object's or type's own variable even though `a::v` reads its declared default
+  value. From 516.1668, DreamMaker dereferences the default value through `cache_key`, so dmasm
+  emits no warning.
 
 One quirk is copied without a warning: after `a.b.f()`, DreamMaker keeps `a.b` in the cache, so a
 later `a.b.x` in the same control-flow path uses the old object even if `f()` assigned another
@@ -171,11 +251,16 @@ HCY channels round with halves rounded up. HSL clamps saturation and luminance t
 clamps them starting in 516.1657, and HCY does not clamp. HCY uses a green weight of `0.557` for
 `rgb()` and `0.587` for `rgb2num()`.
 
-Starting in 515.1647, Linux DreamMaker normalizes percentage inputs in `f32`, computes in `f64`, and
-rounds each channel to `f32` before rounding to an integer. Windows and 515.1637 use a different
-intermediate precision, so channels near a half-integer can differ by one (276 of 31,752 sampled
-colors differed between Linux and Windows on 516.1688). The compiler rounds like Linux and warns
-near those boundaries. For builds before 515.1647, it defers such colors to runtime.
+Starting in 515.1644, Linux DreamMaker normalizes percentage inputs in `f32`, computes in x87
+extended precision, adds `0.5`, and stores each channel to `f32` before truncating to an integer.
+Before 515.1644 (515.1637–515.1643), Linux DreamMaker spills hue intermediates and HSL's scaled
+luminance to `f32` across `floorf` and `fabsf` calls, and truncates each channel plus `0.5`
+directly from x87 without storing to `f32`. Windows uses scalar `f32` SSE arithmetic on every
+build, so channels near a half-integer can differ by one between Linux and Windows (276 of 31,752
+sampled colors differed on 516.1688). The compiler approximates Linux DreamMaker's x87 calculation
+in `f64` across all supported builds and warns near rounding boundaries or, from 515.1644 onward,
+at hues with magnitude `1e6` or larger where Windows `f32` or Linux x87 extended precision can
+produce a different channel value.
 
 `rgb2num()` folds RGB results into lists of integers. It accepts short or long hex colors (with or
 without alpha), named colors in any case, or `null` (which means white). Any color space other than
@@ -273,7 +358,9 @@ Each rule below affects generated bytecode and is covered by focused tests.
   `global.x` do not need a save, whereas `::` accesses do. If the right-hand expression indexes a
   list, the target's key is saved as well.
 - Safe assignment emits null checks for every field, call, and index in the chain, using
-  `SetCacheJmpIfNull` for value expressions and `SetCachePopJmpIfNull` for statement targets.
+  `SetCacheJmpIfNull` for value expressions and `SetCachePopJmpIfNull` for statement targets. The
+  exception is `:=` through a non-dereferenced safe chain, which evaluates the right-hand value
+  first and omits null checks to match DreamMaker.
 - Because `PickSwitch` always jumps, the compiler preserves its tracked cache state for the first
   option.
 

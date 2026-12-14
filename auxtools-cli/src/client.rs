@@ -28,6 +28,10 @@ pub enum Heard {
 pub trait Listener: Send + 'static {
 	fn event(&mut self, number: u64, event: Response) -> ControlFlow<()>;
 
+	fn reply(&mut self, _to: RequestId, _response: &Response) {}
+
+	fn heartbeat(&mut self) {}
+
 	fn closed(self: Box<Self>, error: Option<io::Error>);
 }
 
@@ -135,10 +139,15 @@ impl Client {
 	}
 
 	pub fn tell(&mut self, request: &Request, until: Option<Instant>) -> Result<bool, Lost> {
+		self.tell_with(request, until, |_| {})
+	}
+
+	pub fn tell_with(&mut self, request: &Request, until: Option<Instant>, before_send: impl FnOnce(RequestId)) -> Result<bool, Lost> {
 		if !self.greeted_by(until)? {
 			return Ok(false);
 		}
 		let id = self.requests.tell();
+		before_send(id);
 		self.write(id, request).map_err(Lost::Unsent)?;
 		Ok(true)
 	}
@@ -205,7 +214,7 @@ fn read_all(mut reader: Shared, greeted: bool, read: &Sender<Read>, mut listener
 
 fn read_on(reader: &mut Shared, greeted: bool, read: &Sender<Read>, mut listener: Option<&mut (dyn Listener + 'static)>) -> io::Result<()> {
 	if !greeted {
-		let hello = auxtools_protocol::read(reader)?;
+		let hello = auxtools_protocol::read_hello(reader)?;
 		if read.send(Read::Hello(hello)).is_err() {
 			return Ok(());
 		}
@@ -213,7 +222,17 @@ fn read_on(reader: &mut Shared, greeted: bool, read: &Sender<Read>, mut listener
 	let mut events_read = 0;
 	loop {
 		let message: ServerMessage = auxtools_protocol::read(reader)?;
-		if message.reply_to.is_none() {
+		if let Some(to) = message.reply_to {
+			if let Some(listener) = &mut listener {
+				listener.reply(to, &message.response);
+			}
+		} else {
+			if matches!(message.response, Response::Heartbeat) {
+				if let Some(listener) = &mut listener {
+					listener.heartbeat();
+				}
+				continue;
+			}
 			events_read += 1;
 			if let Some(listener) = &mut listener {
 				if listener.event(events_read, message.response).is_break() {
@@ -229,6 +248,8 @@ fn read_on(reader: &mut Shared, greeted: bool, read: &Sender<Read>, mut listener
 }
 
 pub const LISTEN_INTERVAL: Duration = Duration::from_millis(100);
+
+pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum NotListening {
@@ -302,7 +323,7 @@ mod tests {
 		assert!(!client.greeted);
 		client.leave().unwrap();
 
-		auxtools_protocol::write(&mut world, &Hello::new("4.0.0")).unwrap();
+		auxtools_protocol::write_hello(&mut world, &Hello::new("4.0.0")).unwrap();
 		let id = client.ask(&Request::Status, soon()).unwrap().unwrap();
 		let asked = read_request(&mut world);
 		assert!(matches!(asked.request, Request::Status));
@@ -322,7 +343,8 @@ mod tests {
 		let mut client = Client::on(client).unwrap();
 		let mut hello = Hello::new("9.0.0");
 		hello.protocol = PROTOCOL_VERSION + 1;
-		auxtools_protocol::write(&mut world, &hello).unwrap();
+		auxtools_protocol::write_hello(&mut world, &hello).unwrap();
+		let _ = io::Write::write_all(&mut world, &[4, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
 		assert!(matches!(client.ask(&Request::Status, soon()), Err(Lost::Incompatible(theirs)) if theirs == PROTOCOL_VERSION + 1));
 		assert!(!client.greeted);
 		client.leave().unwrap();
@@ -337,7 +359,7 @@ mod tests {
 	fn an_answer_nobody_waits_for_isnt_taken_for_the_next() {
 		let (client, mut world) = connection("late");
 		let mut client = Client::on(client).unwrap();
-		auxtools_protocol::write(&mut world, &Hello::new("4.0.0")).unwrap();
+		auxtools_protocol::write_hello(&mut world, &Hello::new("4.0.0")).unwrap();
 
 		assert!(client.tell(&Request::Configured, soon()).unwrap());
 		let given_up = client.ask(&Request::Uptime, soon()).unwrap().unwrap();
@@ -455,5 +477,46 @@ mod tests {
 		assert_eq!((found, tries), (Ok(this), 3));
 		let found = when_listening(this, Some(Instant::now()), |_| Err::<(), _>("never"));
 		assert_eq!(found, Err(NotListening::TimedOut));
+	}
+
+	#[test]
+	fn heartbeats_are_ignored_by_standalone_clients_and_do_not_count_as_events() {
+		let (client, mut world) = connection("heartbeat-standalone");
+		let mut client = Client::on(client).unwrap();
+		auxtools_protocol::write_hello(&mut world, &Hello::new("4.0.0")).unwrap();
+		let id = client.ask(&Request::Status, soon()).unwrap().unwrap();
+		let _ = read_request(&mut world);
+
+		let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let beating = stop.clone();
+		let sender = std::thread::spawn(move || {
+			while !beating.load(std::sync::atomic::Ordering::Relaxed) {
+				if auxtools_protocol::write(&mut world, &ServerMessage::event(&Response::Heartbeat)).is_err() {
+					break;
+				}
+				std::thread::sleep(Duration::from_millis(15));
+			}
+			world
+		});
+
+		let started = Instant::now();
+		let deadline = started + Duration::from_millis(120);
+		assert!(matches!(client.hear(Some(deadline)), Ok(None)));
+		assert!(started.elapsed() < Duration::from_millis(500));
+		stop.store(true, std::sync::atomic::Ordering::Relaxed);
+		let mut world = sender.join().unwrap();
+		client.give_up(id);
+
+		let next = client.ask(&Request::Status, soon()).unwrap().unwrap();
+		let asked = read_request(&mut world);
+		event(&mut world, &Response::Heartbeat);
+		event(&mut world, &Response::Resumed);
+		event(&mut world, &Response::Heartbeat);
+		answer(&mut world, &asked, &Response::Ack);
+		assert!(matches!(client.hear(soon()), Ok(Some(Heard::Event(Response::Resumed)))));
+		assert!(matches!(
+			client.hear(soon()),
+			Ok(Some(Heard::Answer { to, response: Response::Ack, after: 1 })) if to == next
+		));
 	}
 }

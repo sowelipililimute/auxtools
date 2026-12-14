@@ -7,9 +7,10 @@ const PARAMS: [&str; 4] = [".", "src", "by", "globals"];
 
 fn with_scope<R>(compile: impl FnOnce(&ExprScope) -> R) -> R {
     let scope = ExprScope {
+        static_local: &|_| None,
         has_src_var: &|name| name == "hp",
         has_src_proc: &|name| name == "bump",
-        global: &|name| (name == "ticks").then_some(ExprGlobal::Listed),
+        global: &|name| (name == "ticks").then_some(ExprGlobal::Id(5)),
         globals: "globals",
         proc_ref: &|ty, name| match (ty, name) {
             ("/datum/foo", "double") => Ok(FoundProc {
@@ -50,8 +51,11 @@ fn lines(nodes: &[dmasm_bytecode::Node]) -> Vec<String> {
 }
 
 fn body(code: &str) -> Result<(Vec<String>, Vec<String>), CompileError> {
-    let compiled =
-        with_scope(|scope| compile_body_in(code, &PARAMS, Some(scope), ByondVersion::LATEST))?;
+    body_on(code, ByondVersion::LATEST)
+}
+
+fn body_on(code: &str, byond: ByondVersion) -> Result<(Vec<String>, Vec<String>), CompileError> {
+    let compiled = with_scope(|scope| compile_body_in(code, &PARAMS, Some(scope), byond))?;
     Ok((lines(&compiled.nodes), compiled.locals))
 }
 
@@ -202,7 +206,7 @@ fn names_are_the_body_s_then_the_frame_s_then_src_s_then_globals() {
     let (code, _) = body("var/x = hp + by + ticks\nx").unwrap();
     assert_has(&code, &["GetVar cache = arg(1); cache[\"hp\"]"]);
     assert_has(&code, &["GetVar arg(2)"]);
-    assert_has(&code, &["GetVar arg(3)", "PushVal \"ticks\"", "ListGet"]);
+    assert_has(&code, &["GetVar global(\"ticks\")"]);
     let (code, _) = body("var/x = bump(1)\nx").unwrap();
     assert_has(&code, &["GetVar arg(1)", "PushVal \"bump\""]);
     assert!(
@@ -562,13 +566,7 @@ fn a_body_refuses_calls_to_the_proc_itself_and_its_parent() {
 
 #[test]
 fn an_assignment_to_a_global_is_a_value_too() {
-    let written = [
-        "PushInt 3",
-        "PushTop",
-        "GetVar arg(3)",
-        "PushVal \"ticks\"",
-        "ListSet",
-    ];
+    let written = ["PushInt 3", "SetVarExpr global(\"ticks\")"];
     for code in [
         "var/a = (ticks = 3)\na",
         "by = ticks = 3",
@@ -789,13 +787,7 @@ fn an_assignment_is_the_same_value_alone_as_in_a_body() {
     );
     assert_has(
         &same_alone_and_in_a_body("ticks = 3"),
-        &[
-            "PushInt 3",
-            "PushTop",
-            "GetVar arg(3)",
-            "PushVal \"ticks\"",
-            "ListSet",
-        ],
+        &["PushInt 3", "SetVarExpr global(\"ticks\")"],
     );
     for code in [
         "*by = 1",
@@ -865,5 +857,176 @@ fn an_expression_is_the_body_that_returns_it() {
         "args[1]",
     ] {
         same_alone_and_in_a_body(code);
+    }
+}
+
+#[test]
+fn a_discarded_call_to_a_proc_of_src_is_a_call_statement() {
+    let scope = ExprScope {
+        static_local: &|_| None,
+        has_src_var: &|_| false,
+        has_src_proc: &|name| name == "Topic",
+        global: &|_| None,
+        globals: "globals",
+        proc_ref: &|_, _| Err(String::new()),
+        proc_path: &|_| None,
+    };
+    for (code, call) in [
+        (
+            "Topic(1)\nreturn 1",
+            "CallStatement cache = arg(1); dynamic_proc(\"Topic\") 1",
+        ),
+        (
+            "(Topic(1))\nreturn 1",
+            "Call cache = arg(1); dynamic_proc(\"Topic\") 1",
+        ),
+    ] {
+        let compiled = compile_body_in(code, &PARAMS, Some(&scope), ByondVersion::LATEST).unwrap();
+        assert!(
+            lines(&compiled.nodes).contains(&call.to_owned()),
+            "{}",
+            code
+        );
+    }
+}
+
+#[test]
+fn a_call_on_the_globals_list_compiles() {
+    let (code, _) = body("return global.vars:Find(\"x\")").unwrap();
+    assert_eq!(
+        code[2..8],
+        [
+            "GetVar arg(3)",
+            "SetVar cache",
+            "PushCache",
+            "PushVal \"x\"",
+            "PopCache",
+            "Call dynamic_proc(\"Find\") 1"
+        ]
+    );
+}
+
+#[test]
+fn a_loop_over_a_place_reached_by_safe_access_skips_the_store_on_null() {
+    let (code, _) = body("for (by?.hp in list(1))\n\tby = 1").unwrap();
+    let store = code.iter().position(|l| l == "IterNext").unwrap() + 1;
+    assert_eq!(
+        until_return(code[store..store + 4].to_vec()),
+        [
+            "GetVar arg(2)",
+            "SetCachePopJmpIfNull L0",
+            "SetVar cache[\"hp\"]",
+            "L0:"
+        ]
+    );
+}
+
+#[test]
+fn an_unparsable_body_writes_nothing_to_stderr() {
+    const CHILD: &str = "DMASM_UNPARSABLE_BODY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let error = compile_body_in("return pick(1, , 2)", &[], None, ByondVersion::LATEST)
+            .expect_err("the body does not parse");
+        assert!(matches!(error, CompileError::ParseError(_)), "{:?}", error);
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_unparsable_body_writes_nothing_to_stderr",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{}", stderr);
+    assert!(stderr.is_empty(), "{}", stderr);
+}
+
+#[test]
+fn a_literal_loop_variable_is_a_parse_error() {
+    for code in [
+        "for ((1))\n\tby = 1",
+        "for (-1 in list(1))\n\tby = 1",
+        "for (\"s\" = 1 to 3)\n\tby = 1",
+    ] {
+        let error = body(code).unwrap_err();
+        assert!(
+            matches!(error, CompileError::ParseError(_)),
+            "{}: {:?}",
+            code,
+            error
+        );
+    }
+    for code in [
+        "for (- 1)\n\tby = 1",
+        "for (\"s[by]\")\n\tby = 1",
+        "#define N 1\nfor (-N)\n\tby = 1",
+        "#define M(x) x\nfor (M(-)1)\n\tby = 1",
+    ] {
+        let (code, _) = body(code).unwrap();
+        assert!(
+            !code.iter().any(|l| l.starts_with("IterLoad")),
+            "{:?}",
+            code
+        );
+    }
+}
+
+#[test]
+fn whitespace_or_a_macro_end_around_a_field_access_is_a_parse_error() {
+    for code in [
+        "return by .len",
+        "return by. len",
+        "return by ?.len",
+        "#define B by\nreturn B.len",
+        "#define F(x) x\nreturn F(by).len",
+        "return by ? by: 1",
+    ] {
+        let error = body(code).unwrap_err();
+        assert!(
+            matches!(error, CompileError::ParseError(_)),
+            "{}: {:?}",
+            code,
+            error
+        );
+    }
+    for code in [
+        "return by.len",
+        "#define B by\nreturn (B).len",
+        "#define L len\nreturn by.L",
+        "return by?.len ?.len",
+        "return by ? 1: 2",
+    ] {
+        assert!(body(code).is_ok(), "{}", code);
+    }
+}
+
+#[test]
+fn a_ternary_waits_for_its_colon_inside_parentheses_before_515_1646() {
+    for code in [
+        "return by ? max(\"x\":len, 1) : 2",
+        "return by ? (\"x\":len) : 2",
+        "return by ? list(\"x\":len) : 2",
+    ] {
+        assert!(body(code).is_ok(), "{}", code);
+        let error = body_on(code, ByondVersion::new(515, 1645)).unwrap_err();
+        assert!(
+            matches!(error, CompileError::ParseError(_)),
+            "{}: {:?}",
+            code,
+            error
+        );
+    }
+    for code in [
+        "return by ? (by:len) : 2",
+        "return by ? 1 : max(\"x\":len, 1)",
+    ] {
+        assert!(
+            body_on(code, ByondVersion::new(515, 1645)).is_ok(),
+            "{}",
+            code
+        );
     }
 }

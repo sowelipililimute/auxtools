@@ -1,17 +1,27 @@
 # Weak value IDs are namespaced text
 
-`WeakValue` marks a datum with an ID in the DM variable `__auxtools_weakref_id` and checks that ID
-on upgrade to verify that the datum is still the same instance. Because every native library linked
-with auxtools has its own issuer and all of them write to `__auxtools_weakref_id`, a library adopts
-any ID that another library has already written.
+BYOND gives a newly created datum the ID of a datum deleted immediately before it, so a weak
+reference cannot trust the datum ID alone. `WeakValue` instead marks each datum with an ID in
+`__auxtools_weakref_id` and checks that ID on upgrade.
 
-Each issuer generates a random namespace by hashing the process ID with `RandomState`, ensuring one
-library never issues an ID already held by another library's handle. The ID is stored as text in the
-form `namespace-serial`, with the namespace formatted in hex and the serial in decimal starting at
-1. Storing the ID as text avoids numeric collisions past 2^24, which would occur with DM numbers
-because they are `f32` values. Changing this format or dropping the namespace would allow separate
-libraries to confuse each other's datums or cause IDs to collide above 2^24.
+Every library linked with auxtools has its own issuer and writes to `__auxtools_weakref_id`, so each
+issuer uses a random namespace and a library adopts any ID another library has already written. IDs
+are stored as text rather than DM numbers because DM numbers are `f32` values and collide past 2^24.
+
+`WeakValue::upgrade` reads `__auxtools_weakref_id` before taking a reference to the datum. Taking a
+reference to a deleted datum whose ID has not been reused makes BYOND print
+`BUG: Bad ref (21:ID) in IncRefCount` and `BUG: Bad ref (21:ID) in DecRefCount` (observed on build
+516.1689 when a datum was deleted or garbage-collected). Reading the variable first does not touch
+the reference count, and the reference is taken only once the ID matches.
+
+The ID-reuse test case depends on `create_datum_for_weak` creating a datum right after the deleted
+one and receiving its ID, so if BYOND stopped reusing the ID or another datum were created in
+between, that case would pass while checking nothing. The deleted-without-replacement case covers
+the reference-count fix, checked through `test_runner` failing on any `BUG:` line.
 
 ## Applies to
 
 - `auxtools/src/weak_value.rs`: `Issuer`, `id_text`, `parse_id`, `id_of`, `WeakValue`
+- `tests/auxtest/src/weak.rs`: `test_weak_remember`, `test_weak_upgrades`
+- `tests/auxtest_host/auxtest_host.dm`: `create_datum_for_weak`
+- `tests/test_runner/src/main.rs`

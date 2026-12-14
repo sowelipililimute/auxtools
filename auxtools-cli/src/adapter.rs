@@ -12,7 +12,7 @@ use std::{
 use auxtools_cli::{
 	byond::{self, Server},
 	client::{
-		ops::{Asks, Ending, Operations, Placed, Trigger},
+		ops::{Asks, Ending, Operations, Trigger, Unplaced},
 		when_listening
 	},
 	game::{Game, Launch},
@@ -48,6 +48,7 @@ pub use lifecycle::{default_args, Ask, CommandLine};
 
 const RUNTIMES: &str = "runtimes";
 const CAUGHT: &str = "caught";
+const EVAL_RUNTIMES: &str = "evalRuntimes";
 const STDDEF_REFERENCE: i64 = 1;
 
 pub const NO_LINES: &str = "the world has no line numbers because it was compiled without debug information. Add #define DEBUG to the .dme and \
@@ -87,6 +88,9 @@ pub enum Input {
 	RebootOverdue {
 		generation: u64
 	},
+	RebootDeclined {
+		generation: u64
+	},
 	CodeChanged {
 		generation: u64
 	},
@@ -101,7 +105,14 @@ pub enum Input {
 		number: u64
 	},
 	Resumed {
-		generation: u64
+		generation: u64,
+		number: u64
+	},
+	EvalFinished {
+		generation: u64,
+		result: Result<aux::EvalResponse, aux::EvalError>,
+		outer: Option<aux::Stop>,
+		number: u64
 	},
 	Logged {
 		message: String,
@@ -225,6 +236,35 @@ struct ExceptionFilterOption {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CancelArguments {
+	request_id: Option<i64>,
+	#[allow(dead_code)]
+	progress_id: Option<String>
+}
+
+struct PendingEvaluation {
+	generation: u64,
+	seq: i64,
+	token: u64,
+	hex: bool
+}
+
+enum KeepResult {
+	Kept(SetBreakpoint),
+	Gone,
+	Refused(String),
+	Busy(SetBreakpoint, String)
+}
+
+enum ClaimResult {
+	Claimed(SetBreakpoint),
+	Nowhere,
+	Refused(String),
+	Busy(String)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StepArguments {
 	thread_id: i64,
 	granularity: Option<String>
@@ -236,6 +276,19 @@ impl StepArguments {
 	}
 }
 
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(transparent)]
+struct WordOffset(i64);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DisassembleRequestArguments {
+	memory_reference: String,
+	offset: Option<WordOffset>,
+	instruction_offset: Option<i64>,
+	instruction_count: i64
+}
+
 #[derive(Deserialize)]
 struct InstructionBreakpointsArguments {
 	breakpoints: Vec<InstructionBreakpoint>
@@ -245,7 +298,7 @@ struct InstructionBreakpointsArguments {
 #[serde(rename_all = "camelCase")]
 struct InstructionBreakpoint {
 	instruction_reference: String,
-	offset: Option<i64>,
+	offset: Option<WordOffset>,
 	condition: Option<String>,
 	hit_condition: Option<String>
 }
@@ -274,6 +327,18 @@ impl InstructionShown {
 	}
 }
 
+#[derive(serde::Serialize)]
+struct InstructionBreakpointEvent {
+	reason: &'static str,
+	breakpoint: InstructionShown
+}
+
+impl Event for InstructionBreakpointEvent {
+	const EVENT: &'static str = "breakpoint";
+}
+
+const WAITING_FOR_SOURCE: &str = "waiting for project source to load";
+
 const fn yes() -> bool {
 	true
 }
@@ -286,11 +351,18 @@ struct CodeSettings {
 	hot_reload: bool
 }
 
+struct PassiveProject {
+	dme: PathBuf,
+	dmb: PathBuf,
+	defines: Vec<String>,
+	byond: (u32, u32),
+	dmb_modified: Option<std::time::SystemTime>
+}
+
 pub struct Adapter {
 	out: Arc<Output>,
 	inputs: mpsc::Sender<Input>,
 	leaving: Arc<AtomicBool>,
-	answering: bool,
 
 	debugging: bool,
 	wanted_defines: Option<Vec<String>>,
@@ -300,6 +372,10 @@ pub struct Adapter {
 	code_settings: Option<CodeSettings>,
 	code: Option<mpsc::Sender<code::Command>>,
 	code_worker: u64,
+	passive_project: Option<PassiveProject>,
+	passive_globals: Option<aux::SourceGlobals>,
+	macros_pending: bool,
+	pending_configuration_done: Option<i64>,
 	hot_reload: bool,
 	code_read: bool,
 	watching: bool,
@@ -319,8 +395,8 @@ pub struct Adapter {
 	breakpoint_texts: HashMap<String, Option<Vec<String>>>,
 	unsaved: HashSet<String>,
 	world_texts: HashMap<String, Option<Vec<String>>>,
-	caught_up: Option<code::Texts>,
-	running_built: code::Texts,
+	texts_read_while_rebooting: Option<code::Texts>,
+	built_code_files: code::Texts,
 	world_as_of: Option<std::time::SystemTime>,
 	deferred: HashSet<String>,
 	waiting: HashSet<String>,
@@ -331,17 +407,21 @@ pub struct Adapter {
 	function_breakpoints: Vec<FunctionBreakpoint>,
 	instruction_breakpoints: Vec<(i64, InstructionBreakpoint)>,
 	removed_by_reload: HashSet<i64>,
-	refused_at: HashMap<i64, InstructionRef>,
+	refused_breakpoint_places: HashMap<i64, InstructionRef>,
 	relocated: HashSet<String>,
 	claims: u32,
 	function_breakpoint_ids: Vec<i64>,
 	told: HashMap<i64, (bool, Option<i64>, Option<String>)>,
 	uncaught: Option<aux::RuntimeFilter>,
 	caught: Option<aux::RuntimeFilter>,
+	eval_runtimes: Option<aux::RuntimeFilter>,
+	pending_evaluation: Option<PendingEvaluation>,
+	deferred_code_events: Vec<code::Event>,
 	set: SetBreakpoints,
 	sleeping_threads: u32,
 	said_more_sleep: bool,
-	data: data::DataBreakpoints
+	data: data::DataBreakpoints,
+	profiling: profile::Profiling
 }
 
 pub fn run() {
@@ -353,7 +433,7 @@ pub fn run() {
 	std::thread::spawn(move || {
 		let mut stdin = BufReader::new(std::io::stdin());
 		while let Ok(Some(message)) = dap::read_message(&mut stdin) {
-			if asks_to_disconnect(&message) {
+			if asks_to_leave(&message) {
 				stdin_leaving.store(true, Ordering::Relaxed);
 			}
 			if stdin_inputs.send(Input::Message(message)).is_err() {
@@ -367,12 +447,13 @@ pub fn run() {
 	serve(Output::new(), inputs, &receiver, leaving);
 }
 
-fn asks_to_disconnect(message: &str) -> bool {
+fn asks_to_leave(message: &str) -> bool {
 	#[derive(Deserialize)]
 	struct Asked {
 		command: Option<String>
 	}
-	message.contains("disconnect") && serde_json::from_str::<Asked>(message).is_ok_and(|asked| asked.command.as_deref() == Some("disconnect"))
+	(message.contains("disconnect") || message.contains("terminate"))
+		&& serde_json::from_str::<Asked>(message).is_ok_and(|asked| matches!(asked.command.as_deref(), Some("disconnect" | "terminate")))
 }
 
 pub fn serve(out: Output, inputs: mpsc::Sender<Input>, receiver: &mpsc::Receiver<Input>, leaving: Arc<AtomicBool>) {
@@ -380,7 +461,6 @@ pub fn serve(out: Output, inputs: mpsc::Sender<Input>, receiver: &mpsc::Receiver
 		out: Arc::new(out),
 		inputs,
 		leaving,
-		answering: false,
 		debugging: true,
 		wanted_defines: None,
 		joined: join::Joined::default(),
@@ -388,6 +468,10 @@ pub fn serve(out: Output, inputs: mpsc::Sender<Input>, receiver: &mpsc::Receiver
 		code_settings: None,
 		code: None,
 		code_worker: 0,
+		passive_project: None,
+		passive_globals: None,
+		macros_pending: false,
+		pending_configuration_done: None,
 		hot_reload: false,
 		code_read: false,
 		watching: false,
@@ -409,25 +493,29 @@ pub fn serve(out: Output, inputs: mpsc::Sender<Input>, receiver: &mpsc::Receiver
 		reload_seen: None,
 		reloaded_resources: vec![],
 		world_texts: HashMap::new(),
-		caught_up: None,
-		running_built: code::Texts::new(),
+		texts_read_while_rebooting: None,
+		built_code_files: code::Texts::new(),
 		world_as_of: None,
 		said_changed: HashSet::new(),
 		next_breakpoint_id: 1,
 		function_breakpoints: vec![],
 		instruction_breakpoints: vec![],
 		removed_by_reload: HashSet::new(),
-		refused_at: HashMap::new(),
+		refused_breakpoint_places: HashMap::new(),
 		relocated: HashSet::new(),
 		claims: 0,
 		function_breakpoint_ids: vec![],
 		told: HashMap::new(),
 		uncaught: Some(aux::RuntimeFilter::default()),
 		caught: None,
+		eval_runtimes: None,
+		pending_evaluation: None,
+		deferred_code_events: vec![],
 		set: SetBreakpoints::default(),
 		sleeping_threads: aux::DEFAULT_SLEEPING_STACKS,
 		said_more_sleep: false,
-		data: data::DataBreakpoints::default()
+		data: data::DataBreakpoints::default(),
+		profiling: profile::Profiling::default()
 	};
 
 	while let Ok(input) = receiver.recv() {
@@ -474,18 +562,8 @@ fn json(value: impl serde::Serialize) -> Handled {
 impl Adapter {
 	fn handle(&mut self, input: Input) -> bool {
 		match input {
-			Input::Message(message) => {
-				self.answering = true;
-				let more = self.message(&message);
-				self.answering = false;
-				return more;
-			}
-			Input::Asked(ask) => {
-				self.answering = true;
-				let more = self.asked(ask);
-				self.answering = false;
-				return more;
-			}
+			Input::Message(message) => return self.message(&message),
+			Input::Asked(ask) => return self.asked(ask),
 			Input::StdinClosed | Input::Quit => return false,
 			Input::Connected { generation, stream } => {
 				if generation == self.world.generation && self.debuggee.is_none() {
@@ -505,6 +583,7 @@ impl Adapter {
 				}
 			}
 			Input::RebootOverdue { generation } => self.reboot_overdue(generation),
+			Input::RebootDeclined { generation } => self.reboot_declined(generation),
 			Input::WorldOutput(lines) => self.journal_output(lines),
 			Input::Logged { message, file, line } => {
 				let source = file.map(|file| self.file_source(&file));
@@ -521,11 +600,17 @@ impl Adapter {
 					debuggee.stopped_at(stop, number);
 				}
 			}
-			Input::Resumed { generation } => {
+			Input::Resumed { generation, number } => {
 				if let Some(debuggee) = self.debuggee.as_mut().filter(|d| d.generation == generation) {
-					debuggee.resumed();
+					debuggee.resumed(number);
 				}
 			}
+			Input::EvalFinished {
+				generation,
+				result,
+				outer,
+				number
+			} => self.unsolicited_eval_finished(generation, result, outer, number),
 			Input::CodeChanged { generation } => {
 				if self.debuggee.as_ref().is_some_and(|d| d.generation == generation) {
 					self.follow_reloaded_breakpoints();
@@ -563,7 +648,13 @@ impl Adapter {
 			}
 			"launch" => arguments(args).and_then(|args| self.launch(args)),
 			"attach" => arguments(args).and_then(|args| self.attach(args)),
-			"configurationDone" => self.configuration_done(),
+			"configurationDone" => {
+				if self.macros_pending && (self.debugging || !self.hot_reload || self.has_pending_macro_breakpoints()) {
+					self.pending_configuration_done = Some(request.protocol_message.seq);
+					return true;
+				}
+				self.configuration_done()
+			}
 			"setBreakpoints" => arguments(args).and_then(|args| self.set_breakpoints(args)),
 			"auxtoolsUnsaved" => arguments(args).and_then(|args| self.unsaved_changed(args)),
 			"auxtoolsReconnect" => self.reconnect_clients(),
@@ -581,11 +672,24 @@ impl Adapter {
 			"stackTrace" => arguments(args).and_then(|args| self.stack_trace(args)),
 			"scopes" => arguments(args).and_then(|args| self.scopes(args)),
 			"variables" => arguments(args).and_then(|args| self.variables(args)),
-			"continue" => self.resume(ContinueKind::Continue).and_then(|()| {
-				json(ContinueResponse {
-					allThreadsContinued: Some(true)
+			"continue" => {
+				if self.pending_evaluation.is_some() {
+					self.continue_evaluation(request.protocol_message.seq);
+					return true;
+				}
+				self.resume(ContinueKind::Continue).and_then(|()| {
+					json(ContinueResponse {
+						allThreadsContinued: Some(true)
+					})
 				})
-			}),
+			}
+			"cancel" => match arguments::<CancelArguments>(args) {
+				Ok(args) => {
+					self.cancel_request(request.protocol_message.seq, args);
+					return true;
+				}
+				Err(error) => Err(error)
+			},
 			"next" => arguments::<StepArguments>(args).and_then(|args| {
 				let by_instruction = args.by_instruction();
 				self.step(
@@ -614,7 +718,11 @@ impl Adapter {
 			}),
 			"stepOut" => arguments::<StepOutArguments>(args).and_then(|args| self.step(|stack_id| ContinueKind::StepOut { stack_id }, args.threadId)),
 			"pause" => self.pause(),
-			"evaluate" => arguments(args).and_then(|args| self.evaluate(args)),
+			"evaluate" => match arguments(args).and_then(|args| self.evaluate(request.protocol_message.seq, args)) {
+				Ok(Some(body)) => Ok(body),
+				Ok(None) => return true,
+				Err(error) => Err(error)
+			},
 			"completions" => arguments(args).and_then(|args| self.completions(args)),
 			"setVariable" => arguments(args).and_then(|args| self.set_variable(args)),
 			"setExpression" => arguments(args).and_then(|args| self.set_expression(args)),
@@ -622,9 +730,15 @@ impl Adapter {
 			"source" => arguments(args).and_then(|args| self.source(args)),
 			"breakpointLocations" => arguments(args).and_then(|args| self.breakpoint_locations(args)),
 			"loadedSources" => self.loaded_sources(),
-			"terminate" => self.terminate(),
+			"terminate" => {
+				self.cancel_pending_configuration();
+				self.cancel_pending_evaluation("evaluation canceled: the world is stopping");
+				self.terminate()
+			}
 			"disassemble" => arguments(args).and_then(|args| self.disassemble(args)),
 			"disconnect" => {
+				self.cancel_pending_configuration();
+				self.cancel_pending_evaluation("evaluation canceled: debugger disconnected");
 				let args: Option<DisconnectArguments> = arguments(args).ok();
 				self.disconnect(args.and_then(|args| args.terminateDebuggee));
 				self.out.response(request.protocol_message.seq, command, Ok(Value::Null));
@@ -660,6 +774,7 @@ impl Adapter {
 		})?;
 		capabilities["supportsInstructionBreakpoints"] = true.into();
 		capabilities["supportsSteppingGranularity"] = true.into();
+		capabilities["supportsCancelRequest"] = true.into();
 		let condition = "Comma-separated message filters, e.g. \"bounds, null\". Prefix exclusions with !, e.g. \"!libdreamluau\".";
 		capabilities["supportsExceptionFilterOptions"] = true.into();
 		capabilities["supportsCompletionsRequest"] = true.into();
@@ -677,6 +792,14 @@ impl Adapter {
 				"filter": CAUGHT,
 				"label": "Caught runtime errors",
 				"description": "Also pause on runtime errors and throws inside try blocks",
+				"default": false,
+				"supportsCondition": true,
+				"conditionDescription": condition
+			},
+			{
+				"filter": EVAL_RUNTIMES,
+				"label": "Evaluation runtime errors",
+				"description": "Pause on uncaught runtime errors in Debug Console evaluations",
 				"default": false,
 				"supportsCondition": true,
 				"conditionDescription": condition
@@ -704,13 +827,144 @@ impl Adapter {
 
 	fn drop_code(&mut self) {
 		self.code = None;
+		self.passive_project = None;
+		self.passive_globals = None;
+		self.macros_pending = false;
+		self.deferred_code_events.clear();
 		self.code_worker += 1;
 		self.progress_end(READING);
 		self.progress_end(RELOADING);
 		self.forget_refusals();
 	}
 
-	fn start_code(&mut self, settings: CodeSettings) {
+	pub(super) fn start_passive_macros(&mut self, dme: PathBuf, dmb: PathBuf, defines: Vec<String>, byond: (u32, u32)) {
+		let dmb_modified = std::fs::metadata(&dmb).and_then(|m| m.modified()).ok();
+		let options = code::Options {
+			dmb: dmb.clone(),
+			dme: dme.clone(),
+			defines: defines.iter().map(|define| code::parse_define(define)).collect(),
+			hot_reload: false
+		};
+		self.passive_project = Some(PassiveProject {
+			dme,
+			dmb,
+			defines,
+			byond,
+			dmb_modified
+		});
+		self.macros_pending = true;
+		self.code_worker += 1;
+		code::look_for_later_edits(options, byond, self.debugging, self.inputs.clone(), self.code_worker);
+	}
+
+	pub(super) fn refresh_passive_macros(&mut self, byond: (u32, u32)) -> bool {
+		if self.code_settings.is_some() || self.code.is_some() {
+			return false;
+		}
+		let Some(project) = &self.passive_project else {
+			return false;
+		};
+		let dmb_modified = std::fs::metadata(&project.dmb).and_then(|m| m.modified()).ok();
+		if dmb_modified == project.dmb_modified && byond == project.byond {
+			return false;
+		}
+		let (dme, dmb) = (project.dme.clone(), project.dmb.clone());
+		let defines = self.wanted_defines.clone().unwrap_or_else(|| project.defines.clone());
+		self.macros = None;
+		self.passive_globals = None;
+		self.start_passive_macros(dme, dmb, defines, byond);
+		true
+	}
+
+	fn has_expression(condition: Option<&str>, log: Option<&str>) -> bool {
+		condition.is_some_and(|c| !c.trim().is_empty())
+			|| log.is_some_and(|m| aux::LogPart::parse(m).iter().any(|part| matches!(part, aux::LogPart::Expr(_))))
+	}
+
+	fn expression_pending(&self, condition: Option<&str>, log: Option<&str>) -> bool {
+		self.macros_pending && Self::has_expression(condition, log)
+	}
+
+	fn has_pending_macro_breakpoints(&self) -> bool {
+		self.breakpoints
+			.values()
+			.flatten()
+			.any(|(_, b)| Self::has_expression(b.condition.as_deref(), b.logMessage.as_deref()))
+			|| self
+				.function_breakpoints
+				.iter()
+				.any(|b| Self::has_expression(b.condition.as_deref(), None))
+			|| self
+				.instruction_breakpoints
+				.iter()
+				.any(|(_, b)| Self::has_expression(b.condition.as_deref(), None))
+	}
+
+	fn retry_macro_breakpoints(&mut self) {
+		if !self.debugging || self.debuggee.is_none() {
+			return;
+		}
+		let files: Vec<String> = self
+			.breakpoints
+			.iter()
+			.filter(|(file, list)| {
+				!self.deferred.contains(*file)
+					&& list
+						.iter()
+						.any(|(_, b)| Self::has_expression(b.condition.as_deref(), b.logMessage.as_deref()))
+			})
+			.map(|(file, _)| file.clone())
+			.collect();
+		for file in files {
+			let (breakpoints, _) = self.apply_breakpoints(&file);
+			self.tell(breakpoints, false);
+		}
+		if self
+			.function_breakpoints
+			.iter()
+			.any(|b| Self::has_expression(b.condition.as_deref(), None))
+		{
+			let (breakpoints, _) = self.apply_function_breakpoints();
+			self.tell(breakpoints, false);
+		}
+		if self
+			.instruction_breakpoints
+			.iter()
+			.any(|(_, b)| Self::has_expression(b.condition.as_deref(), None))
+		{
+			let (breakpoints, _) = self.apply_instruction_breakpoints();
+			for breakpoint in breakpoints {
+				self.out.event(InstructionBreakpointEvent {
+					reason: "changed",
+					breakpoint
+				});
+			}
+		}
+	}
+
+	fn finish_macros_pending(&mut self) {
+		if self.world.waiting_for_code {
+			if self.code.is_none() {
+				self.world.waiting_for_code = false;
+				self.ready();
+			}
+		} else {
+			self.retry_macro_breakpoints();
+		}
+		if let Some(seq) = self.pending_configuration_done.take() {
+			let result = self.configuration_done();
+			self.out.response(seq, "configurationDone", result);
+		}
+		self.say_ready();
+	}
+
+	fn cancel_pending_configuration(&mut self) {
+		if let Some(seq) = self.pending_configuration_done.take() {
+			self.out.response(seq, "configurationDone", Ok(Value::Null));
+		}
+	}
+
+	fn start_code(&mut self, settings: CodeSettings, byond: (u32, u32)) {
 		let dmb = match self.request(&AuxRequest::WorldInfo) {
 			Ok(AuxResponse::WorldInfo { args, cwd, .. }) => local::world_dmb(&args, &cwd),
 			_ => None
@@ -720,23 +974,33 @@ impl Adapter {
 		self.hot_reload = settings.hot_reload;
 		if !settings.hot_reload {
 			self.code_read = true;
+			self.passive_project = None;
+			self.macros_pending = false;
+			if let Some(dme) = dme.filter(|dme| dme.is_file()) {
+				let dmb = dmb.filter(|dmb| dmb.exists()).unwrap_or_else(|| dme.with_extension("dmb"));
+				let defines = self.wanted_defines.clone().unwrap_or(settings.defines);
+				self.start_passive_macros(dme, dmb, defines, byond);
+			}
 			return;
 		}
-		let Some(dme) = dme.filter(|dme| dme.is_file()) else {
-			self.out.console("Hot reload disabled: project .dme not found");
-			self.reload_state("off", Some("project .dme not found".to_owned()));
-			self.code_read = true;
-			return;
-		};
-
-		let options = code::Options {
+		let options = |dme: PathBuf| code::Options {
 			dmb: dmb.filter(|dmb| dmb.exists()).unwrap_or_else(|| dme.with_extension("dmb")),
 			dme,
 			defines: settings.defines.iter().map(|define| code::parse_define(define)).collect(),
 			hot_reload: settings.hot_reload
 		};
+		let Some(dme) = dme.filter(|dme| dme.is_file()) else {
+			self.out.console("Hot reload disabled: project .dme not found");
+			self.reload_state("off", Some("project .dme not found".to_owned()));
+			self.code_read = true;
+			self.macros_pending = false;
+			return;
+		};
+
+		let options = options(dme);
 		self.progress_start(READING, "Reading source for hot reload".to_owned());
 		self.reload_state("reading", None);
+		self.macros_pending = true;
 		self.code_worker += 1;
 		self.code = Some(code::start(options, self.out.clone(), self.inputs.clone(), self.code_worker));
 		if let Some(defines) = self.wanted_defines.clone() {
@@ -762,6 +1026,10 @@ impl Adapter {
 	}
 
 	fn code_event(&mut self, event: code::Event) {
+		if self.pending_evaluation.is_some() && matches!(event, code::Event::Reload { .. } | code::Event::Skin { .. } | code::Event::Script { .. }) {
+			self.deferred_code_events.push(event);
+			return;
+		}
 		if !matches!(event, code::Event::Reload { .. }) {
 			self.progress_end(READING);
 		}
@@ -772,7 +1040,8 @@ impl Adapter {
 				self.reload_state("off", Some(format!("could not parse source: {}", e)));
 				self.code_read = true;
 				self.code = None;
-				self.say_ready();
+				self.macros_pending = false;
+				self.finish_macros_pending();
 				if self.world.waiting_for_code {
 					self.world.waiting_for_code = false;
 					self.ready();
@@ -781,7 +1050,7 @@ impl Adapter {
 			code::Event::Ready => {
 				if self.world.waiting_for_code {
 					self.world.waiting_for_code = false;
-					if let Some(texts) = self.caught_up.take() {
+					if let Some(texts) = self.texts_read_while_rebooting.take() {
 						self.reapply_breakpoints(Some(&texts));
 					}
 					self.ready();
@@ -805,10 +1074,8 @@ impl Adapter {
 				macros
 			} => {
 				let applied = if self.debuggee.as_ref().is_some_and(|d| d.generation != world) {
-					self.out.console(format!(
-						"Hot reload skipped because the world restarted after it was prepared: {}",
-						summary.text(&[])
-					));
+					self.out
+						.console(format!("Hot reload skipped because the world restarted: {}", summary.text(&[])));
 					false
 				} else {
 					self.reload_seen = Some(std::time::SystemTime::now());
@@ -825,7 +1092,7 @@ impl Adapter {
 			code::Event::NotReloaded {
 				refused, warnings, built, ..
 			} if !refused.is_empty() => {
-				self.running_built.extend(built.into_iter().map(|file| (file, None)));
+				self.built_code_files.extend(built.into_iter().map(|file| (file, None)));
 				self.refused(refused, texts(&warnings));
 			}
 			code::Event::NotReloaded {
@@ -835,7 +1102,7 @@ impl Adapter {
 				built,
 				..
 			} => {
-				self.running_built.extend(built.into_iter().map(|file| (file, None)));
+				self.built_code_files.extend(built.into_iter().map(|file| (file, None)));
 				self.reload_state("failed", Some(summary.clone()));
 				self.journal_reload(false, summary, errors, texts(&warnings));
 			}
@@ -851,7 +1118,31 @@ impl Adapter {
 				self.reload_state("reloaded", Some("no changes to the running code".to_owned()));
 				self.journal_reload(true, "no runtime changes".to_owned(), vec![], texts(&warnings));
 			}
-			code::Event::Macros(macros) => self.take_macros(Some(macros)),
+			code::Event::Macros(macros) => {
+				let was_pending = std::mem::replace(&mut self.macros_pending, false);
+				self.take_macros(Some(macros));
+				if was_pending {
+					self.finish_macros_pending();
+				}
+			}
+			code::Event::MacrosFailed => {
+				if std::mem::replace(&mut self.macros_pending, false) {
+					self.finish_macros_pending();
+				}
+			}
+			code::Event::BuiltStatics(statics) => {
+				if let Some(debuggee) = &mut self.debuggee {
+					let _ = debuggee.send(&AuxRequest::BuiltStatics(statics));
+				}
+			}
+			code::Event::SourceGlobals(globals) => {
+				if self.code.is_none() {
+					self.passive_globals = Some(globals.clone());
+				}
+				if let Some(debuggee) = &mut self.debuggee {
+					let _ = debuggee.send(&AuxRequest::SourceGlobals(globals));
+				}
+			}
 			code::Event::Skin {
 				request,
 				file,
@@ -883,14 +1174,14 @@ impl Adapter {
 
 	fn code_changed(&mut self, texts: Option<&code::Texts>) {
 		match texts {
-			Some(texts) => self.running_built.retain(|file, _| !texts.contains_key(file)),
-			None => self.running_built.clear()
+			Some(texts) => self.built_code_files.retain(|file, _| !texts.contains_key(file)),
+			None => self.built_code_files.clear()
 		}
 		self.world_as_of = self.reload_seen.take().or_else(|| Some(std::time::SystemTime::now()));
 		if self.code_read && self.debuggee.is_some() && self.debugging {
 			match (self.world.waiting_for_code, texts) {
 				(false, _) => self.reapply_breakpoints(texts),
-				(true, Some(texts)) => self.caught_up.get_or_insert_default().extend(texts.clone()),
+				(true, Some(texts)) => self.texts_read_while_rebooting.get_or_insert_default().extend(texts.clone()),
 				(true, None) => {}
 			}
 		}
@@ -907,6 +1198,14 @@ impl Adapter {
 	fn give_macros(&mut self) {
 		if let (Some(macros), Some(debuggee)) = (&self.macros, &mut self.debuggee) {
 			let _ = debuggee.send(&AuxRequest::Defines(macros.clone()));
+		}
+	}
+
+	pub(super) fn give_passive_globals(&mut self) {
+		if self.code.is_none() {
+			if let (Some(globals), Some(debuggee)) = (&self.passive_globals, &mut self.debuggee) {
+				let _ = debuggee.send(&AuxRequest::SourceGlobals(globals.clone()));
+			}
 		}
 	}
 
@@ -959,8 +1258,8 @@ impl Adapter {
 					return None;
 				}
 				Some(format!(
-					"{}: removed from source. Calls by name no longer find it, but direct references such as call(/proc/name)() still run the old \
-					 definition until the world restarts.",
+					"{}: removed from source. Calls by name no longer find it, but direct references still run the old definition until the world \
+					 restarts.",
 					path
 				))
 			})
@@ -1008,7 +1307,7 @@ impl Adapter {
 	}
 
 	fn follow_reloaded_breakpoints(&mut self) {
-		self.refused_at.clear();
+		self.refused_breakpoint_places.clear();
 		if !self.debugging || self.debuggee.is_none() {
 			return;
 		}
@@ -1025,10 +1324,10 @@ impl Adapter {
 				if breakpoint.at.is_none() {
 					return true;
 				}
-				let now = placed.iter().find(|placed| placed.id == breakpoint.claim);
+				let now = placed.iter().find(|placed| placed.id == breakpoint.world_id);
 				let renumbered = |now: &aux::PlacedBreakpoint| breakpoint.at.as_ref().is_some_and(|at| at.proc != now.at.proc);
 				if by_name && now.is_some_and(|now| now.unlinked || renumbered(now)) {
-					find_again.push(breakpoint.claim);
+					find_again.push(breakpoint.world_id);
 					return false;
 				}
 				if now.is_some_and(|now| breakpoint.at.as_ref() == Some(&now.at) && breakpoint.file == now.file && breakpoint.line == now.line) {
@@ -1036,7 +1335,7 @@ impl Adapter {
 				}
 				changed.insert(key.clone());
 				if exact {
-					instructions.push((breakpoint.id, now.is_none()));
+					instructions.push((breakpoint.client_id, now.is_none()));
 				}
 				let Some(now) = now else {
 					return false;
@@ -1116,7 +1415,7 @@ impl Adapter {
 			self.waiting.remove(&file);
 			self.breakpoint_texts.insert(file.clone(), now);
 
-			let breakpoints = self.apply_breakpoints(&file);
+			let (breakpoints, _) = self.apply_breakpoints(&file);
 			self.tell(breakpoints, changed);
 		}
 		self.retry_function_breakpoints();
@@ -1143,8 +1442,79 @@ impl Adapter {
 	}
 
 	fn request(&mut self, request: &AuxRequest) -> Result<AuxResponse, String> {
-		let leaving = self.answering.then(|| self.leaving.clone());
-		self.debuggee()?.request(request, leaving.as_deref())
+		if self.leaving.load(Ordering::Relaxed) {
+			return Err("stopped waiting for the debug server: the client asked to disconnect".to_owned());
+		}
+		let leaving = self.leaving.clone();
+		self.debuggee()?.request(request, Some(&leaving))
+	}
+
+	fn interactive_request(&mut self, request: &AuxRequest) -> Result<(AuxResponse, u64), String> {
+		if self.leaving.load(Ordering::Relaxed) {
+			return Err("stopped waiting for the debug server: the client asked to disconnect".to_owned());
+		}
+		let leaving = self.leaving.clone();
+		self.debuggee()?.request_interactive(request, Some(&leaving))
+	}
+
+	fn reboot_declined(&mut self, generation: u64) {
+		if self.world.rebooting && self.debuggee.as_ref().is_some_and(|d| d.generation == generation) {
+			self.world.rebooting = false;
+			self.progress_end(RESTARTING);
+		}
+	}
+
+	fn unsolicited_eval_finished(
+		&mut self,
+		generation: u64,
+		result: Result<aux::EvalResponse, aux::EvalError>,
+		outer: Option<aux::Stop>,
+		number: u64
+	) {
+		if !self.debuggee.as_ref().is_some_and(|d| d.generation == generation) {
+			return;
+		}
+		if self.pending_evaluation.as_ref().is_some_and(|p| p.generation == generation) {
+			if let Some(pending) = self.pending_evaluation.take() {
+				self.out.response(pending.seq, "evaluate", Self::eval_result(result, pending.hex));
+			}
+		}
+		if self.debuggee.as_ref().is_some_and(Debuggee::in_eval_stop) {
+			let had_outer = outer.is_some();
+			if let Some(debuggee) = self.debuggee.as_mut() {
+				debuggee.leave_eval_stop(outer, true, number);
+			}
+			if had_outer && self.client.supports_invalidated_event {
+				self.out.event(dap::InvalidatedEvent {
+					areas: vec!["stacks".to_owned(), "variables".to_owned()]
+				});
+			}
+			self.replay_deferred_code_events();
+		}
+	}
+
+	pub(super) fn cancel_pending_evaluation(&mut self, reason: &str) {
+		if let Some(pending) = self.pending_evaluation.take() {
+			self.out.response(pending.seq, "evaluate", Err(reason.to_owned()));
+			self.replay_deferred_code_events();
+		}
+	}
+
+	pub(super) fn cancel_stale_evaluation(&mut self, reason: &str) {
+		if self
+			.pending_evaluation
+			.as_ref()
+			.is_some_and(|pending| pending.generation != self.world.generation)
+		{
+			self.cancel_pending_evaluation(reason);
+		}
+	}
+
+	fn replay_deferred_code_events(&mut self) {
+		let events = std::mem::take(&mut self.deferred_code_events);
+		for event in events {
+			self.code_event(event);
+		}
 	}
 
 	fn ack(&mut self, request: &AuxRequest) -> Result<(), String> {
@@ -1161,12 +1531,14 @@ impl Adapter {
 		let unsaved = !saved_since && reloading && self.unsaved.contains(&path);
 		let text = crate::lines::read(&path);
 		let same_lines = !unsaved && text.is_some() && self.breakpoint_texts.get(&path) == Some(&text);
+		let previous_text = self.breakpoint_texts.get(&path).cloned();
+		let previous_waiting = self.waiting.contains(&path);
+		let previous_deferred = self.deferred.contains(&path);
 		let mut had: Vec<(i64, i64)> = (self.breakpoints.get(&path).into_iter().flatten())
 			.map(|(id, breakpoint)| (*id, breakpoint.line))
 			.collect();
-		for (id, _) in &had {
-			self.told.remove(id);
-		}
+		let previous_told: Vec<(i64, (bool, Option<i64>, Option<String>))> =
+			had.iter().filter_map(|(id, _)| self.told.remove(id).map(|entry| (*id, entry))).collect();
 		let mut wanted = vec![];
 		for breakpoint in args.breakpoints.unwrap_or_default() {
 			let id = match had.iter().position(|(_, line)| same_lines && *line == breakpoint.line) {
@@ -1177,6 +1549,12 @@ impl Adapter {
 		}
 
 		if unsaved {
+			if wanted.is_empty() {
+				if let Some(message) = self.unset(&path) {
+					self.told.extend(previous_told);
+					return Err(message);
+				}
+			}
 			let breakpoints = wanted
 				.iter()
 				.map(|(number, breakpoint)| Breakpoint {
@@ -1188,9 +1566,6 @@ impl Adapter {
 				})
 				.collect::<Vec<_>>();
 			self.told(&breakpoints);
-			if wanted.is_empty() {
-				self.unset(&path);
-			}
 			self.world_texts.entry(path.clone()).or_insert_with(|| crate::lines::read(&path));
 			self.breakpoints.insert(path.clone(), wanted);
 			self.breakpoint_texts.insert(path.clone(), None);
@@ -1200,18 +1575,23 @@ impl Adapter {
 
 		if saved_since && !reloading && self.said_changed.insert(path.clone()) {
 			self.out.console(format!(
-				"{} has changed since the world was built, and hot reload is off. Breakpoints in this file follow the compiled code and may not \
-				 match the current line numbers.",
+				"{} has changed since the world was built, and hot reload is off. Breakpoints in this file use the compiled line numbers.",
 				Path::new(&path).file_name().unwrap_or_default().to_string_lossy()
 			));
 		}
 		self.deferred.remove(&path);
 		if self.world_is_behind(&path, &text) {
+			if wanted.is_empty() {
+				if let Some(message) = self.unset(&path) {
+					if previous_deferred {
+						self.deferred.insert(path);
+					}
+					self.told.extend(previous_told);
+					return Err(message);
+				}
+			}
 			let breakpoints = Self::waiting_for_the_world(&wanted);
 			self.told(&breakpoints);
-			if wanted.is_empty() {
-				self.unset(&path);
-			}
 			self.breakpoints.insert(path.clone(), wanted);
 			self.breakpoint_texts.insert(path.clone(), text);
 			self.waiting.insert(path);
@@ -1219,9 +1599,39 @@ impl Adapter {
 		}
 		self.waiting.remove(&path);
 		self.world_texts.entry(path.clone()).or_insert_with(|| text.clone());
-		self.breakpoints.insert(path.clone(), wanted);
+		let previous_breakpoints = self.breakpoints.insert(path.clone(), wanted);
 		self.breakpoint_texts.insert(path.clone(), text);
-		let breakpoints = self.apply_breakpoints(&path);
+		let (breakpoints, busy) = self.apply_breakpoints(&path);
+		if let Some(message) = busy {
+			match previous_breakpoints {
+				Some(previous) => {
+					self.breakpoints.insert(path.clone(), previous);
+				}
+				None => {
+					self.breakpoints.remove(&path);
+				}
+			}
+			match previous_text {
+				Some(previous) => {
+					self.breakpoint_texts.insert(path.clone(), previous);
+				}
+				None => {
+					self.breakpoint_texts.remove(&path);
+				}
+			}
+			if previous_waiting {
+				self.waiting.insert(path.clone());
+			} else {
+				self.waiting.remove(&path);
+			}
+			if previous_deferred {
+				self.deferred.insert(path);
+			} else {
+				self.deferred.remove(&path);
+			}
+			self.told.extend(previous_told);
+			return Err(message);
+		}
 		self.told(&breakpoints);
 		json(SetBreakpointsResponse { breakpoints })
 	}
@@ -1243,7 +1653,7 @@ impl Adapter {
 	}
 
 	fn runs_built(&self, path: &str) -> bool {
-		!self.running_built.is_empty() && reloaded_text(&self.running_built, path).is_some()
+		!self.built_code_files.is_empty() && reloaded_text(&self.built_code_files, path).is_some()
 	}
 
 	fn waiting_for_the_world(wanted: &[(i64, SourceBreakpoint)]) -> Vec<Breakpoint> {
@@ -1300,14 +1710,18 @@ impl Adapter {
 				self.tell(breakpoints, false);
 				return Ok(Value::Null);
 			}
-			let breakpoints = self.apply_breakpoints(&path);
+			let (breakpoints, _) = self.apply_breakpoints(&path);
 			self.tell(breakpoints, true);
 		}
 		Ok(Value::Null)
 	}
 
-	fn world_file_name(&self, path: &str) -> String {
-		self.files.lock().unwrap().name(path)
+	fn world_files<T>(&self, use_them: impl FnOnce(&mut files::WorldFiles) -> T) -> T {
+		with_files(&self.files, &self.out, use_them)
+	}
+
+	fn world_file_name(&self, path: &str) -> Result<String, files::Shared> {
+		self.world_files(|files| files.name(path))
 	}
 
 	const fn new_breakpoint_id(&mut self) -> i64 {
@@ -1315,17 +1729,40 @@ impl Adapter {
 		self.next_breakpoint_id - 1
 	}
 
-	fn apply_breakpoints(&mut self, path: &str) -> Vec<Breakpoint> {
+	fn apply_breakpoints(&mut self, path: &str) -> (Vec<Breakpoint>, Option<String>) {
 		self.relocated.remove(path);
 		let mut live = self.set.lock().unwrap().remove(path).unwrap_or_default();
 		let wanted: Vec<(i64, i64, Option<String>, Option<String>, Option<String>)> = self.breakpoints[path]
 			.iter()
 			.map(|(number, b)| (*number, b.line, b.condition.clone(), b.hitCondition.clone(), b.logMessage.clone()))
 			.collect();
-		let world_name = self.world_file_name(path);
+		let world_name = match self.world_file_name(path) {
+			Ok(name) => name,
+			Err(shared) => {
+				let (kept, busy) = self.release(live);
+				if !kept.is_empty() {
+					self.set.lock().unwrap().insert(path.to_owned(), kept);
+				}
+				let message = shared.to_string();
+				return (
+					wanted
+						.iter()
+						.map(|(number, line, ..)| Breakpoint {
+							id: Some(*number),
+							verified: false,
+							message: Some(message.clone()),
+							line: Some(*line),
+							..Default::default()
+						})
+						.collect(),
+					busy
+				);
+			}
+		};
 
 		let mut breakpoints = vec![];
 		let mut set = vec![];
+		let mut busy = None;
 		for (number, line, condition, hit, log) in wanted {
 			let log = log.filter(|message| !message.is_empty());
 			let unverified = |message: &str| Breakpoint {
@@ -1344,6 +1781,10 @@ impl Adapter {
 				breakpoints.push(unverified(self.not_connected()));
 				continue;
 			}
+			if self.expression_pending(condition.as_deref(), log.as_deref()) {
+				breakpoints.push(unverified(WAITING_FOR_SOURCE));
+				continue;
+			}
 			let hit = match hit_condition(hit.as_deref()) {
 				Ok(hit) => hit,
 				Err(e) => {
@@ -1357,16 +1798,24 @@ impl Adapter {
 
 			let moved: Vec<SetBreakpoint> = live
 				.extract_if(.., |b| {
-					b.id == number && b.file.as_ref().is_some_and(|file| !same_file(file, &world_name))
+					b.client_id == number && b.file.as_ref().is_some_and(|file| !same_file(file, &world_name))
 				})
 				.collect();
 			for kept in moved {
 				match self.keep(kept, &trigger, log.clone()) {
-					Ok(Some(claimed)) => {
+					Ok(KeepResult::Kept(claimed)) => {
 						result.get_or_insert(Ok((claimed.line, claimed.file.clone())));
 						claims.push(claimed);
 					}
-					Ok(None) => {}
+					Ok(KeepResult::Gone) => {}
+					Ok(KeepResult::Refused(e)) => {
+						result.get_or_insert(Err(e));
+					}
+					Ok(KeepResult::Busy(kept, e)) => {
+						busy.get_or_insert(e.clone());
+						claims.push(kept);
+						result.get_or_insert(Err(e));
+					}
 					Err(e) => {
 						result.get_or_insert(Err(e));
 					}
@@ -1376,7 +1825,11 @@ impl Adapter {
 			if result.is_none() {
 				let instructions = match self.locate(&world_name, line as u32) {
 					Ok(instructions) if instructions.is_empty() => {
-						breakpoints.push(unverified(if self.has_lines() { NO_CODE } else { NO_LINES }));
+						breakpoints.push(unverified(&match self.unplaced(&world_name) {
+							Unplaced::NoLines => NO_LINES.to_owned(),
+							Unplaced::NoCode => NO_CODE.to_owned(),
+							Unplaced::Ambiguous(files) => ambiguous_text(&world_name, &files)
+						}));
 						continue;
 					}
 					Ok(instructions) => instructions,
@@ -1387,18 +1840,34 @@ impl Adapter {
 				};
 				for instruction in instructions {
 					let kept = (live.iter())
-						.position(|b| b.id == number && b.at.as_ref() == Some(&instruction))
+						.position(|b| b.client_id == number && b.at.as_ref() == Some(&instruction))
 						.map(|at| live.remove(at));
-					let claimed = match kept.map(|kept| self.keep(kept, &trigger, log.clone())) {
-						Some(Ok(None)) | None => self.claim(number, &instruction, &trigger, log.clone(), false),
-						Some(kept) => kept
+					let claimed = match kept {
+						Some(kept) => match self.keep(kept, &trigger, log.clone()) {
+							Ok(KeepResult::Kept(claimed)) => Ok(ClaimResult::Claimed(claimed)),
+							Ok(KeepResult::Gone) => self.claim(number, &instruction, &trigger, log.clone(), false),
+							Ok(KeepResult::Refused(e)) => Ok(ClaimResult::Refused(e)),
+							Ok(KeepResult::Busy(kept, e)) => {
+								claims.push(kept);
+								Ok(ClaimResult::Busy(e))
+							}
+							Err(e) => Err(e)
+						},
+						None => self.claim(number, &instruction, &trigger, log.clone(), false)
 					};
 					match claimed {
-						Ok(Some(claimed)) => {
+						Ok(ClaimResult::Claimed(claimed)) => {
 							result.get_or_insert(Ok((claimed.line, claimed.file.clone())));
 							claims.push(claimed);
 						}
-						Ok(None) => {}
+						Ok(ClaimResult::Nowhere) => {}
+						Ok(ClaimResult::Refused(e)) => {
+							result.get_or_insert(Err(e));
+						}
+						Ok(ClaimResult::Busy(e)) => {
+							busy.get_or_insert(e.clone());
+							result.get_or_insert(Err(e));
+						}
 						Err(e) => {
 							result.get_or_insert(Err(e));
 						}
@@ -1423,29 +1892,38 @@ impl Adapter {
 				None => unverified("could not set breakpoint")
 			});
 		}
-		self.release(live);
+		let (kept, release_busy) = self.release(live);
+		if let Some(message) = release_busy {
+			busy.get_or_insert(message);
+		}
+		set.extend(kept);
 		self.set.lock().unwrap().insert(path.to_owned(), set);
-		breakpoints
+		(breakpoints, busy)
 	}
 
-	fn claim(
-		&mut self,
-		id: i64,
-		instruction: &InstructionRef,
-		trigger: &Trigger,
-		log: Option<String>,
-		exact: bool
-	) -> Result<Option<SetBreakpoint>, String> {
+	fn claim(&mut self, id: i64, instruction: &InstructionRef, trigger: &Trigger, log: Option<String>, exact: bool) -> Result<ClaimResult, String> {
 		self.claims += 1;
 		let claim = self.claims;
-		let (at, file, line) = match self.place_breakpoint(claim, instruction, trigger, log.as_deref().map(aux::LogPart::parse), exact)? {
-			Placed::Set { at, file, line } => (at, file, line),
-			Placed::Nowhere => return Ok(None),
-			Placed::Refused(reason) => return Err(reason)
+		let request = AuxRequest::BreakpointSet {
+			instruction: instruction.clone(),
+			condition: trigger.condition.clone(),
+			hit: trigger.hit,
+			log: log.as_deref().map(aux::LogPart::parse),
+			exact,
+			id: claim
 		};
-		Ok(Some(SetBreakpoint {
-			id,
-			claim,
+		let (at, file, line) = match self.request(&request)? {
+			AuxResponse::BreakpointSet { result } => match result {
+				aux::BreakpointSetResult::Success { at, file, line } => (at, file, line),
+				aux::BreakpointSetResult::Failed => return Ok(ClaimResult::Nowhere),
+				aux::BreakpointSetResult::Refused { reason } => return Ok(ClaimResult::Refused(reason))
+			},
+			AuxResponse::EvalBusy { message } => return Ok(ClaimResult::Busy(message)),
+			other => return Err(unexpected(other))
+		};
+		Ok(ClaimResult::Claimed(SetBreakpoint {
+			client_id: id,
+			world_id: claim,
 			at: Some(at),
 			file,
 			line,
@@ -1455,59 +1933,85 @@ impl Adapter {
 		}))
 	}
 
-	fn keep(&mut self, mut kept: SetBreakpoint, trigger: &Trigger, log: Option<String>) -> Result<Option<SetBreakpoint>, String> {
+	fn keep(&mut self, mut kept: SetBreakpoint, trigger: &Trigger, log: Option<String>) -> Result<KeepResult, String> {
 		if kept.trigger == *trigger && kept.log == log {
-			return Ok(Some(kept));
+			return Ok(KeepResult::Kept(kept));
 		}
-		match self.edit_breakpoint(kept.claim, trigger, log.as_deref().map(aux::LogPart::parse))? {
-			Placed::Set { at, file, line } => {
-				kept.at = Some(at);
-				kept.file = file;
-				kept.line = line;
-				kept.trigger = trigger.clone();
-				kept.log = log;
-				Ok(Some(kept))
-			}
-			Placed::Nowhere => Ok(None),
-			Placed::Refused(reason) => {
-				let _ = self.remove_breakpoint(kept.claim);
-				Err(reason)
-			}
+		let request = AuxRequest::BreakpointTrigger {
+			id: kept.world_id,
+			condition: trigger.condition.clone(),
+			hit: trigger.hit,
+			log: log.as_deref().map(aux::LogPart::parse)
+		};
+		match self.request(&request)? {
+			AuxResponse::BreakpointSet { result } => match result {
+				aux::BreakpointSetResult::Success { at, file, line } => {
+					kept.at = Some(at);
+					kept.file = file;
+					kept.line = line;
+					kept.trigger = trigger.clone();
+					kept.log = log;
+					Ok(KeepResult::Kept(kept))
+				}
+				aux::BreakpointSetResult::Failed => Ok(KeepResult::Gone),
+				aux::BreakpointSetResult::Refused { reason } => match self.request(&AuxRequest::BreakpointUnset { id: kept.world_id }) {
+					Ok(AuxResponse::EvalBusy { message }) => Ok(KeepResult::Busy(kept, message)),
+					_ => Ok(KeepResult::Refused(reason))
+				}
+			},
+			AuxResponse::EvalBusy { message } => Ok(KeepResult::Busy(kept, message)),
+			other => Err(unexpected(other))
 		}
 	}
 
-	fn release(&mut self, breakpoints: Vec<SetBreakpoint>) {
+	fn release(&mut self, breakpoints: Vec<SetBreakpoint>) -> (Vec<SetBreakpoint>, Option<String>) {
+		let mut kept = vec![];
+		let mut busy = None;
 		for breakpoint in breakpoints {
-			let _ = self.remove_breakpoint(breakpoint.claim);
+			if let Ok(AuxResponse::EvalBusy { message }) = self.request(&AuxRequest::BreakpointUnset { id: breakpoint.world_id }) {
+				busy.get_or_insert(message);
+				kept.push(breakpoint);
+			}
 		}
+		(kept, busy)
 	}
 
-	fn unset(&mut self, key: &str) {
+	fn unset(&mut self, key: &str) -> Option<String> {
 		let set = self.set.lock().unwrap().remove(key).unwrap_or_default();
-		self.release(set);
+		let (kept, busy) = self.release(set);
+		if !kept.is_empty() {
+			self.set.lock().unwrap().insert(key.to_owned(), kept);
+		}
+		busy
 	}
 
 	fn set_function_breakpoints(&mut self, args: SetFunctionBreakpointsArguments) -> Handled {
+		let previous_ids = self.function_breakpoint_ids.clone();
 		let mut had: Vec<(i64, String)> = (self.function_breakpoint_ids.iter())
 			.zip(&self.function_breakpoints)
 			.map(|(id, b)| (*id, b.name.clone()))
 			.collect();
-		for (id, _) in &had {
-			self.told.remove(id);
-		}
+		let previous_told: Vec<(i64, (bool, Option<i64>, Option<String>))> =
+			had.iter().filter_map(|(id, _)| self.told.remove(id).map(|entry| (*id, entry))).collect();
 		self.function_breakpoint_ids = (args.breakpoints.iter())
 			.map(|wanted| match had.iter().position(|(_, name)| *name == wanted.name) {
 				Some(at) => had.remove(at).0,
 				None => self.new_breakpoint_id()
 			})
 			.collect();
-		self.function_breakpoints = args.breakpoints;
-		let breakpoints = self.apply_function_breakpoints();
+		let previous_breakpoints = std::mem::replace(&mut self.function_breakpoints, args.breakpoints);
+		let (breakpoints, busy) = self.apply_function_breakpoints();
+		if let Some(message) = busy {
+			self.function_breakpoints = previous_breakpoints;
+			self.function_breakpoint_ids = previous_ids;
+			self.told.extend(previous_told);
+			return Err(message);
+		}
 		self.told(&breakpoints);
 		json(SetFunctionBreakpointsResponse { breakpoints })
 	}
 
-	fn apply_function_breakpoints(&mut self) -> Vec<Breakpoint> {
+	fn apply_function_breakpoints(&mut self) -> (Vec<Breakpoint>, Option<String>) {
 		let mut live = self.set.lock().unwrap().remove(FUNCTION_BREAKPOINTS).unwrap_or_default();
 		let wanted: Vec<(i64, String, Option<String>, Option<String>)> = self
 			.function_breakpoints
@@ -1518,6 +2022,7 @@ impl Adapter {
 
 		let mut breakpoints = vec![];
 		let mut set = vec![];
+		let mut busy = None;
 		for (id, name, condition, hit) in wanted {
 			if !self.debugging || self.debuggee.is_none() {
 				breakpoints.push(Breakpoint {
@@ -1528,13 +2033,29 @@ impl Adapter {
 				});
 				continue;
 			}
-			let (breakpoint, in_world) = self.function_breakpoint(id, &name, condition, hit.as_deref(), &mut live);
+			if self.expression_pending(condition.as_deref(), None) {
+				breakpoints.push(Breakpoint {
+					id: Some(id),
+					verified: false,
+					message: Some(WAITING_FOR_SOURCE.to_owned()),
+					..Default::default()
+				});
+				continue;
+			}
+			let (breakpoint, in_world, edit_busy) = self.function_breakpoint(id, &name, condition, hit.as_deref(), &mut live);
+			if let Some(message) = edit_busy {
+				busy.get_or_insert(message);
+			}
 			breakpoints.push(breakpoint);
 			set.extend(in_world);
 		}
-		self.release(live);
+		let (kept, release_busy) = self.release(live);
+		if let Some(message) = release_busy {
+			busy.get_or_insert(message);
+		}
+		set.extend(kept);
 		self.set.lock().unwrap().insert(FUNCTION_BREAKPOINTS.to_owned(), set);
-		breakpoints
+		(breakpoints, busy)
 	}
 
 	fn function_breakpoint(
@@ -1544,17 +2065,27 @@ impl Adapter {
 		condition: Option<String>,
 		hit: Option<&str>,
 		live: &mut Vec<SetBreakpoint>
-	) -> (Breakpoint, Option<SetBreakpoint>) {
+	) -> (Breakpoint, Option<SetBreakpoint>, Option<String>) {
 		let instruction = InstructionRef {
 			proc: named_proc(name),
-			offset: 0
+			offset_words: 0
 		};
+		let mut kept_busy = None;
 		let claimed = hit_condition(hit).and_then(|hit| {
 			let trigger = Trigger { condition, hit };
-			let kept = live.iter().position(|b| b.id == id).map(|at| live.remove(at));
-			match kept.map(|kept| self.keep(kept, &trigger, None)) {
-				Some(Ok(None)) | None => self.claim(id, &instruction, &trigger, None, false),
-				Some(kept) => kept
+			let kept = live.iter().position(|b| b.client_id == id).map(|at| live.remove(at));
+			match kept {
+				Some(kept) => match self.keep(kept, &trigger, None) {
+					Ok(KeepResult::Kept(claimed)) => Ok(ClaimResult::Claimed(claimed)),
+					Ok(KeepResult::Gone) => self.claim(id, &instruction, &trigger, None, false),
+					Ok(KeepResult::Refused(e)) => Ok(ClaimResult::Refused(e)),
+					Ok(KeepResult::Busy(kept, e)) => {
+						kept_busy = Some(kept);
+						Ok(ClaimResult::Busy(e))
+					}
+					Err(e) => Err(e)
+				},
+				None => self.claim(id, &instruction, &trigger, None, false)
 			}
 		});
 		let unverified = |message: String| Breakpoint {
@@ -1564,17 +2095,19 @@ impl Adapter {
 			..Default::default()
 		};
 		match claimed {
-			Ok(Some(claimed)) => {
+			Ok(ClaimResult::Claimed(claimed)) => {
 				let breakpoint = Breakpoint {
 					id: Some(id),
 					verified: true,
 					line: claimed.line.map(i64::from),
 					..Default::default()
 				};
-				(breakpoint, Some(claimed))
+				(breakpoint, Some(claimed), None)
 			}
-			Ok(None) => (unverified(format!("proc not found: {}", name)), None),
-			Err(e) => (unverified(e), None)
+			Ok(ClaimResult::Nowhere) => (unverified(format!("proc not found: {}", name)), None, None),
+			Ok(ClaimResult::Refused(e)) => (unverified(e), None, None),
+			Ok(ClaimResult::Busy(message)) => (unverified(message.clone()), kept_busy, Some(message)),
+			Err(e) => (unverified(e), None, None)
 		}
 	}
 
@@ -1588,13 +2121,13 @@ impl Adapter {
 			self.function_breakpoints
 				.iter()
 				.zip(&self.function_breakpoint_ids)
-				.filter(|(_, id)| !in_world.iter().any(|b| b.id == **id))
+				.filter(|(_, id)| !in_world.iter().any(|b| b.client_id == **id))
 				.map(|(b, id)| (*id, b.name.clone(), b.condition.clone(), b.hitCondition.clone()))
 				.collect()
 		};
 		let mut told = vec![];
 		for (id, name, condition, hit) in unset {
-			let (breakpoint, in_world) = self.function_breakpoint(id, &name, condition, hit.as_deref(), &mut vec![]);
+			let (breakpoint, in_world, _) = self.function_breakpoint(id, &name, condition, hit.as_deref(), &mut vec![]);
 			if self.debuggee.as_ref().is_some_and(Debuggee::lost) {
 				break;
 			}
@@ -1607,19 +2140,21 @@ impl Adapter {
 		self.tell(told, false);
 	}
 
-	fn requested_address(breakpoint: &InstructionBreakpoint) -> Option<u64> {
-		parse_address(&breakpoint.instruction_reference).map(|address| address.wrapping_add_signed(breakpoint.offset.unwrap_or(0)))
+	fn requested_address(breakpoint: &InstructionBreakpoint) -> Option<aux::InstructionAddress> {
+		parse_address(&breakpoint.instruction_reference)
+			.map(|address| aux::shift_address(address, i128::from(breakpoint.offset.unwrap_or_default().0)))
 	}
 
-	fn live_address(&self, id: i64, breakpoint: &InstructionBreakpoint) -> Option<u64> {
+	fn live_address(&self, id: i64, breakpoint: &InstructionBreakpoint) -> Option<aux::InstructionAddress> {
 		let set = self.set.lock().unwrap();
-		let claimed = set.get(INSTRUCTION_BREAKPOINTS).and_then(|set| set.iter().find(|b| b.id == id));
-		let at = claimed.and_then(|b| b.at.as_ref()).or_else(|| self.refused_at.get(&id))?;
-		Some(Self::requested_address(breakpoint)? & !0xFFFF | u64::from(at.offset))
+		let claimed = set.get(INSTRUCTION_BREAKPOINTS).and_then(|set| set.iter().find(|b| b.client_id == id));
+		let at = claimed.and_then(|b| b.at.as_ref()).or_else(|| self.refused_breakpoint_places.get(&id))?;
+		let offset = u16::try_from(at.offset_words).ok()?;
+		Some(aux::address_with_offset(Self::requested_address(breakpoint)?, offset))
 	}
 
 	fn set_instruction_breakpoints(&mut self, args: InstructionBreakpointsArguments) -> Handled {
-		type Had = (i64, InstructionBreakpoint, Option<u64>);
+		type Had = (i64, InstructionBreakpoint, Option<aux::InstructionAddress>);
 		let had: Vec<Had> = (self.instruction_breakpoints.iter())
 			.map(|(id, breakpoint)| (*id, breakpoint.clone(), self.live_address(*id, breakpoint)))
 			.collect();
@@ -1654,8 +2189,17 @@ impl Adapter {
 			};
 			wanted.push((id, breakpoint));
 		}
+		let previous_instruction_breakpoints = self.instruction_breakpoints.clone();
+		let previous_removed = self.removed_by_reload.clone();
+		let previous_refused = self.refused_breakpoint_places.clone();
 		self.instruction_breakpoints = wanted;
-		let breakpoints = self.apply_instruction_breakpoints();
+		let (breakpoints, busy) = self.apply_instruction_breakpoints();
+		if let Some(message) = busy {
+			self.instruction_breakpoints = previous_instruction_breakpoints;
+			self.removed_by_reload = previous_removed;
+			self.refused_breakpoint_places = previous_refused;
+			return Err(message);
+		}
 		Ok(serde_json::json!({ "breakpoints": breakpoints }))
 	}
 
@@ -1665,7 +2209,7 @@ impl Adapter {
 			return InstructionShown::unverified(id, reference, REMOVED_BY_RELOAD.to_owned());
 		}
 		let line = (self.set.lock().unwrap().get(INSTRUCTION_BREAKPOINTS))
-			.and_then(|set| set.iter().find(|b| b.id == id))
+			.and_then(|set| set.iter().find(|b| b.client_id == id))
 			.map(|b| b.line);
 		match (line, self.live_address(id, breakpoint)) {
 			(Some(line), Some(address)) => InstructionShown {
@@ -1679,13 +2223,15 @@ impl Adapter {
 		}
 	}
 
-	fn apply_instruction_breakpoints(&mut self) -> Vec<InstructionShown> {
+	fn apply_instruction_breakpoints(&mut self) -> (Vec<InstructionShown>, Option<String>) {
 		let wanted = self.instruction_breakpoints.clone();
 		self.removed_by_reload.retain(|id| wanted.iter().any(|(wanted, _)| wanted == id));
-		self.refused_at.retain(|id, _| wanted.iter().any(|(wanted, _)| wanted == id));
+		self.refused_breakpoint_places
+			.retain(|id, _| wanted.iter().any(|(wanted, _)| wanted == id));
 		let mut live = self.set.lock().unwrap().remove(INSTRUCTION_BREAKPOINTS).unwrap_or_default();
 		let mut breakpoints = vec![];
 		let mut set = vec![];
+		let mut busy = None;
 		let mut code: HashMap<aux::CodeRef, Option<aux::Disassembly>> = HashMap::new();
 		for (id, breakpoint) in wanted {
 			let reference = breakpoint.instruction_reference.clone();
@@ -1698,17 +2244,25 @@ impl Adapter {
 				breakpoints.push(unverified(REMOVED_BY_RELOAD.to_owned()));
 				continue;
 			}
+			if self.expression_pending(breakpoint.condition.as_deref(), None) {
+				breakpoints.push(unverified(WAITING_FOR_SOURCE.to_owned()));
+				continue;
+			}
 			let Some(address) = Self::requested_address(&breakpoint) else {
 				breakpoints.push(unverified(format!("invalid instruction address: {:?}", reference)));
 				continue;
 			};
-			let kept = live.iter().position(|b| b.id == id).map(|at| live.remove(at));
+			let kept = live.iter().position(|b| b.client_id == id).map(|at| live.remove(at));
 			let hit = match hit_condition(breakpoint.hit_condition.as_deref()) {
 				Ok(hit) => hit,
 				Err(e) => {
 					if let Some(kept) = kept {
-						self.refused_at.extend(kept.at.map(|at| (id, at)));
-						let _ = self.remove_breakpoint(kept.claim);
+						if let Ok(AuxResponse::EvalBusy { message }) = self.request(&AuxRequest::BreakpointUnset { id: kept.world_id }) {
+							busy.get_or_insert(message);
+							set.push(kept);
+						} else {
+							self.refused_breakpoint_places.extend(kept.at.map(|at| (id, at)));
+						}
 					}
 					breakpoints.push(unverified(e));
 					continue;
@@ -1718,49 +2272,66 @@ impl Adapter {
 				condition: breakpoint.condition.clone(),
 				hit
 			};
-			let shown = |claimed: &SetBreakpoint| InstructionShown {
-				id,
-				verified: true,
-				message: None,
-				line: claimed.line,
-				instruction_reference: address_text(address & !0xFFFF | u64::from(claimed.at.as_ref().map_or(0, |at| at.offset)))
+			let shown = |claimed: &SetBreakpoint| {
+				let offset = claimed.at.as_ref().and_then(|at| u16::try_from(at.offset_words).ok()).unwrap_or(0);
+				InstructionShown {
+					id,
+					verified: true,
+					message: None,
+					line: claimed.line,
+					instruction_reference: address_text(aux::address_with_offset(address, offset))
+				}
 			};
 
 			if let Some(kept) = kept {
 				let at = kept.at.clone();
 				breakpoints.push(match self.keep(kept, &trigger, None) {
-					Ok(Some(claimed)) => {
+					Ok(KeepResult::Kept(claimed)) => {
 						let reply = shown(&claimed);
 						set.push(claimed);
 						reply
 					}
-					Ok(None) => {
+					Ok(KeepResult::Gone) => {
 						self.removed_by_reload.insert(id);
 						unverified(REMOVED_BY_RELOAD.to_owned())
 					}
+					Ok(KeepResult::Refused(e)) => {
+						self.refused_breakpoint_places.extend(at.map(|at| (id, at)));
+						unverified(e)
+					}
+					Ok(KeepResult::Busy(kept, e)) => {
+						busy.get_or_insert(e.clone());
+						set.push(kept);
+						unverified(e)
+					}
 					Err(e) => {
-						self.refused_at.extend(at.map(|at| (id, at)));
+						self.refused_breakpoint_places.extend(at.map(|at| (id, at)));
 						unverified(e)
 					}
 				});
 				continue;
 			}
-			if let Some(at) = self.refused_at.get(&id).cloned() {
+			if let Some(at) = self.refused_breakpoint_places.get(&id).cloned() {
 				breakpoints.push(match self.claim(id, &at, &trigger, None, true) {
-					Ok(Some(claimed)) => {
-						self.refused_at.remove(&id);
+					Ok(ClaimResult::Claimed(claimed)) => {
+						self.refused_breakpoint_places.remove(&id);
 						let reply = shown(&claimed);
 						set.push(claimed);
 						reply
 					}
-					Ok(None) => unverified("could not set breakpoint".to_owned()),
+					Ok(ClaimResult::Nowhere) => unverified("could not set breakpoint".to_owned()),
+					Ok(ClaimResult::Refused(e)) => unverified(e),
+					Ok(ClaimResult::Busy(e)) => {
+						busy.get_or_insert(e.clone());
+						unverified(e)
+					}
 					Err(e) => unverified(e)
 				});
 				continue;
 			}
 
 			let (place, offset) = aux::from_address(address);
-			if place.old != 0 {
+			if place.old != aux::CURRENT_CODE {
 				breakpoints.push(unverified("cannot set a breakpoint in pre-reload bytecode".to_owned()));
 				continue;
 			}
@@ -1778,12 +2349,12 @@ impl Adapter {
 				.instructions
 				.iter()
 				.rev()
-				.find(|instruction| instruction.offset <= offset)
-				.map(|instruction| instruction.offset);
+				.find(|instruction| instruction.offset_words <= offset)
+				.map(|instruction| instruction.offset_words);
 			let past_end = disassembly
 				.instructions
 				.last()
-				.is_none_or(|last| usize::from(offset) >= usize::from(last.offset) + last.words.len());
+				.is_none_or(|last| usize::from(offset) >= usize::from(last.offset_words) + last.words.len());
 			match starts {
 				_ if past_end => {
 					breakpoints.push(unverified(format!("{} is past the end of {}", address_text(address), proc.path)));
@@ -1801,20 +2372,32 @@ impl Adapter {
 				_ => {}
 			}
 
-			let instruction = InstructionRef { proc, offset: offset.into() };
+			let instruction = InstructionRef {
+				proc,
+				offset_words: offset.into()
+			};
 			breakpoints.push(match self.claim(id, &instruction, &trigger, None, true) {
-				Ok(Some(claimed)) => {
+				Ok(ClaimResult::Claimed(claimed)) => {
 					let reply = shown(&claimed);
 					set.push(claimed);
 					reply
 				}
-				Ok(None) => unverified("could not set breakpoint".to_owned()),
+				Ok(ClaimResult::Nowhere) => unverified("could not set breakpoint".to_owned()),
+				Ok(ClaimResult::Refused(e)) => unverified(e),
+				Ok(ClaimResult::Busy(e)) => {
+					busy.get_or_insert(e.clone());
+					unverified(e)
+				}
 				Err(e) => unverified(e)
 			});
 		}
-		self.release(live);
+		let (kept, release_busy) = self.release(live);
+		if let Some(message) = release_busy {
+			busy.get_or_insert(message);
+		}
+		set.extend(kept);
 		self.set.lock().unwrap().insert(INSTRUCTION_BREAKPOINTS.to_owned(), set);
-		breakpoints
+		(breakpoints, busy)
 	}
 
 	fn set_exception_breakpoints(&mut self, args: ExceptionBreakpointsArguments) -> Handled {
@@ -1826,6 +2409,7 @@ impl Adapter {
 		};
 		self.uncaught = filter(RUNTIMES);
 		self.caught = filter(CAUGHT);
+		self.eval_runtimes = filter(EVAL_RUNTIMES);
 		if self.debugging && self.debuggee.is_some() {
 			self.catch_runtimes()?;
 		}
@@ -1934,7 +2518,9 @@ impl Adapter {
 				} else {
 					proc.path.clone()
 				},
-				instructionPointerReference: Some(address_text(aux::address(frame.code, frame.instruction.offset as u16))),
+				instructionPointerReference: u16::try_from(frame.instruction.offset_words)
+					.ok()
+					.map(|offset| address_text(aux::address(frame.code, offset))),
 				column: if i == 0 { 1 } else { 0 },
 				..Default::default()
 			};
@@ -2037,10 +2623,96 @@ impl Adapter {
 	}
 
 	fn step(&mut self, kind: impl Fn(u32) -> ContinueKind, thread: i64) -> Handled {
+		if self.pending_evaluation.is_some() {
+			return Err(
+				"stepping is not supported while inspecting an evaluation runtime error. Continue or abandon the evaluation instead".to_owned()
+			);
+		}
 		self.resume(kind(thread as u32)).map(|()| Value::Null)
 	}
 
-	fn evaluate(&mut self, args: EvaluateArguments) -> Handled {
+	fn eval_result(result: Result<aux::EvalResponse, aux::EvalError>, hex: bool) -> Handled {
+		match result {
+			Ok(result) => json(EvaluateResponse {
+				result: shown(result.value, hex),
+				type_: result.kind,
+				variablesReference: result.variables.map_or(0, |vars| vars.0.into()),
+				indexedVariables: result.entries.map(|entries| entries as usize),
+				..Default::default()
+			}),
+			Err(why) => Err(why.message)
+		}
+	}
+
+	fn finish_evaluation(&mut self, trigger_seq: i64, trigger_command: &str, trigger_body: Handled, abandon: bool, emit_continued: bool) {
+		let Some(pending) = self.pending_evaluation.take() else {
+			self.out.response(trigger_seq, trigger_command, trigger_body);
+			return;
+		};
+		let reply = self.interactive_request(&AuxRequest::FinishEval {
+			token: pending.token,
+			abandon
+		});
+		match reply {
+			Ok((AuxResponse::EvalFinished { result, outer }, after)) => {
+				self.out.response(trigger_seq, trigger_command, trigger_body);
+				self.out.response(pending.seq, "evaluate", Self::eval_result(result, pending.hex));
+				let had_outer = outer.is_some();
+				if let Some(debuggee) = self.debuggee.as_mut() {
+					debuggee.leave_eval_stop(outer, emit_continued, after);
+				}
+				if had_outer && self.client.supports_invalidated_event {
+					self.out.event(dap::InvalidatedEvent {
+						areas: vec!["stacks".to_owned(), "variables".to_owned()]
+					});
+				}
+				self.replay_deferred_code_events();
+			}
+			Ok((other, _)) => {
+				let why = unexpected(other);
+				self.out.response(trigger_seq, trigger_command, Err(why.clone()));
+				self.out.response(pending.seq, "evaluate", Err(format!("evaluation canceled: {}", why)));
+				self.replay_deferred_code_events();
+			}
+			Err(why) => {
+				self.out.response(trigger_seq, trigger_command, Err(why.clone()));
+				self.out.response(pending.seq, "evaluate", Err(format!("evaluation canceled: {}", why)));
+				self.replay_deferred_code_events();
+			}
+		}
+	}
+
+	fn continue_evaluation(&mut self, seq: i64) {
+		let body = json(ContinueResponse {
+			allThreadsContinued: Some(true)
+		});
+		self.finish_evaluation(seq, "continue", body, false, false);
+	}
+
+	fn cancel_request(&mut self, seq: i64, args: CancelArguments) {
+		if self
+			.pending_evaluation
+			.as_ref()
+			.is_some_and(|pending| args.request_id == Some(pending.seq))
+		{
+			self.finish_evaluation(seq, "cancel", Ok(Value::Null), true, true);
+			return;
+		}
+		self.out.response(seq, "cancel", Ok(Value::Null));
+	}
+
+	fn evaluate(&mut self, seq: i64, args: EvaluateArguments) -> Result<Option<Value>, String> {
+		if args.context.as_deref() == Some("repl") && args.expression.trim() == "#abandon" {
+			if self.pending_evaluation.is_none() {
+				return Err("no evaluation runtime stop is active".to_owned());
+			}
+			let body = json(EvaluateResponse {
+				result: "Evaluation abandoned".to_owned(),
+				..Default::default()
+			});
+			self.finish_evaluation(seq, "evaluate", body, true, true);
+			return Ok(None);
+		}
 		if args.context.as_deref() == Some("hover") {
 			if let Some(why) = hover_refuses(&args.expression) {
 				return Err(why.to_owned());
@@ -2048,26 +2720,54 @@ impl Adapter {
 		}
 		let hex = args.format.is_some_and(|format| format.hex == Some(true));
 		let frame_id = args.frameId.map(|id| id as u32);
-		let request = match args.context.as_deref() {
-			Some("hover") => AuxRequest::Read {
+		if args.context.as_deref() == Some("hover") {
+			let request = AuxRequest::Read {
 				frame_id,
 				expression: args.expression
-			},
-			_ => AuxRequest::Eval {
+			};
+			return match self.request(&request)? {
+				AuxResponse::Eval(result) => Self::eval_result(result, hex).map(Some),
+				other => Err(unexpected(other))
+			};
+		}
+		if self.world.rebooting && self.debuggee.as_ref().is_some_and(Debuggee::take_reboot_declined) {
+			self.world.rebooting = false;
+			self.progress_end(RESTARTING);
+		}
+		let interactive = args.context.as_deref() == Some("repl")
+			&& self.debugging
+			&& self.world.configured
+			&& !self.world.ending
+			&& !self.world.rebooting
+			&& !self.world.shutting_down
+			&& self.pending_evaluation.is_none()
+			&& !args.expression.trim_start().starts_with('#');
+		if let Some(filter) = interactive.then(|| self.eval_runtimes.clone()).flatten() {
+			let generation = self.debuggee()?.generation;
+			let request = AuxRequest::EvalInteractive {
 				frame_id,
 				command: args.expression,
-				ending: false
-			}
+				filter
+			};
+			return match self.interactive_request(&request)? {
+				(AuxResponse::Eval(result), _) => Self::eval_result(result, hex).map(Some),
+				(AuxResponse::EvalPaused { token, stop }, after) => {
+					self.pending_evaluation = Some(PendingEvaluation { generation, seq, token, hex });
+					if let Some(debuggee) = self.debuggee.as_mut() {
+						debuggee.enter_eval_stop(stop, after);
+					}
+					Ok(None)
+				}
+				(other, _) => Err(unexpected(other))
+			};
+		}
+		let request = AuxRequest::Eval {
+			frame_id,
+			command: args.expression,
+			ending: false
 		};
 		match self.request(&request)? {
-			AuxResponse::Eval(Ok(result)) => json(EvaluateResponse {
-				result: shown(result.value, hex),
-				type_: result.kind,
-				variablesReference: result.variables.map_or(0, |vars| vars.0.into()),
-				indexedVariables: result.entries.map(|entries| entries as usize),
-				..Default::default()
-			}),
-			AuxResponse::Eval(Err(why)) => Err(why.message),
+			AuxResponse::Eval(result) => Self::eval_result(result, hex).map(Some),
 			other => Err(unexpected(other))
 		}
 	}
@@ -2097,8 +2797,13 @@ impl Adapter {
 		let target = |label: &str, kind: &str| serde_json::json!({ "label": label, "type": kind, "start": start, "length": length });
 
 		if place.command {
-			let targets: Vec<Value> = ["dis", "disassemble", "help"]
-				.into_iter()
+			let commands: &[&str] = if self.pending_evaluation.is_some() {
+				&["abandon", "dis", "disassemble", "help"]
+			} else {
+				&["dis", "disassemble", "help"]
+			};
+			let targets: Vec<Value> = commands
+				.iter()
 				.filter(|command| command.starts_with(prefix))
 				.map(|command| target(command, "keyword"))
 				.collect();
@@ -2166,10 +2871,10 @@ impl Adapter {
 		}
 	}
 
-	fn disassemble(&mut self, args: DisassembleArguments) -> Handled {
-		let count = usize::try_from(args.instructionCount).map_err(|_| "instruction count cannot be negative".to_owned())?;
-		let reference = parse_address(&args.memoryReference).ok_or_else(|| format!("invalid instruction address: {:?}", args.memoryReference))?;
-		let reference = reference.wrapping_add_signed(args.offset.unwrap_or(0));
+	fn disassemble(&mut self, args: DisassembleRequestArguments) -> Handled {
+		let count = usize::try_from(args.instruction_count).map_err(|_| "instruction count cannot be negative".to_owned())?;
+		let reference = parse_address(&args.memory_reference).ok_or_else(|| format!("invalid instruction address: {:?}", args.memory_reference))?;
+		let reference = aux::shift_address(reference, i128::from(args.offset.unwrap_or_default().0));
 		let (code, offset) = aux::from_address(reference);
 		let disassembly = match self.request(&AuxRequest::Disassemble { code })? {
 			AuxResponse::Disassemble(Ok(disassembly)) => Some(disassembly),
@@ -2181,11 +2886,11 @@ impl Adapter {
 		let listed = disassembly.as_ref().map_or(&empty, |disassembly| &disassembly.instructions);
 		let file = disassembly
 			.as_ref()
-			.filter(|_| code.old == 0)
+			.filter(|_| code.old == aux::CURRENT_CODE)
 			.and_then(|disassembly| disassembly.file.clone());
 		let symbol = disassembly.as_ref().map(|disassembly| {
 			let path = &disassembly.proc.path;
-			if code.old != 0 {
+			if code.old != aux::CURRENT_CODE {
 				format!("{} (old code)", path)
 			} else {
 				path.clone()
@@ -2194,7 +2899,7 @@ impl Adapter {
 		let error = disassembly.as_ref().and_then(|disassembly| disassembly.error.clone());
 
 		let instructions: Vec<DisassembledInstruction> =
-			instruction_window(reference, code, offset, listed, args.instructionOffset.unwrap_or(0), count)
+			instruction_window(reference, code, offset, listed, args.instruction_offset.unwrap_or(0), count)
 				.into_iter()
 				.map(|place| match place {
 					Ok(index) => {
@@ -2205,7 +2910,7 @@ impl Adapter {
 							(_, None) => "(not read)".to_owned()
 						};
 						DisassembledInstruction {
-							address: address_text(aux::address(code, instruction.offset)),
+							address: address_text(aux::address(code, instruction.offset_words)),
 							instructionBytes: Some(instruction.words.iter().map(|word| format!("{:08X}", word)).collect::<Vec<_>>().join(" ")),
 							instruction: text,
 							symbol: symbol.clone(),
@@ -2232,7 +2937,7 @@ impl Adapter {
 	}
 
 	fn file_source(&self, file: &str) -> Source {
-		source_at(&self.files.lock().unwrap().path(file))
+		self.world_files(|files| source_named(files, file))
 	}
 
 	fn source(&mut self, args: SourceArguments) -> Handled {
@@ -2253,11 +2958,10 @@ impl Adapter {
 		};
 		let start = args.line.clamp(1, u32::MAX.into()) as u32;
 		let end = args.end_line.unwrap_or(args.line).clamp(start.into(), u32::MAX.into()) as u32;
-		match self.request(&AuxRequest::LinesWithCode {
-			file: self.world_file_name(&path),
-			start,
-			end
-		})? {
+		let Ok(file) = self.world_file_name(&path) else {
+			return Ok(serde_json::json!({ "breakpoints": [] }));
+		};
+		match self.request(&AuxRequest::LinesWithCode { file, start, end })? {
 			AuxResponse::LinesWithCode { lines } => {
 				let breakpoints: Vec<Value> = lines.into_iter().map(|line| serde_json::json!({ "line": line })).collect();
 				Ok(serde_json::json!({ "breakpoints": breakpoints }))
@@ -2274,11 +2978,16 @@ impl Adapter {
 			AuxResponse::Files { files } => files,
 			other => return Err(unexpected(other))
 		};
-		let mut paths: Vec<PathBuf> = files
-			.into_iter()
-			.filter(|file| file != HELPER_FILE)
-			.map(|file| self.files.lock().unwrap().path(&file))
-			.collect();
+		let mut paths: Vec<PathBuf> = self.world_files(|world| {
+			files
+				.into_iter()
+				.filter(|file| file != HELPER_FILE)
+				.flat_map(|file| match world.path(&file) {
+					Ok(path) => vec![path],
+					Err(shared) => shared.paths
+				})
+				.collect()
+		});
 		paths.sort();
 		paths.dedup();
 		let mut sources: Vec<Source> = paths.iter().map(|path| source_at(path)).collect();
@@ -2408,47 +3117,49 @@ fn hit_condition(text: Option<&str>) -> Result<Option<aux::HitCondition>, String
 }
 
 fn same_file(one: &str, other: &str) -> bool {
-	one.replace('\\', "/").eq_ignore_ascii_case(&other.replace('\\', "/"))
+	aux::file_names::normalized(one) == aux::file_names::normalized(other)
 }
 
-fn address_text(address: u64) -> String {
-	format!("0x{:016X}", address)
+fn address_text(address: aux::InstructionAddress) -> String {
+	format!("0x{:020X}", address)
 }
 
-fn parse_address(text: &str) -> Option<u64> {
+fn parse_address(text: &str) -> Option<aux::InstructionAddress> {
 	let text = text.trim();
-	match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-		Some(hex) => u64::from_str_radix(hex, 16).ok(),
+	let value = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+		Some(hex) => aux::InstructionAddress::from_str_radix(hex, 16).ok(),
 		None => text.parse().ok()
-	}
+	}?;
+	(value <= aux::MAX_INSTRUCTION_ADDRESS).then_some(value)
 }
 
 fn instruction_window(
-	reference: u64,
+	reference: aux::InstructionAddress,
 	code: aux::CodeRef,
 	offset: u16,
 	instructions: &[aux::BytecodeInstruction],
 	shift: i64,
 	count: usize
-) -> Vec<Result<usize, u64>> {
+) -> Vec<Result<usize, aux::InstructionAddress>> {
+	let shift = i128::from(shift);
 	let Some(last) = instructions.last() else {
-		return (0..count as i64).map(|k| Err(reference.wrapping_add_signed(shift + k))).collect();
+		return (0..count as i128).map(|k| Err(aux::shift_address(reference, shift + k))).collect();
 	};
 	let start = aux::address(code, 0);
-	let length = i64::from(last.offset) + last.words.len() as i64;
-	let listed = instructions.len() as i64;
-	let at = if i64::from(offset) >= length {
-		listed + i64::from(offset) - length
+	let length = i128::from(last.offset_words) + last.words.len() as i128;
+	let listed = instructions.len() as i128;
+	let at = if i128::from(offset) >= length {
+		listed + i128::from(offset) - length
 	} else {
-		instructions.partition_point(|instruction| instruction.offset <= offset) as i64 - 1
+		instructions.partition_point(|instruction| instruction.offset_words <= offset) as i128 - 1
 	};
-	(0..count as i64)
+	(0..count as i128)
 		.map(|k| {
 			let index = at + shift + k;
 			if index < 0 {
-				Err(start.wrapping_add_signed(index))
+				Err(aux::shift_address(start, index))
 			} else if index >= listed {
-				Err(start.wrapping_add_signed(length + index - listed))
+				Err(aux::shift_address(start, length + index - listed))
 			} else {
 				Ok(index as usize)
 			}
@@ -2470,6 +3181,41 @@ fn source_at(path: &Path) -> Source {
 		path: Some(path.to_string_lossy().into_owned()),
 		..Default::default()
 	}
+}
+
+fn source_named(files: &mut files::WorldFiles, file: &str) -> Source {
+	match files.path(file) {
+		Ok(path) => source_at(&path),
+		Err(shared) => Source {
+			name: Some(shared.name),
+			..Default::default()
+		}
+	}
+}
+
+fn with_files<T>(files: &Mutex<files::WorldFiles>, out: &Output, use_them: impl FnOnce(&mut files::WorldFiles) -> T) -> T {
+	let (used, unreported) = {
+		let mut files = files.lock().unwrap();
+		let used = use_them(&mut files);
+		(used, files.unreported())
+	};
+	for shared in unreported {
+		out.console(shared_text(&shared));
+	}
+	used
+}
+
+pub const SHARED_REMEDY: &str = "Rename one of the files or change how it is included to resolve this.";
+
+fn shared_text(shared: &files::Shared) -> String {
+	format!(
+		"{}. Breakpoints and source locations are unavailable for these files. {}",
+		shared, SHARED_REMEDY
+	)
+}
+
+pub fn ambiguous_text(name: &str, files: &[String]) -> String {
+	format!("{} matches multiple files in the world: {}", name, files.join(", "))
 }
 
 fn thread_name(stack: &aux::Stack) -> String {
@@ -2500,7 +3246,10 @@ impl Asks for Adapter {
 	}
 
 	fn unexpected(response: &AuxResponse) -> String {
-		format!("unexpected debug server response: {:?}", response)
+		match response {
+			AuxResponse::EvalBusy { message } => message.clone(),
+			_ => format!("unexpected debug server response: {:?}", response)
+		}
 	}
 }
 
@@ -2539,17 +3288,22 @@ mod tests {
 	}
 
 	#[test]
-	fn a_disconnect_is_known_as_it_is_read() {
-		let asks = super::asks_to_disconnect;
+	fn a_disconnect_or_terminate_is_known_as_it_is_read() {
+		let asks = super::asks_to_leave;
 		assert!(asks(
 			r#"{"seq":9,"type":"request","command":"disconnect","arguments":{"terminateDebuggee":true}}"#
 		));
 		assert!(asks(r#"{"command":"disconnect"}"#));
+		assert!(asks(r#"{"seq":5,"type":"request","command":"terminate"}"#));
 		assert!(!asks(
-			r#"{"seq":4,"type":"request","command":"evaluate","arguments":{"expression":""disconnect""}}"#
+			r#"{"seq":4,"type":"request","command":"evaluate","arguments":{"expression":"\"disconnect\""}}"#
 		));
-		assert!(!asks(r#"{"seq":5,"type":"request","command":"terminate"}"#));
+		assert!(!asks(
+			r#"{"seq":6,"type":"request","command":"evaluate","arguments":{"expression":"\"terminate\""}}"#
+		));
+		assert!(!asks(r#"{"seq":7,"type":"request","command":"continue"}"#));
 		assert!(!asks("disconnect"));
+		assert!(!asks("terminate"));
 	}
 
 	#[test]
@@ -2775,8 +3529,8 @@ mod tests {
 	fn three() -> Vec<auxtools_protocol::BytecodeInstruction> {
 		[(0, 2), (2, 1), (3, 3)]
 			.into_iter()
-			.map(|(offset, length)| auxtools_protocol::BytecodeInstruction {
-				offset,
+			.map(|(offset_words, length)| auxtools_protocol::BytecodeInstruction {
+				offset_words,
 				words: vec![0; length],
 				text: "x".to_owned(),
 				line: None
@@ -2786,18 +3540,43 @@ mod tests {
 
 	#[test]
 	fn an_address_is_the_proc_its_code_and_the_offset() {
-		use auxtools_protocol::{address, from_address, CodeRef};
+		use super::address_text;
+		use auxtools_protocol::{address, address_with_offset, from_address, shift_address, CodeRef, MAX_INSTRUCTION_ADDRESS, MAX_OLD_CODE};
 		let code = CodeRef { proc: 0x2a, old: 3 };
-		assert_eq!(address(code, 0x10), 0x0000_002a_0003_0010);
-		assert_eq!(from_address(0x0000_002a_0003_0010), (code, 0x10));
-		assert_eq!(parse_address("0x0000002A00030010"), Some(0x0000_002a_0003_0010));
+		let packed = 0x0000_002a_0000_0003_0010u128;
+		assert_eq!(address(code, 0x10), packed);
+		assert_eq!(from_address(packed), (code, 0x10));
+		assert_eq!(address_text(packed), "0x0000002A000000030010");
+		assert_eq!(parse_address("0x0000002A000000030010"), Some(packed));
+		assert_eq!(parse_address(" 0X0000002a000000030010 "), Some(packed));
 		assert_eq!(parse_address("16"), Some(16));
 		assert_eq!(parse_address("nowhere"), None);
+		assert_eq!(parse_address("0x100000000000000000000"), None);
+
+		for proc in [0, 0x2a, u32::MAX] {
+			for old in [0, 1, 65_534, 65_535, 65_536, MAX_OLD_CODE] {
+				for offset in [0, 1, u16::MAX] {
+					let code = CodeRef { proc, old };
+					let encoded = address(code, offset);
+					assert!(encoded <= MAX_INSTRUCTION_ADDRESS);
+					let text = address_text(encoded);
+					assert_eq!(text.len(), 22);
+					assert_eq!(parse_address(&text), Some(encoded));
+					assert_eq!(from_address(encoded), (code, offset));
+				}
+			}
+		}
+
+		assert_eq!(address_with_offset(packed, 0x22), address(code, 0x22));
+		assert_eq!(shift_address(0, -1), MAX_INSTRUCTION_ADDRESS);
+		assert_eq!(shift_address(MAX_INSTRUCTION_ADDRESS, 1), 0);
+		assert_eq!(shift_address(packed, -0x10), address(code, 0));
+		assert_eq!(shift_address(packed, 0x05), address(code, 0x15));
 	}
 
 	#[test]
 	fn a_window_has_as_many_places_as_asked_for_in_order() {
-		use auxtools_protocol::{address, CodeRef};
+		use auxtools_protocol::{address, shift_address, CodeRef};
 		let code = CodeRef { proc: 7, old: 0 };
 		let start = address(code, 0);
 		let listed = three();
@@ -2810,5 +3589,21 @@ mod tests {
 			Err(start + 7)
 		]);
 		assert_eq!(instruction_window(100, code, 100, &[], -1, 3), [Err(99), Err(100), Err(101)]);
+
+		let high_empty = instruction_window(100, code, 100, &[], i64::MAX, 2);
+		assert_eq!(high_empty, [
+			Err(shift_address(100, i128::from(i64::MAX))),
+			Err(shift_address(100, i128::from(i64::MAX) + 1))
+		]);
+		let high_listed = instruction_window(start + 2, code, 2, &listed, i64::MAX, 2);
+		assert_eq!(high_listed, [
+			Err(shift_address(start, 6 + (1 + i128::from(i64::MAX)) - 3)),
+			Err(shift_address(start, 6 + (1 + i128::from(i64::MAX) + 1) - 3))
+		]);
+		let low_listed = instruction_window(start, code, 0, &listed, i64::MIN, 2);
+		assert_eq!(low_listed, [
+			Err(shift_address(start, i128::from(i64::MIN))),
+			Err(shift_address(start, i128::from(i64::MIN) + 1))
+		]);
 	}
 }

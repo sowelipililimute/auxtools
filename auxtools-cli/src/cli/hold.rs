@@ -30,13 +30,12 @@ fn from_environment(value: Option<&str>) -> Result<Option<Duration>> {
 	let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
 		return Ok(None);
 	};
-	match text.parse::<f64>() {
-		Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Ok(Some(Duration::from_secs_f64(seconds.min(super::args::MANY_SECONDS)))),
-		_ => Err(Failure(
+	super::args::parse_seconds(text).map(Some).ok_or_else(|| {
+		Failure(
 			1,
 			format!("invalid value '{}' for {}: expected a non-negative number of seconds", text, HOLD_MAX_VAR)
-		))
-	}
+		)
+	})
 }
 
 impl World {

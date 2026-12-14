@@ -178,7 +178,7 @@ impl Snapshot {
         if ty.is_root() || flags.is_static() {
             return;
         }
-        if flags.is_const() {
+        if super::is_tree_constant(var, declaration.get()) {
             changes.warnings.push(
                 Diagnostic::warning(
                     Id::ConstUsesEditedResource,

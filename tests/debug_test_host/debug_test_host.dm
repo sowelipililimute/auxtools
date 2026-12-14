@@ -72,6 +72,16 @@ PROFILED_TWINS(profiled_twin_a, profiled_twin_b)
 /proc/request_reboot()
 	reboot_requested = TRUE
 
+var/released_dels = 0
+
+/proc/released_breakpoint()
+	return 1
+
+/datum/released/Del()
+	released_dels++
+	released_breakpoint()
+	CRASH("released")
+
 /world
 	fps = 100
 
@@ -133,3 +143,28 @@ var/overrun_global = 2
 	var/datum/overrun/o = new
 	o.calls(113, 227, "c113")
 	return 7
+
+var/image/tracked/tracked_image
+var/tracked_image_dels = 0
+
+/image/tracked
+	var/label = "hi"
+
+/image/tracked/Del()
+	tracked_image_dels++
+	..()
+
+/proc/make_tracked_image()
+	tracked_image_dels = 0
+	tracked_image = new /image/tracked
+	return "\ref[tracked_image]"
+
+/proc/next_tracked_image_ref()
+	var/image/tracked/I = new /image/tracked
+	var/r = "\ref[I]"
+	I = null
+	return r
+
+/proc/log_marker(text)
+	world.log << text
+	return 1

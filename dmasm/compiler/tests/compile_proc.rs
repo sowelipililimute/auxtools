@@ -7,6 +7,7 @@ fn compile(code: &str, ty: &str, name: &str) -> String {
 
 fn compile_on(code: &str, ty: &str, name: &str, byond: dmasm_compiler::ByondVersion) -> String {
     let ctx = dreammaker::Context::default();
+    byond.read_as(&ctx);
     let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), code.to_owned());
     let mut parser = dreammaker::Parser::new(&ctx, pp);
     parser.enable_procs();
@@ -26,6 +27,7 @@ fn compile_on(code: &str, ty: &str, name: &str, byond: dmasm_compiler::ByondVers
         .expect("proc value");
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty,
         name,
         value,
@@ -145,6 +147,7 @@ fn a_safe_chain_finds_a_var_after_an_index_as_untyped_colon_finds_it() {
             .unwrap();
         let source = ProcSource {
             tree: &tree,
+            order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
             ty: tree.root(),
             name: "f",
             value,
@@ -226,6 +229,7 @@ fn a_var_after_a_call_is_found_by_the_procs_return_type() {
             .unwrap();
         let source = ProcSource {
             tree: &tree,
+            order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
             ty: tree.root(),
             name: "f",
             value,
@@ -272,6 +276,7 @@ fn global_scopes_in(src: &str, ty: &str) -> Vec<String> {
     let value = ty.get().procs.get("f").unwrap().value.last().unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty,
         name: "f",
         value,
@@ -777,6 +782,7 @@ fn an_implicit_value_for_a_destination_without_a_type_is_refused() {
     let item = tree.find("/datum/item").unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty: item,
         name: "g",
         value: &tree.root().get().procs["g"].value[0],
@@ -1031,6 +1037,7 @@ fn a_var_after_an_index_is_found_as_untyped_colon_finds_it() {
             .unwrap();
         let source = ProcSource {
             tree: &tree,
+            order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
             ty: tree.root(),
             name: "f",
             value,
@@ -1248,6 +1255,7 @@ fn same_named_static_locals_in_one_proc_are_different_globals() {
         .unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty: tree.root(),
         name: "f",
         value,
@@ -1364,15 +1372,25 @@ fn type_proc_reference_to_a_verb_without_an_override_is_refused() {
 }
 
 fn compile_error(code: &str) -> String {
+    compile_error_in(code, "")
+}
+
+fn compile_error_in(code: &str, ty: &str) -> String {
     let ctx = dreammaker::Context::default();
     let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), code.to_owned());
     let mut parser = dreammaker::Parser::new(&ctx, pp);
     parser.enable_procs();
     let tree = parser.parse_object_tree();
-    let value = &tree.root().get().procs["g"].value[0];
+    let ty = if ty.is_empty() {
+        tree.root()
+    } else {
+        tree.find(ty).expect("type")
+    };
+    let value = &ty.get().procs["g"].value[0];
     let source = ProcSource {
         tree: &tree,
-        ty: tree.root(),
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
+        ty,
         name: "g",
         value,
         file: "test.dm",
@@ -1408,6 +1426,28 @@ fn builtin_const_not_folded() {
         "f",
     );
     assert!(code.contains("SetCacheJmpIfNull"), "{}", code);
+}
+
+#[test]
+fn an_assignment_to_a_computed_target_keeps_its_value_with_push_top() {
+    let head = "/datum/var/x\n/datum/proc/g()\n/proc/f(datum/a, list/l, c)\n";
+    for (body, want) in [
+        (
+            "\treturn a.g().x = c\n",
+            "GetVar arg(2);PushTop;Call cache = arg(0); dynamic_proc(\"g\") 0;SetVar cache;SetVar cache[\"x\"];Ret;End",
+        ),
+        (
+            "\treturn l[1].x = c\n",
+            "GetVar arg(2);PushTop;GetVar arg(1);PushInt 1;ListGet;SetVar cache;SetVar cache[\"x\"];Ret;End",
+        ),
+        (
+            "\treturn a.x = c\n",
+            "GetVar arg(2);SetVarExpr cache = arg(0); cache[\"x\"];Ret;End",
+        ),
+    ] {
+        let code = compile(&format!("{head}{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
 }
 
 #[test]
@@ -2188,8 +2228,7 @@ fn a_logical_assignment_through_a_safe_chain_writes_its_last_var_after_a_branchi
         );
         let last = code
             .lines()
-            .filter(|l| l.starts_with("SetVar") || l.starts_with("SetVarExpr"))
-            .last();
+            .rfind(|l| l.starts_with("SetVar") || l.starts_with("SetVarExpr"));
         assert_eq!(last, Some(write), "{}\n{}", body, code);
     }
 }
@@ -2896,6 +2935,7 @@ fn compile_with_lines(src: &str) -> Vec<String> {
 
 fn compile_with_lines_of(src: &str, ty: &str, name: &str) -> Vec<String> {
     let ctx = dreammaker::Context::default();
+    dmasm_compiler::ByondVersion::LATEST.read_as(&ctx);
     let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), src.to_owned());
     let mut parser = dreammaker::Parser::new(&ctx, pp);
     parser.enable_procs();
@@ -2908,6 +2948,7 @@ fn compile_with_lines_of(src: &str, ty: &str, name: &str) -> Vec<String> {
     let value = ty.get().procs.get(name).unwrap().value.last().unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty,
         name,
         value,
@@ -2968,7 +3009,7 @@ fn after_a_default_the_next_compound_term_records_its_line() {
         "{code:?}"
     );
     let code = compile_with_lines(
-        "/proc/f(a)\n\ta = list(/datum/u::x, a, a.type)\n/datum/u\n\tvar/x = 3\n",
+        "/proc/f(a)\n\ta = list(/datum/u::x, a, a:type)\n/datum/u\n\tvar/x = 3\n",
     );
     assert_eq!(
         code.iter().filter(|l| l.starts_with("DbgLine")).count(),
@@ -3065,6 +3106,7 @@ fn a_folded_default_from_another_file_still_names_the_file_again() {
         .unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty: tree.root(),
         name: "f",
         value,
@@ -3122,6 +3164,7 @@ fn records_with_default_from_other_file(expr: &str) -> Vec<String> {
         .unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty: tree.root(),
         name: "f",
         value,
@@ -3214,18 +3257,115 @@ fn a_fold_that_differs_by_platform_is_warned_about() {
     quiet("arctan(2)", dmasm_compiler::ByondVersion::new(515, 1637));
     warned(
         "rgb(0, 60, 25, space = COLORSPACE_HSV)",
-        "`rgb()` is folded to `#401919`, matching Linux DreamMaker",
+        "`rgb()` is folded to `#401919` following Linux DreamMaker's rounding",
     );
     warned(
         "rgb(h = 180, s = 60, l = 25)",
-        "Windows may round a channel differently",
+        "Windows or Linux x87 extended precision may round a channel differently",
     );
     quiet("rgb(0, 60, 26, space = COLORSPACE_HSV)", latest);
     quiet("rgb(127.5, 2, 3)", latest);
     quiet("rgb(0, 60, a, space = COLORSPACE_HSV)", latest);
-    quiet(
+    let old = dmasm_compiler::ByondVersion::new(515, 1637);
+    let warned_on = |byond, expr: &str, expected: &str| {
+        let compiled = compiled_of(&format!("/proc/f(a)\n\treturn {expr}\n"), "", "f", byond);
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.message.contains(expected)),
+            "{expr} on {byond}: {:?}",
+            compiled.warnings
+        );
+    };
+    warned_on(
+        old,
         "rgb(0, 60, 25, space = COLORSPACE_HSV)",
-        dmasm_compiler::ByondVersion::new(515, 1637),
+        "`rgb()` is folded to `#401919` following Linux DreamMaker's rounding",
+    );
+    warned_on(
+        old,
+        "rgb(0, 0, 70, space = COLORSPACE_HSV)",
+        "`rgb()` is folded to `#b2b2b2` following Linux DreamMaker's rounding",
+    );
+    warned_on(
+        old,
+        "rgb(24, 100, 0.49019605, space = COLORSPACE_HSV)",
+        "Windows or Linux x87 extended precision may round a channel differently",
+    );
+    warned_on(
+        latest,
+        "rgb(24, 100, 0.49019605, space = COLORSPACE_HSV)",
+        "Windows or Linux x87 extended precision may round a channel differently",
+    );
+    warned_on(
+        latest,
+        "rgb(1e18, 100, 100, space = COLORSPACE_HSV)",
+        "`rgb()` is folded to `#ffaa00` following Linux DreamMaker's rounding",
+    );
+    warned_on(
+        latest,
+        "rgb(1e20, 100, 100, space = COLORSPACE_HSV)",
+        "Windows or Linux x87 extended precision may round a channel differently",
+    );
+    let transition = dmasm_compiler::ByondVersion::new(515, 1644);
+    for space in ["COLORSPACE_HSV", "COLORSPACE_HSL", "COLORSPACE_HCY"] {
+        for byond in [transition, latest] {
+            for hue in ["999999", "-999999"] {
+                quiet(&format!("rgb({hue}, 0, 26, space = {space})"), byond);
+            }
+            for hue in [
+                "1000000",
+                "-1000000",
+                "1000001",
+                "-1000001",
+                "5000000",
+                "-5000000",
+                "10000000",
+                "-10000000",
+            ] {
+                warned_on(
+                    byond,
+                    &format!("rgb({hue}, 0, 26, space = {space})"),
+                    "Windows or Linux x87 extended precision may round a channel differently",
+                );
+            }
+        }
+        for hue in [
+            "999999", "-999999", "1000000", "-1000000", "5000000", "-5000000",
+        ] {
+            quiet(&format!("rgb({hue}, 0, 26, space = {space})"), old);
+        }
+    }
+    for hue in ["1000000", "-1000000", "10000000"] {
+        quiet(&format!("rgb({hue}, 0, 26)"), latest);
+        quiet(
+            &format!("rgb({hue}, 0, 26, space = COLORSPACE_RGB)"),
+            latest,
+        );
+    }
+    quiet("rgb(0, 0, 71, space = COLORSPACE_HSV)", old);
+}
+
+#[test]
+fn a_folded_angle_carries_both_values() {
+    use dmasm_compiler::diagnostic::{Detail, Id};
+    let compiled = compiled_of(
+        "/proc/f()\n\treturn arctan(2)\n",
+        "",
+        "f",
+        dmasm_compiler::ByondVersion::LATEST,
+    );
+    let [warning] = &compiled.warnings[..] else {
+        panic!("{:?}", compiled.warnings);
+    };
+    assert_eq!(warning.id, Id::FoldedAngle);
+    assert_eq!(
+        warning.detail,
+        Some(Detail::FoldedAngle {
+            folded: 63.434948,
+            rounded: 63.43495
+        })
     );
 }
 
@@ -3248,6 +3388,7 @@ fn compiled_of(
     let value = ty.get().procs.get(name).unwrap().value.last().unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty,
         name,
         value,
@@ -3308,7 +3449,7 @@ fn warnings_about_byonds_bugs_are_told_from_the_rest() {
         bugs(weights, 1688),
         ["`pick()` ends with a zero-weight entry, for which DreamMaker generates a jump out of the proc"]
     );
-    let divided = "/datum/proc/f(a, b = a.len/10)\n\treturn b\n";
+    let divided = "/datum/proc/f(list/a, b = a.len/10)\n\treturn b\n";
     let compiled = compiled_of(
         divided,
         "/datum",
@@ -3494,6 +3635,7 @@ fn warnings_for(code: &str, byond: dmasm_compiler::ByondVersion) -> Vec<String> 
         .unwrap();
     let source = ProcSource {
         tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
         ty: tree.root(),
         name: "f",
         value,
@@ -3553,7 +3695,7 @@ fn deliberate_differences_and_copied_quirks_are_warned_about() {
             "(`b`), whereas dmasm uses `a`",
         );
     }
-    for line in ["a?.g().n = b", "return a?.g(b.n)", "return a?.g(b).n"] {
+    for line in ["a?.g().n = b", "return a?.g(b:n)", "return a?.g(b).n"] {
         quiet(&format!("{types}/proc/f(datum/t/a, b)\n\t{line}\n"), latest);
     }
     warned(
@@ -4068,6 +4210,2680 @@ fn an_astype_of_a_scoped_var_casts_to_its_declared_type() {
             body,
             cast,
             code
+        );
+    }
+}
+
+#[test]
+fn a_discarded_call_is_a_call_statement() {
+    let head =
+        "/datum/var/datum/d\n/datum/var/x\n/datum/proc/g()\n/datum/proc/f(datum/a, list/l)\n";
+    for (body, want) in [
+        (
+            "\ta.g()\n",
+            "CallStatement cache = arg(0); dynamic_proc(\"g\") 0;Pop;End",
+        ),
+        (
+            "\t(a.g())\n",
+            "Call cache = arg(0); dynamic_proc(\"g\") 0;Pop;End",
+        ),
+        (
+            "\tg()\n",
+            "CallStatement cache = src; dynamic_proc(\"g\") 0;Pop;End",
+        ),
+        (
+            "\tl[1].g()\n",
+            "GetVar arg(1);PushInt 1;ListGet;SetVar cache;PushCache;PopCache;Call dynamic_proc(\"g\") 0;Pop;End",
+        ),
+        (
+            "\tl[1].d.g()\n",
+            "GetVar arg(1);PushInt 1;ListGet;SetVar cache;PushCache;PopCache;Call cache = cache[\"d\"]; dynamic_proc(\"g\") 0;Pop;End",
+        ),
+        (
+            "\ta.g().d.g()\n",
+            "Call cache = arg(0); dynamic_proc(\"g\") 0;SetVar cache;PushCache;PopCache;Call cache = cache[\"d\"]; dynamic_proc(\"g\") 0;Pop;End",
+        ),
+        (
+            "\ta.g().x\n",
+            "Call cache = arg(0); dynamic_proc(\"g\") 0;SetVar cache;GetVar cache[\"x\"];Pop;End",
+        ),
+        (
+            "\tg().x\n",
+            "Call cache = src; dynamic_proc(\"g\") 0;SetVar cache;GetVar cache[\"x\"];Pop;End",
+        ),
+    ] {
+        let code = compile(&format!("{head}{body}"), "/datum", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn a_comparison_leaves_its_result_in_the_test_flag() {
+    for (body, want) in [
+        ("\ta in b\n", "GetVar arg(1);GetVar arg(0);IsIn Value;End"),
+        ("\ta == b\n", "GetVar arg(0);GetVar arg(1);Teq;Pop;GetFlag;Pop;End"),
+        (
+            "\tcmptext(a, b)\n",
+            "GetVar arg(0);GetVar arg(1);CmpText;Pop;GetFlag;Pop;End",
+        ),
+        (
+            "\tif ((a in b))\n\t\treturn 1\n",
+            "GetVar arg(1);GetVar arg(0);IsIn Value;Jz LAB_0001;PushInt 1;Ret;LAB_0001:;LAB_0000:;End",
+        ),
+        (
+            "\tif (TRUE && (a in b))\n\t\treturn 1\n",
+            "GetVar arg(1);GetVar arg(0);IsIn Value;GetFlag;Test;Jz LAB_0001;PushInt 1;Ret;LAB_0001:;LAB_0000:;End",
+        ),
+        (
+            "\treturn (a == b) ? 1 : 2\n",
+            "GetVar arg(0);GetVar arg(1);Teq;Pop;Jz LAB_RHS_0005;PushInt 1;Jmp LAB_END_0005;LAB_RHS_0005:;PushInt 2;LAB_END_0005:;Ret;End",
+        ),
+        (
+            "\treturn (a in b):x\n",
+            "GetVar arg(1);GetVar arg(0);IsIn Value;GetFlag;SetVar cache;GetVar cache[\"x\"];Ret;End",
+        ),
+        (
+            "\treturn (a in b):s\n/datum/t\n\tvar/static/s\n",
+            "GetVar arg(1);GetVar arg(0);IsIn Value;GetFlag;SetVar cache;GetVar global(\"s\");Ret;End",
+        ),
+    ] {
+        let code = compile(&format!("/proc/f(a, b)\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn a_scoped_static_followed_by_a_field_or_call_is_read_into_the_cache() {
+    let types =
+        "/datum/u\n\tvar/x\n/datum/u/proc/g(a)\n/datum/t\n\tvar/static/datum/u/s\n\tvar/datum/t/o\n";
+    for (body, want) in [
+        (
+            "\treturn a::s.x\n",
+            "GetVar global(\"s\");SetVar cache;GetVar cache[\"x\"];Ret;End",
+        ),
+        (
+            "\ta::s.x = 1\n",
+            "PushInt 1;GetVar global(\"s\");SetVar cache;SetVar cache[\"x\"];End",
+        ),
+        (
+            "\ta::s.g(a)\n",
+            "GetVar global(\"s\");SetVar cache;PushCache;GetVar arg(0);PopCache;Call dynamic_proc(\"g\") 1;Pop;End",
+        ),
+        ("\treturn a::s\n", "GetVar global(\"s\");Ret;End"),
+        (
+            "\treturn a?.o::s.g(a)\n",
+            "GetVar arg(0);SetCacheJmpIfNull LAB_0001;PushCache;GetVar global(\"s\");SetVar cache;PushCache;GetVar arg(0);PopCache;Call dynamic_proc(\"g\") 1;PopCache;LAB_0001:;Ret;End",
+        ),
+    ] {
+        let code = compile(&format!("{types}/proc/f(datum/t/a)\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn vars_named_alone_in_a_global_proc_reads_the_global_vars_list() {
+    for (body, want) in [
+        ("\treturn vars\n", "GetVar global(\"vars\");Ret;End"),
+        (
+            "\treturn vars[\"gv\"]\n",
+            "GetVar global(\"vars\");PushVal \"gv\";ListGet;Ret;End",
+        ),
+    ] {
+        let code = compile(&format!("var/gv = 1\n/proc/f()\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn global_names_only_a_global_declared_at_the_root() {
+    let declared = "var/gv = 1\nvar/const/GC = 2\n/datum/q\n\tvar/static/ts = 1\n\tvar/global/tg = 2\n/datum/q/proc/m()\n\tvar/static/ms = 1\n\tvar/global/mg = 2\n\treturn ms + mg\n/proc/p()\n\tvar/static/ps = 1\n\treturn ps\n";
+    for (body, name) in [
+        ("\tglobal.type = 1\n", "global.type"),
+        ("\tglobal.parent_type = 1\n", "global.parent_type"),
+        ("\treturn global.ts\n", "global.ts"),
+        ("\treturn global.tg\n", "global.tg"),
+        ("\treturn global.ms\n", "global.ms"),
+        ("\treturn global.mg\n", "global.mg"),
+        ("\treturn global.ps\n", "global.ps"),
+        ("\treturn global.undeclared\n", "global.undeclared"),
+        ("\treturn global:ts\n", "global:ts"),
+    ] {
+        assert_eq!(
+            compile_error(&format!("{declared}/proc/g()\n{body}")),
+            format!("line 14: undefined variable: {name}"),
+            "{body}"
+        );
+    }
+    for (body, want) in [
+        ("\treturn global.gv\n", "GetVar global(\"gv\")"),
+        ("\treturn global:gv\n", "GetVar global(\"gv\")"),
+        ("\treturn global.GC\n", "GetVar global(\"GC\")"),
+        ("\treturn global.FLOAT_LAYER\n", "FLOAT_LAYER"),
+        ("\treturn global.vars[\"gv\"]\n", "GetVar global(\"vars\")"),
+    ] {
+        let code = compile(&format!("{declared}/proc/f()\n{body}"), "", "f");
+        assert!(code.contains(want), "{}: {}", body, code);
+    }
+}
+
+#[test]
+fn a_write_to_a_builtin_const_var_is_refused() {
+    let types = "/datum/q\n\tvar/plain\n\tvar/static/datum/q/held\n";
+    for (ty, body, name) in [
+        ("/datum/q", "\tsrc.type = 1\n", "type"),
+        ("/datum/q", "\ttype = 1\n", "type"),
+        ("/datum/q", "\tparent_type = 1\n", "parent_type"),
+        ("/datum/q", "\tvars = 1\n", "vars"),
+        ("/datum/q", "\tsrc.vars = 1\n", "vars"),
+        ("", "\ta.type = 1\n", "type"),
+        ("", "\ta.vars = 1\n", "vars"),
+        ("", "\ta.parent_type = 1\n", "parent_type"),
+        ("", "\tl.type = 1\n", "type"),
+        ("", "\tl.vars = 1\n", "vars"),
+        ("", "\tworld.vars = 1\n", "vars"),
+        ("", "\tu:type = 1\n", "type"),
+        ("", "\ta:type = 1\n", "type"),
+        ("", "\ta.type++\n", "type"),
+        ("", "\t--a.type\n", "type"),
+        ("", "\ta.type += 1\n", "type"),
+        ("", "\ta.vars += 1\n", "vars"),
+        ("", "\ta.type ||= 1\n", "type"),
+        ("", "\treturn &a.type\n", "type"),
+        ("", "\treturn *a.type\n", "type"),
+        ("", "\ta?.type = 1\n", "type"),
+        ("", "\ta?.type := 1\n", "type"),
+        ("", "\ta::type++\n", "type"),
+        ("", "\ta::vars += 1\n", "vars"),
+        ("", "\ta?.vars = 1\n", "vars"),
+        ("", "\ta?:type = 1\n", "type"),
+        ("", "\treturn a?.type++\n", "type"),
+        ("", "\tu = ++a?.type\n", "type"),
+        ("", "\tu = a?.type--\n", "type"),
+        ("", "\treturn a::held?.type++\n", "type"),
+    ] {
+        let code = format!("{types}{ty}/proc/g(datum/q/a, list/l, u)\n{body}");
+        let line = 5;
+        assert_eq!(
+            compile_error_in(&code, ty),
+            format!("line {line}: cannot change constant variable: {name}"),
+            "{body}"
+        );
+    }
+    for (body, want) in [
+        ("\ta.vars[\"plain\"] = 1\n", "ListSet"),
+        ("\ta.vars.len = 0\n", "cache[\"len\"]"),
+        ("\ta.tag = 1\n", "cache[\"tag\"]"),
+        (
+            "\treturn a.type\n",
+            "GetVar cache = local(0); cache[\"type\"]",
+        ),
+    ] {
+        let code = compile(
+            &format!("{types}/proc/f()\n\tvar/datum/q/a = new\n{body}"),
+            "",
+            "f",
+        );
+        assert!(
+            code.replace('\n', "; ").contains(want),
+            "{}: {}",
+            body,
+            code
+        );
+    }
+}
+
+#[test]
+fn a_write_to_a_const_global_is_refused() {
+    let globals =
+        "var/const/GC = 1\nvar/gv = 1\n/datum/t\n\tvar/const/c = 2\n\tvar/const/list/cl\n";
+    for body in [
+        "\tglobal.vars = list()\n",
+        "\tglobal.vars += 1\n",
+        "\tglobal.vars++\n",
+        "\treturn &global.vars\n",
+        "\treturn *global.vars\n",
+        "\tvars = list()\n",
+        "\treturn *vars\n",
+        "\tGC = 2\n",
+        "\tglobal.GC ||= 2\n",
+        "\tfor (GC in list(1))\n",
+        "\treturn &GC\n",
+        "\treturn *GC\n",
+        "\t*GC = 2\n",
+        "\ta::c = 3\n",
+        "\tvar/const/L = 1\n\tL = 2\n",
+        "\tvar/const/L = 1\n\treturn &L\n",
+        "\tvar/const/L = 1\n\treturn *L\n",
+        "\tvar/static/const/SL = 1\n\tSL = 2\n",
+    ] {
+        let code = format!("{globals}/proc/g(datum/t/a)\n{body}");
+        let line = 7 + body.lines().count() - 1;
+        assert_eq!(
+            compile_error(&code),
+            format!("line {line}: expected an assignable expression"),
+            "{body}"
+        );
+    }
+    for (body, want) in [
+        ("\tglobal.vars[\"gv\"] = 2\n", "ListSet"),
+        ("\tglobal.gv = 2\n", "SetVar global(\"gv\")"),
+        ("\ta::cl[1] = 2\n", "GetVar global(\"cl\")"),
+        (
+            "\tif (gv)\n\t\tvar/const/L = 1\n\t\treturn L\n\telse\n\t\tvar/static/L = 2\n\t\tL = 3\n",
+            "SetVar global(\"L\")",
+        ),
+        (
+            "\tif (gv)\n\t\tvar/static/L = 2\n\t\tL = 3\n\telse\n\t\tvar/const/L = 1\n\t\treturn L\n",
+            "SetVar global(\"L\")",
+        ),
+    ] {
+        let code = compile(&format!("{globals}/proc/f(datum/t/a)\n{body}"), "", "f");
+        assert!(code.contains(want), "{}: {}", body, code);
+    }
+}
+
+#[test]
+fn a_catch_into_a_const_a_path_or_several_parameters_is_refused() {
+    let catch = |target: &str| format!("\ttry\n\t\tthrow 1\n\tcatch({target})\n");
+    let globals = "var/const/GC = 1\n";
+    for (body, error) in [
+        (catch("GC"), "line 3: expected an assignable expression"),
+        (catch("vars"), "line 3: expected an assignable expression"),
+        (
+            catch("var/const/c"),
+            "line 3: expected an assignable expression",
+        ),
+        (
+            catch("var/static/const/c"),
+            "line 3: expected an assignable expression",
+        ),
+        (
+            catch("var/list/const/c"),
+            "line 3: expected an assignable expression",
+        ),
+        (
+            format!("\tvar/e = 1\n{}", catch("var/e")),
+            "line 4: duplicate definition of `e`",
+        ),
+        (
+            format!(
+                "\tvar/static/e = 1\n\tif (e)\n\t{}",
+                catch("var/e").replace("\n\t", "\n\t\t")
+            ),
+            "line 5: duplicate definition of `e`",
+        ),
+        (
+            format!("{}{}", catch("var/e"), catch("var/datum/e")),
+            "line 6: duplicate definition of `e`",
+        ),
+        (
+            format!("\tvar/const/L = 1\n{}", catch("L")),
+            "line 4: expected an assignable expression",
+        ),
+        (catch("obj/o"), "line 3: expected an assignable expression"),
+        (catch("GC + 1"), "line 3: expected an assignable expression"),
+        (catch("/GC"), "line 3: expected an assignable expression"),
+        (
+            "\ttry\n\t\tthrow 1\n\tcatch(var/a, var/b)\n".to_owned(),
+            "line 3: `catch` takes at most one parameter",
+        ),
+        (
+            "\ttry\n\t\tthrow 1\n\tcatch(var/a, GC)\n".to_owned(),
+            "line 3: `catch` takes at most one parameter",
+        ),
+    ] {
+        let code = format!("{globals}/proc/g()\n{body}");
+        assert_eq!(compile_error(&code), error, "{body}");
+    }
+    assert_eq!(
+        compile_error(&format!("/proc/g(e)\n{}", catch("var/e"))),
+        "line 2: duplicate definition of `e`"
+    );
+}
+
+#[test]
+fn a_catch_stores_into_a_place_that_needs_no_evaluation() {
+    let src = "/datum/t\n\tvar/n\n/proc/f(datum/t/a)\n\ttry\n\t\tthrow 1\n\tcatch(a.n)\n/proc/g(q)\n\ttry\n\t\tthrow 1\n\tcatch(*q)\n/proc/j(datum/t/a)\n\ttry\n\t\tthrow 1\n\tcatch(((a.n)))\n/proc/k()\n\ttry\n\t\tthrow 1\n\tcatch((var/e))\n\treturn e\n";
+    for (name, want) in [
+        ("f", "SetVar cache = arg(0); cache[\"n\"]"),
+        ("g", "SetVar *arg(0)"),
+        ("j", "SetVar cache = arg(0); cache[\"n\"]"),
+        ("k", "SetVar local(0)"),
+    ] {
+        let code = compile(src, "", name);
+        assert!(code.contains(want), "{}: {}", name, code);
+    }
+}
+
+#[test]
+fn a_catch_parameter_dreammaker_does_not_store_into_is_unsupported() {
+    let globals = "var/datum/t/gt\nvar/const/GC = 1\n/datum/t\n\tvar/n\n\tvar/list/l\n\tproc/g()\n\t\treturn src\n";
+    for target in [
+        "-(a = 2)",
+        "var/e = f()",
+        "a++",
+        "a.n = a.nosuch",
+        "list(a)",
+        "length(L)",
+        "-(var/e)",
+        "list(var/e)",
+        "L[1]",
+        "a.g().n",
+        "(a).n",
+        "a?.n",
+        "::gt.n",
+        "null",
+        "..()",
+        "var/list/e[3]",
+        "var/e.",
+        "global",
+        "var/global",
+        "list(global)",
+    ] {
+        let code =
+            format!("{globals}/proc/g(datum/t/a, list/L)\n\ttry\n\t\tthrow 1\n\tcatch({target})\n");
+        let error = compile_error(&code);
+        assert!(
+            error.starts_with("line 9: unsupported: "),
+            "{}: {}",
+            target,
+            error
+        );
+    }
+    for target in [
+        "a.n",
+        "a:n",
+        "*a",
+        "::gt",
+        "global.gt",
+        "var/e",
+        "var/static/e",
+    ] {
+        let code =
+            format!("{globals}/proc/f(datum/t/a, list/L)\n\ttry\n\t\tthrow 1\n\tcatch({target})\n");
+        let compiled = compile_f_on(&code, dmasm_compiler::ByondVersion::LATEST).expect(&code);
+        assert!(!compiled.contains("cache_key"), "{}", target);
+    }
+}
+
+#[test]
+fn a_local_declared_again_while_its_name_is_visible_is_refused() {
+    let list = "\tvar/list/L = list(1)\n";
+    for (body, error) in [
+        (
+            "\tvar/e = 1\n\tvar/e = 2\n".to_owned(),
+            "line 3: duplicate definition of `e`",
+        ),
+        (
+            "\tvar/e = 1\n\tif (e)\n\t\tvar/e = 2\n".to_owned(),
+            "line 4: duplicate definition of `e`",
+        ),
+        (
+            "\tvar/static/e = 1\n\tvar/e = 2\n".to_owned(),
+            "line 3: duplicate definition of `e`",
+        ),
+        (
+            "\tvar/e = 1\n\tvar/static/e = 2\n".to_owned(),
+            "line 3: duplicate definition of `e`",
+        ),
+        (
+            "\tvar/e = 1\n\tvar/const/e = 2\n".to_owned(),
+            "line 3: duplicate definition of `e`",
+        ),
+        (
+            "\tvar/a = 1, a = 2\n".to_owned(),
+            "line 2: duplicate definition of `a`",
+        ),
+        (
+            "\tvar/e = 1\n\tspawn()\n\t\tvar/e = 2\n".to_owned(),
+            "line 4: duplicate definition of `e`",
+        ),
+        (
+            "\tvar/e = 1\n\tswitch (e)\n\t\tif (1)\n\t\t\tvar/e = 2\n".to_owned(),
+            "line 5: duplicate definition of `e`",
+        ),
+        (
+            "\ttry\n\t\tthrow 1\n\tcatch(var/e)\n\tvar/e = 2\n".to_owned(),
+            "line 5: duplicate definition of `e`",
+        ),
+        (
+            "\ttry\n\t\tthrow 1\n\tcatch(var/e)\n\t\tvar/e = 2\n".to_owned(),
+            "line 5: duplicate definition of `e`",
+        ),
+        (
+            format!("{list}\tvar/i = 1\n\tfor (var/i in L)\n\t\tbreak\n"),
+            "line 4: duplicate definition of `i`",
+        ),
+        (
+            "\tvar/i = 1\n\tfor (var/i = 0, i < 2, i++)\n\t\tbreak\n".to_owned(),
+            "line 3: duplicate definition of `i`",
+        ),
+        (
+            "\tvar/i = 1\n\tfor (var/i in 1 to 2)\n\t\tbreak\n".to_owned(),
+            "line 3: duplicate definition of `i`",
+        ),
+        (
+            format!("{list}\tfor (var/i in L)\n\t\tvar/i = 2\n"),
+            "line 4: duplicate definition of `i`",
+        ),
+        (
+            format!("{list}\tvar/k = 1\n\tfor (var/k, v in L)\n\t\tbreak\n"),
+            "line 4: duplicate definition of `k`",
+        ),
+        (
+            format!("{list}\tvar/v = 1\n\tfor (var/k, v in L)\n\t\tbreak\n"),
+            "line 4: duplicate definition of `v`",
+        ),
+    ] {
+        let body: &str = &body;
+        let code = format!("/proc/g()\n{body}");
+        assert_eq!(compile_error(&code), error, "{body}");
+    }
+    assert_eq!(
+        compile_error("/proc/g(e)\n\tvar/e = 2\n"),
+        "line 2: duplicate definition of `e`"
+    );
+    assert_eq!(
+        compile_error("/proc/g(i)\n\tfor (var/i in 1 to 2)\n\t\tbreak\n"),
+        "line 2: duplicate definition of `i`"
+    );
+}
+
+#[test]
+fn a_local_may_reuse_the_name_of_one_whose_block_has_ended() {
+    for body in [
+        "\tif (gv)\n\t\tvar/e = 1\n\t\tgv = e\n\tvar/e = 2\n\treturn e\n",
+        "\tif (gv) var/e = 1\n\tvar/e = 2\n\treturn e\n",
+        "\tfor (var/i in 1 to 2)\n\t\tgv = i\n\tfor (var/i in 1 to 2)\n\t\tgv = i\n\tvar/i = 3\n\treturn i\n",
+        "\tif (gv)\n\t\tvar/e = 1\n\t\tgv = e\n\telse\n\t\tvar/e = 2\n\t\tgv = e\n",
+        "\tif (gv)\n\t\tvar/e = 1\n\t\tgv = e\n\tif (gv)\n\t\tvar/static/e = 2\n\t\tgv = e\n",
+    ] {
+        let code = format!("var/gv\n/proc/f()\n{body}");
+        compile(&code, "", "f");
+    }
+}
+
+#[test]
+fn changing_a_scoped_static_in_place_first_evaluates_the_expression_before_it() {
+    let types = "/datum/t\n\tvar/static/n\n/proc/mk() as /datum/t\n";
+    for (body, want) in [
+        (
+            "\tmk()::n++\n",
+            "CallGlob 0 /proc/mk;SetVar cache;Inc global(\"n\");End",
+        ),
+        (
+            "\tmk()::n += 2\n",
+            "PushInt 2;CallGlob 0 /proc/mk;SetVar cache;AugAdd global(\"n\");End",
+        ),
+        (
+            "\treturn mk()::n--\n",
+            "CallGlob 0 /proc/mk;SetVar cache;PostDec global(\"n\");Ret;End",
+        ),
+        (
+            "\tmk()::n ||= 2\n",
+            "CallGlob 0 /proc/mk;SetVar cache;GetVar global(\"n\");Test;Jnz LAB_0000;PushInt 2;SetVar global(\"n\");LAB_0000:;End",
+        ),
+        ("\tmk()::n = 2\n", "PushInt 2;SetVar global(\"n\");End"),
+        ("\treturn mk()::n\n", "GetVar global(\"n\");Ret;End"),
+    ] {
+        let code = compile(&format!("{types}/proc/f()\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn deleting_a_scoped_static_or_a_chain_through_one_clears_it_first() {
+    let types = "/datum/t\n\tvar/static/datum/t/s\n\tvar/datum/t/d\n";
+    for (body, want) in [
+        (
+            "\tdel a::s\n",
+            "GetVar global(\"s\");PushVal null;SetVar global(\"s\");Del;End",
+        ),
+        (
+            "\tdel a::s.d\n",
+            "GetVar global(\"s\");SetVar cache;GetVar cache[\"d\"];PushVal null;GetVar global(\"s\");SetVar cache;SetVar cache[\"d\"];Del;End",
+        ),
+    ] {
+        let code = compile(&format!("{types}/proc/f(datum/t/a)\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn a_write_through_a_safe_chain_reaches_a_scoped_static() {
+    let types = "/datum/t\n\tvar/static/n\n\tvar/static/datum/t/s\n\tvar/datum/t/o\n\tvar/x\n";
+    for (body, want) in [
+        (
+            "\ta?.o::s.x = 1\n",
+            "GetVar arg(0);SetCachePopJmpIfNull LAB_0001;PushCache;PushInt 1;GetVar global(\"s\");SetVar cache;SetVar cache[\"x\"];PopCache;LAB_0001:;End",
+        ),
+        (
+            "\ta?.o::s.x++\n",
+            "GetVar arg(0);SetCachePopJmpIfNull LAB_0001;PushCache;GetVar global(\"s\");SetVar cache;Inc cache[\"x\"];PopCache;LAB_0001:;End",
+        ),
+        (
+            "\ta?.o::s.x += 1\n",
+            "GetVar arg(0);SetCachePopJmpIfNull LAB_0001;PushCache;PushInt 1;GetVar global(\"s\");SetVar cache;AugAdd cache[\"x\"];PopCache;LAB_0001:;End",
+        ),
+        (
+            "\ta?.o::n = 1\n",
+            "GetVar arg(0);SetCachePopJmpIfNull LAB_0001;PushCache;PushInt 1;SetVar global(\"n\");PopCache;LAB_0001:;End",
+        ),
+        (
+            "\ta?.o::n++\n",
+            "GetVar arg(0);SetCachePopJmpIfNull LAB_0001;PushCache;GetVar cache[\"o\"];SetVar cache;Inc global(\"n\");PopCache;LAB_0001:;End",
+        ),
+    ] {
+        let code = compile(&format!("{types}/proc/f(datum/t/a)\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn deleting_through_a_safe_chain_clears_the_place_when_the_chain_reaches_it() {
+    let types = "/datum/t\n\tvar/static/datum/t/s\n\tvar/datum/t/o\n\tvar/datum/t/d\n";
+    for (body, want) in [
+        (
+            "\tdel a?.o.d\n",
+            "GetVar arg(0);SetCacheJmpIfNull LAB_0001;GetVar cache = cache[\"o\"]; cache[\"d\"];LAB_0001:;PushVal null;GetVar arg(0);SetCachePopJmpIfNull LAB_0003;SetVar cache = cache[\"o\"]; cache[\"d\"];LAB_0003:;Del;End",
+        ),
+        (
+            "\tdel a?.o::s\n",
+            "GetVar arg(0);SetCacheJmpIfNull LAB_0001;PushCache;GetVar global(\"s\");PopCache;LAB_0001:;PushVal null;GetVar arg(0);SetCachePopJmpIfNull LAB_0003;PushCache;PopCache;SetVar global(\"s\");LAB_0003:;Del;End",
+        ),
+    ] {
+        let code = compile(&format!("{types}/proc/f(datum/t/a)\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn an_increment_of_a_parenthesised_place_compiles_when_its_value_is_used() {
+    let types = "/datum/t\n\tvar/x\n";
+    for (body, want) in [
+        ("\treturn (v)++\n", "PostInc arg(1);Ret;End"),
+        (
+            "\treturn --(a.x)\n",
+            "PreDec cache = arg(0); cache[\"x\"];Ret;End",
+        ),
+    ] {
+        let code = compile(&format!("{types}/proc/f(datum/t/a, v)\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn dereferencing_a_field_marks_only_the_last_field() {
+    let types = "/datum/t\n\tvar/v\n\tvar/datum/t/o\n";
+    for (body, want) in [
+        (
+            "\treturn *a.o.v\n",
+            "GetVar cache = arg(0); cache = cache[\"o\"]; *cache[\"v\"];Ret;End",
+        ),
+        (
+            "\t*a.v = 2\n",
+            "PushInt 2;SetVar cache = arg(0); *cache[\"v\"];End",
+        ),
+    ] {
+        let code = compile(&format!("{types}/proc/f(datum/t/a)\n{body}"), "", "f");
+        assert_eq!(code.replace('\n', ";"), want, "{body}");
+    }
+}
+
+#[test]
+fn dereferencing_a_scoped_static_follows_the_target_build() {
+    let src = "/datum/t\n\tvar/static/s\n/proc/f(datum/t/a)\n\treturn *a::s\n";
+    let on = |build| compile_on(src, "", "f", dmasm_compiler::ByondVersion::new(516, build));
+    assert_eq!(
+        on(1668).replace('\n', ";"),
+        "GetVar global(\"s\");SetVar cache_key;GetVar *cache_key;Ret;End"
+    );
+    assert_eq!(
+        on(1667).replace('\n', ";"),
+        "GetVar arg(0);SetVar cache;GetVar *global(\"s\");Ret;End"
+    );
+}
+
+#[test]
+fn dereferencing_an_increment_reads_the_place_where_dreammaker_does() {
+    let src = "/datum/t\n\tvar/v\n/proc/f(datum/t/a, list/l, p)\n\treturn *p++\n\
+               /proc/g(datum/t/a, list/l, p)\n\treturn *a.v--\n\
+               /proc/h(datum/t/a, list/l, p)\n\treturn *l[1]++\n";
+    let on = |name, build| {
+        compile_on(src, "", name, dmasm_compiler::ByondVersion::new(516, build)).replace('\n', ";")
+    };
+    assert_eq!(on("f", 1689), "GetVar *arg(2);Ret;End");
+    assert_eq!(
+        on("g", 1689),
+        "GetVar cache = arg(0); *cache[\"v\"];Ret;End"
+    );
+    assert_eq!(
+        on("h", 1689),
+        "GetVar arg(1);PushInt 1;SetVar cache_key;SetVar cache;PostInc cache[cache_key];SetVar cache_key;GetVar *cache_key;Ret;End"
+    );
+    assert_eq!(
+        on("h", 1667),
+        "GetVar arg(1);PushInt 1;SetVar cache_key;SetVar cache;GetVar *cache[cache_key];Ret;End"
+    );
+    let bugs: Vec<_> = compiled_of(src, "", "f", dmasm_compiler::ByondVersion::LATEST)
+        .byond_bugs
+        .into_iter()
+        .map(|bug| bug.id)
+        .collect();
+    assert_eq!(
+        bugs,
+        [dmasm_compiler::diagnostic::Id::ByondDerefDropsOperator]
+    );
+}
+
+#[test]
+fn dereferencing_through_a_safe_chain_skips_the_dereference_on_null() {
+    let src =
+        "/datum/t\n\tvar/v\n/proc/f(datum/t/a)\n\treturn *a?.v\n/proc/g(datum/t/a)\n\t*a?.v += 1\n";
+    let on = |name, build| {
+        compile_on(src, "", name, dmasm_compiler::ByondVersion::new(516, build)).replace('\n', ";")
+    };
+    assert_eq!(on("f", 1668), "GetVar arg(0);SetCacheJmpIfNull LAB_0001;PushCache;GetVar *cache[\"v\"];PopCache;LAB_0001:;Ret;End");
+    assert_eq!(on("f", 1667), "GetVar arg(0);SetCacheJmpIfNull LAB_0001;PushCache;PopCache;GetVar *cache[\"v\"];LAB_0001:;Ret;End");
+    assert_eq!(on("g", 1668), "GetVar arg(0);SetCachePopJmpIfNull LAB_0001;PushCache;PushInt 1;AugAdd *cache[\"v\"];PopCache;LAB_0001:;End");
+    assert_eq!(on("g", 1667), "GetVar arg(0);SetCachePopJmpIfNull LAB_0001;PushCache;PushInt 1;PopCache;AugAdd *cache[\"v\"];LAB_0001:;End");
+}
+
+#[test]
+fn deleting_a_field_after_a_call_clears_it_by_evaluating_the_chain_again() {
+    let src = "/datum/t\n\tvar/datum/t/d\n/datum/t/proc/g()\n\treturn src\n/proc/f(datum/t/a)\n\tdel a.g().d\n";
+    assert_eq!(
+        compile(src, "", "f").replace('\n', ";"),
+        "Call cache = arg(0); dynamic_proc(\"g\") 0;SetVar cache;GetVar cache[\"d\"];PushVal null;Call cache = arg(0); dynamic_proc(\"g\") 0;SetVar cache;SetVar cache[\"d\"];Del;End"
+    );
+}
+
+#[test]
+fn assigning_into_a_safe_chain_skips_the_null_tests() {
+    let src = "/datum/t\n\tvar/static/datum/t/s\n\tvar/datum/t/o\n\tvar/x\n\tvar/list/l\n\
+               /datum/t/proc/g() as /datum/t\n\treturn src\n\
+               /proc/f(datum/t/a)\n\ta?.x := 1\n\
+               /proc/g(datum/t/a)\n\treturn (a?.o.x := 1)\n\
+               /proc/h(datum/t/a)\n\ta?.g()?.x := 1\n\
+               /proc/i(datum/t/a)\n\ta?.o::s := 1\n\
+               /proc/j(list/l)\n\tl?[1] := 1\n";
+    let code = |name| compile(src, "", name).replace('\n', ";");
+    assert_eq!(
+        code("f"),
+        "PushInt 1;GetVar arg(0);SetVar cache;AssignInto cache[\"x\"];End"
+    );
+    assert_eq!(
+        code("g"),
+        "PushInt 1;GetVar arg(0);SetVar cache;AssignInto cache = cache[\"o\"]; cache[\"x\"];PushEval;Ret;End"
+    );
+    assert_eq!(
+        code("h"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;PopCache;Call dynamic_proc(\"g\") 0;SetVar cache;AssignInto cache[\"x\"];End"
+    );
+    assert_eq!(
+        code("i"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;GetVar cache[\"o\"];SetVar cache;PopCache;AssignInto global(\"s\");End"
+    );
+    assert_eq!(
+        code("j"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;GetVar cache;PushInt 1;SetVar cache_key;SetVar cache;PopCache;AssignInto cache[cache_key];End"
+    );
+    for name in ["f", "g", "h", "i", "j"] {
+        let bugs = compiled_of(src, "", name, dmasm_compiler::ByondVersion::LATEST).byond_bugs;
+        assert!(bugs.is_empty(), "{}", name);
+    }
+}
+
+#[test]
+fn assigning_into_a_safe_chain_writes_its_own_target_after_another_object() {
+    let src = "/datum/t\n\tvar/static/datum/t/s\n\tvar/datum/t/o\n\tvar/x\n\tvar/list/l\n\
+               /datum/t/proc/m() as /datum/t\n\treturn o\n\
+               /proc/f(datum/t/a)\n\ta?.o?.x := 1\n\
+               /proc/g(datum/t/a)\n\ta?.o::s.x := 1\n\
+               /proc/h(datum/t/a)\n\ta?.l[1] := 1\n\
+               /proc/i(datum/t/a)\n\ta?.m().m().x := 1\n\
+               /proc/j(datum/t/a)\n\ta?.l[1].m().x := 1\n";
+    let code = |name| compile(src, "", name).replace('\n', ";");
+    assert_eq!(
+        code("f"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;GetVar cache[\"o\"];SetVar cache;AssignInto cache[\"x\"];PopCache;End"
+    );
+    assert_eq!(
+        code("g"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;GetVar global(\"s\");SetVar cache;AssignInto cache[\"x\"];PopCache;End"
+    );
+    assert_eq!(
+        code("h"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;GetVar cache[\"l\"];PushInt 1;SetVar cache_key;SetVar cache;AssignInto cache[cache_key];PopCache;End"
+    );
+    assert_eq!(
+        code("i"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;Call dynamic_proc(\"m\") 0;SetVar cache;PushCache;PopCache;Call dynamic_proc(\"m\") 0;SetVar cache;AssignInto cache[\"x\"];PopCache;End"
+    );
+    assert_eq!(
+        code("j"),
+        "PushInt 1;GetVar arg(0);SetVar cache;PushCache;GetVar cache[\"l\"];PushInt 1;ListGet;SetVar cache;PushCache;PopCache;Call dynamic_proc(\"m\") 0;SetVar cache;AssignInto cache[\"x\"];PopCache;End"
+    );
+    for name in ["f", "g", "h", "i", "j"] {
+        let bugs: Vec<_> = compiled_of(src, "", name, dmasm_compiler::ByondVersion::LATEST)
+            .byond_bugs
+            .into_iter()
+            .map(|bug| bug.id)
+            .collect();
+        assert_eq!(
+            bugs,
+            [dmasm_compiler::diagnostic::Id::ByondSafeAssignIntoTarget],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn issaved_and_initial_read_safe_chains_without_null_tests() {
+    let src = "/datum/t\n\tvar/static/datum/t/s\n\tvar/datum/t/o\n\tvar/x\n\
+               /proc/f(datum/t/a)\n\treturn issaved(a?.x)\n\
+               /proc/g(datum/t/a)\n\treturn initial(a?.o::s.x)\n";
+    assert_eq!(
+        compile(src, "", "f").replace('\n', ";"),
+        "GetVar arg(0);SetVar cache;GetVar issaved(cache[\"x\"]);Ret;End"
+    );
+    assert_eq!(compile(src, "", "g").replace('\n', ";"), "GetVar arg(0);SetVar cache;PushCache;GetVar global(\"s\");SetVar cache;PopCache;GetVar initial(cache[\"x\"]);Ret;End");
+    let bugs: Vec<_> = compiled_of(src, "", "g", dmasm_compiler::ByondVersion::LATEST)
+        .byond_bugs
+        .into_iter()
+        .map(|bug| bug.id)
+        .collect();
+    assert_eq!(
+        bugs,
+        [dmasm_compiler::diagnostic::Id::ByondSafeInitialReceiver]
+    );
+}
+
+#[test]
+fn a_bare_name_that_resolves_to_nothing_is_refused() {
+    let types = "var/gv\n/datum/w\n\tvar/x\n\tvar/static/n\n\tvar/global/q\n";
+    for (ty, body, name) in [
+        ("", "\treturn undefinedthing\n", "undefinedthing"),
+        ("", "\tundefinedthing = 1\n", "undefinedthing"),
+        ("", "\tworld.log << undefinedthing\n", "undefinedthing"),
+        ("", "\treturn undefinedthing.x\n", "undefinedthing"),
+        ("/datum/w", "\treturn nonexistent\n", "nonexistent"),
+        ("", "\treturn n\n", "n"),
+        ("", "\treturn q\n", "q"),
+        ("", "\treturn x\n", "x"),
+        ("", "\treturn type\n", "type"),
+    ] {
+        let code = format!("{types}{ty}/proc/g()\n{body}");
+        assert_eq!(
+            compile_error_in(&code, ty),
+            format!("line 7: undefined variable: {name}"),
+            "{ty}{body}"
+        );
+    }
+    for (ty, body, want) in [
+        ("", "\treturn gv\n", "GetVar global(\"gv\")"),
+        ("", "\treturn vars\n", "GetVar global(\"vars\")"),
+        ("", "\treturn NORTH\n", "PushInt 1"),
+        (
+            "/datum/w",
+            "\treturn x\n",
+            "GetVar cache = src; cache[\"x\"]",
+        ),
+        ("/datum/w", "\treturn n\n", "GetVar global(\"n\")"),
+        ("/datum/w", "\treturn q\n", "GetVar global(\"q\")"),
+        (
+            "/datum/w",
+            "\treturn type\n",
+            "GetVar cache = src; cache[\"type\"]",
+        ),
+        ("", "\tvar/static/s\n\treturn s\n", "GetVar global(\"s\")"),
+    ] {
+        let code = compile(&format!("{types}{ty}/proc/f()\n{body}"), ty, "f");
+        assert!(
+            code.replace('\n', "; ").contains(want),
+            "{}{}: {}",
+            ty,
+            body,
+            code
+        );
+    }
+}
+
+#[test]
+fn a_field_no_declaration_allows_is_refused() {
+    let types = "var/datum/w/gw\n/datum/w\n\tvar/x\n\tvar/u\n\tvar/list/l\n/datum/w/proc/m()\n";
+    for (ty, body, name) in [
+        ("", "\treturn a.nonexistent\n", ".nonexistent"),
+        ("", "\ta.nonexistent = 1\n", ".nonexistent"),
+        ("", "\treturn a?.nonexistent\n", ".nonexistent"),
+        ("", "\ta?.nonexistent = 1\n", ".nonexistent"),
+        ("", "\ta?.nonexistent := 1\n", ".nonexistent"),
+        ("", "\treturn a:nonexistent\n", ":nonexistent"),
+        ("", "\treturn L.nonexistent\n", ".nonexistent"),
+        ("", "\treturn gw.nonexistent\n", ".nonexistent"),
+        ("", "\treturn a.l.nonexistent\n", ".nonexistent"),
+        ("", "\treturn a.m().nonexistent\n", ".nonexistent"),
+        ("", "\treturn L[1].nonexistent\n", ".nonexistent"),
+        ("", "\treturn get_step(a, 1).nonexistent\n", ".nonexistent"),
+        ("/datum/w", "\treturn src.nonexistent\n", ".nonexistent"),
+        ("", "\treturn u.type\n", ".type"),
+        ("", "\treturn u.x\n", ".x"),
+        ("", "\tu.nonexistent = 1\n", ".nonexistent"),
+        ("", "\treturn u:nonexistent\n", ":nonexistent"),
+        ("", "\treturn a.u.x\n", ".x"),
+        ("", "\treturn a:u.x\n", ".x"),
+        ("", "\treturn src.x\n", ".x"),
+        ("", "\treturn vars.len\n", ".len"),
+        ("", "\treturn global.vars.len\n", ".len"),
+        ("", "\tglobal.vars.len = 0\n", ".len"),
+        ("", "\treturn global.vars.nonexistent\n", ".nonexistent"),
+        ("", "\treturn callee.nonexistent\n", ".nonexistent"),
+    ] {
+        let code = format!("{types}{ty}/proc/g(datum/w/a, list/L, u)\n{body}");
+        assert_eq!(
+            compile_error_in(&code, ty),
+            format!("line 8: undefined variable: {name}"),
+            "{ty}{body}"
+        );
+    }
+    for (ty, body) in [
+        ("", "\treturn u:x\n"),
+        ("", "\treturn u:type\n"),
+        ("", "\treturn u?:x\n"),
+        ("", "\treturn a:x\n"),
+        ("", "\treturn global.vars:len\n"),
+        ("", "\tvar/list/G = global.vars\n\treturn G.len\n"),
+        ("", "\tvar/G[5]\n\treturn G.len\n"),
+        ("", "\treturn a.l.len\n"),
+        ("", "\treturn L[1].x\n"),
+        ("", "\treturn a.m().x\n"),
+        ("", "\treturn args.len\n"),
+        ("", "\treturn callee.args.len\n"),
+        ("", "\treturn callee.proc.name\n"),
+        ("", "\treturn callee.caller.name\n"),
+        ("", "\treturn world.contents.len\n"),
+        ("", "\treturn usr.ckey\n"),
+        ("", "\treturn get_step(usr, 1).x\n"),
+        ("", "\treturn (a || u).x\n"),
+        ("", "\treturn new /datum/w().x\n"),
+        ("", "\treturn \"abc\".len\n"),
+        ("", "\t. = a\n\treturn (.).x\n"),
+        ("/datum/w", "\treturn vars.len\n"),
+        ("/datum/w", "\treturn src.x\n"),
+        ("/atom", "\treturn appearance.loc\n"),
+    ] {
+        compile(
+            &format!("{types}{ty}/proc/f(datum/w/a, list/L, u)\n{body}"),
+            ty,
+            "f",
+        );
+    }
+}
+
+#[test]
+fn assign_into_through_a_safe_segment_with_several_calls_warns() {
+    let src = "/datum/t\n\tvar/v\n\tvar/datum/t/o\n/datum/t/proc/n() as /datum/t\n\treturn src\n\
+               /proc/f(datum/t/a)\n\ta?.n().n()?.o.v := 1\n\
+               /proc/h(datum/t/a)\n\treturn a?.n().n()?.v := 1\n";
+    for name in ["f", "h"] {
+        let bugs: Vec<_> = compiled_of(src, "", name, dmasm_compiler::ByondVersion::LATEST)
+            .byond_bugs
+            .into_iter()
+            .map(|bug| bug.id)
+            .collect();
+        assert_eq!(
+            bugs,
+            [dmasm_compiler::diagnostic::Id::ByondSafeAssignIntoTarget],
+            "{}",
+            name
+        );
+    }
+    let src = "/datum/t\n\tvar/v\n/datum/t/proc/n() as /datum/t\n\treturn src\n/proc/g(datum/t/a)\n\t*a?.n().n()?.v := 1\n";
+    assert!(compile_error(src).contains(": unsupported: "));
+}
+
+#[test]
+fn dereferences_of_non_static_scoped_variables_warn_before_516_1668() {
+    let src = "/datum/t\n\tvar/v\n\tvar/datum/t/o\n\
+               /proc/f(datum/t/a)\n\treturn *a::v\n\
+               /proc/g(datum/t/a)\n\treturn *a?.o::v\n\
+               /proc/h(datum/t/a)\n\t*a::v = 1\n\
+               /proc/r(datum/t/a)\n\treturn a::v\n";
+    let bugs = |name: &str, byond| -> Vec<_> {
+        compiled_of(src, "", name, byond)
+            .byond_bugs
+            .into_iter()
+            .map(|bug| bug.id)
+            .collect()
+    };
+    let old = dmasm_compiler::ByondVersion::new(515, 1637);
+    let deref = [dmasm_compiler::diagnostic::Id::ByondScopedVariableDeref];
+    for name in ["f", "g", "h"] {
+        assert_eq!(bugs(name, old), deref, "{name}");
+        assert!(
+            bugs(name, dmasm_compiler::ByondVersion::LATEST).is_empty(),
+            "{}",
+            name
+        );
+    }
+    assert!(bugs("r", old).is_empty());
+}
+
+#[test]
+fn updates_of_non_static_scoped_variables_warn() {
+    let src = "/datum/t\n\tvar/v\n\tvar/datum/t/o\n\tvar/static/datum/t/s\n\
+               /proc/f(datum/t/a)\n\ta::v++\n\
+               /proc/g(datum/t/a)\n\ta?.o::v += 1\n\
+               /proc/i(datum/t/a)\n\ta::v := 1\n\
+               /proc/j(datum/t/a)\n\ta::s::v++\n\
+               /proc/k(datum/t/a)\n\t/datum/t::v++\n\
+               /proc/h(datum/t/a)\n\treturn *a::v\n\
+               /proc/r(datum/t/a)\n\treturn a::v\n";
+    let update = dmasm_compiler::diagnostic::Id::ByondScopedVariableUpdate;
+    for byond in [
+        dmasm_compiler::ByondVersion::new(515, 1637),
+        dmasm_compiler::ByondVersion::new(516, 1689),
+    ] {
+        let bugs = |name: &str| -> Vec<_> {
+            compiled_of(src, "", name, byond)
+                .byond_bugs
+                .into_iter()
+                .map(|bug| bug.id)
+                .collect()
+        };
+        for name in ["f", "g", "i", "j", "k"] {
+            assert_eq!(bugs(name), [update], "{name} on {byond}");
+        }
+        assert!(!bugs("h").contains(&update), "h on {}", byond);
+        assert!(bugs("r").is_empty(), "r on {}", byond);
+    }
+}
+
+#[test]
+fn plain_assignments_to_non_static_scoped_variables_are_refused() {
+    for body in ["a::v = 1", "a?.o::v = 1", "return &a::v"] {
+        let src = format!("/datum/t\n\tvar/v\n\tvar/datum/t/o\n/proc/g(datum/t/a)\n\t{body}\n");
+        assert!(
+            compile_error(&src).contains("expected an assignable expression"),
+            "{body}: {}",
+            compile_error(&src)
+        );
+    }
+}
+
+#[test]
+fn assign_into_non_static_scoped_variables_through_safe_chains_warns() {
+    let src = "/datum/t\n\tvar/v\n\tvar/datum/t/o\n\tvar/static/datum/t/s\n\
+               /proc/f(datum/t/a)\n\ta?.o::v := 1\n\
+               /proc/h(datum/t/a)\n\ta?.o::s::v := 1\n\
+               /proc/i(datum/t/a)\n\treturn a?.o::v := 1\n";
+    for name in ["f", "h", "i"] {
+        let bugs: Vec<_> = compiled_of(src, "", name, dmasm_compiler::ByondVersion::LATEST)
+            .byond_bugs
+            .into_iter()
+            .map(|bug| bug.id)
+            .collect();
+        assert_eq!(
+            bugs,
+            [
+                dmasm_compiler::diagnostic::Id::ByondScopedVariableUpdate,
+                dmasm_compiler::diagnostic::Id::ByondSafeAssignIntoTarget
+            ],
+            "{}",
+            name
+        );
+    }
+    let src = "/datum/t\n\tvar/v\n\tvar/datum/t/o\n/proc/g(datum/t/a)\n\t*a?.o::v := 1\n";
+    assert!(compile_error(src).contains(": unsupported: "));
+}
+
+#[test]
+fn a_write_to_a_builtin_const_callee_var_is_refused() {
+    for body in [
+        "\tcallee.X = 1\n",
+        "\tcaller.X = 1\n",
+        "\tc.X = 1\n",
+        "\tc.X++\n",
+        "\tcallee?.X = 1\n",
+        "\tcallee?.X := 1\n",
+        "\tcallee::X++\n",
+        "\tcallee:X = 1\n",
+    ] {
+        for name in ["name", "line", "file", "desc", "category", "caller", "type"] {
+            let code = format!(
+                "/proc/g()\n\tvar/callee/c = callee\n{}",
+                body.replace('X', name)
+            );
+            assert_eq!(
+                compile_error_in(&code, ""),
+                format!("line 3: cannot change constant variable: {name}"),
+                "{body} {name}"
+            );
+        }
+    }
+    for body in [
+        "\tc.args = null\n",
+        "\tc.src = null\n",
+        "\tc.proc = null\n",
+        "\tc.usr = null\n",
+        "\tcallee.args = null\n",
+        "\tcallee.usr = null\n",
+        "\tcaller.src = null\n",
+        "\tu:name = 1\n",
+        "\tu:line = 1\n",
+        "\to:name = 1\n",
+        "\to.name = 1\n",
+    ] {
+        compile(
+            &format!("/proc/f(obj/o, u)\n\tvar/callee/c = callee\n{body}"),
+            "",
+            "f",
+        );
+    }
+    for body in ["\ta?.o::type := 1\n", "\ta?.o::type += 1\n"] {
+        let code = format!("/datum/t\n\tvar/v\n\tvar/datum/t/o\n/proc/g(datum/t/a)\n{body}");
+        assert_eq!(
+            compile_error_in(&code, ""),
+            "line 5: cannot change constant variable: type",
+            "{body}"
+        );
+    }
+}
+
+const WORLD_CONSTANTS: [&str; 22] = [
+    "area",
+    "byond_build",
+    "byond_version",
+    "cache_lifespan",
+    "contents",
+    "cpu",
+    "host",
+    "icon_size",
+    "map_cpu",
+    "map_format",
+    "movement_mode",
+    "port",
+    "process",
+    "reachable",
+    "realtime",
+    "system_type",
+    "tick_usage",
+    "timeofday",
+    "timezone",
+    "turf",
+    "url",
+    "view",
+];
+
+const CLIENT_CONSTANTS: [&str; 14] = [
+    "address",
+    "authenticate",
+    "bound_height",
+    "bound_width",
+    "bound_x",
+    "bound_y",
+    "bounds",
+    "byond_build",
+    "byond_version",
+    "computer_id",
+    "connection",
+    "gender",
+    "inactivity",
+    "timezone",
+];
+
+#[test]
+fn a_write_to_a_builtin_const_world_or_client_var_is_refused() {
+    let mut cases = vec![];
+    for name in WORLD_CONSTANTS {
+        cases.push(("", format!("\tworld.{name} = 1\n"), name));
+        cases.push(("", format!("\tworld.{name}++\n"), name));
+        cases.push(("", format!("\tworld.{name} += 1\n"), name));
+        cases.push(("", format!("\tworld?.{name} = 1\n"), name));
+        cases.push(("", format!("\tworld:{name} = 1\n"), name));
+        cases.push(("/world", format!("\t{name} = 1\n"), name));
+    }
+    for name in CLIENT_CONSTANTS {
+        cases.push(("", format!("\tc.{name} = 1\n"), name));
+        cases.push(("", format!("\tc.{name} ||= 1\n"), name));
+        cases.push(("/client", format!("\t{name} = 1\n"), name));
+    }
+    for (ty, body, name) in [
+        ("", "\tm.locs = null\n".to_owned(), "locs"),
+        ("", "\tm.locs += 1\n".to_owned(), "locs"),
+        ("/atom/movable", "\tlocs = null\n".to_owned(), "locs"),
+        ("", "\tu:locs = 1\n".to_owned(), "locs"),
+        ("", "\tu:cpu = 1\n".to_owned(), "cpu"),
+        ("", "\tu:timezone = 1\n".to_owned(), "timezone"),
+        ("", "\tm:cpu = 1\n".to_owned(), "cpu"),
+        ("", "\tl[1].cpu = 1\n".to_owned(), "cpu"),
+        ("", "\tl[1]?.locs = 1\n".to_owned(), "locs"),
+        ("", "\tu?:cpu = 1\n".to_owned(), "cpu"),
+    ] {
+        cases.push((ty, body, name));
+    }
+    for (ty, body, name) in cases {
+        let code = format!("{ty}/proc/g(client/c, atom/movable/m, list/l, u)\n{body}");
+        assert_eq!(
+            compile_error_in(&code, ty),
+            format!("line 2: cannot change constant variable: {name}"),
+            "{ty} {body}"
+        );
+    }
+}
+
+#[test]
+fn a_builtin_const_name_another_type_declares_writable_is_written_through_colon() {
+    for body in [
+        "\tu:view = 1\n",
+        "\tu:contents = 1\n",
+        "\tu:gender = 1\n",
+        "\tu:bound_x = 1\n",
+        "\tu:x = 1\n",
+        "\tu:loc = null\n",
+        "\tu?:view = 1\n",
+        "\tl[1].x = 1\n",
+        "\tt:bound_x = 1\n",
+        "\tt?:x = 1\n",
+        "\tc?:bound_x = 1\n",
+        "\tcallee?:name = 1\n",
+        "\tc.view = 1\n",
+        "\tc.dir = 1\n",
+        "\tworld.fps = 1\n",
+        "\tworld.address = 1\n",
+        "\tworld.contents[1] = 1\n",
+        "\tworld.contents.len = 0\n",
+        "\tworld.contents.Add(1)\n",
+        "\treturn world.view + world.cpu\n",
+    ] {
+        compile(
+            &format!("/proc/f(client/c, turf/t, list/l, u)\n{body}"),
+            "",
+            "f",
+        );
+    }
+    for name in ["thing_view", "url", "port"] {
+        compile(
+            &format!("/datum/thing\n\tvar/{name}\n/proc/f(u)\n\tu:{name} = 1\n"),
+            "",
+            "f",
+        );
+    }
+}
+
+#[test]
+fn a_builtin_const_world_var_is_read_from_the_world_not_folded() {
+    let code = compile(
+        "/world\n\tview = 7\n\ticon_size = 64\n/proc/f()\n\treturn world.view + world.icon_size\n",
+        "",
+        "f",
+    );
+    assert_has(
+        &code,
+        &[
+            "GetVar cache = world; cache[\"view\"]",
+            "GetVar cache[\"icon_size\"]",
+            "Add",
+        ],
+    );
+    let code = compile(
+        "/world\n\tview = 7\n/world/proc/f()\n\treturn view\n",
+        "/world",
+        "f",
+    );
+    assert_has(&code, &["GetVar cache = src; cache[\"view\"]"]);
+}
+
+#[test]
+fn a_write_to_a_position_var_is_refused_unless_the_atom_is_movable() {
+    for ty in ["/atom", "/turf", "/area"] {
+        for name in ["loc", "x", "y", "z", "pixloc"] {
+            for body in [
+                format!("\t{name} = null\n"),
+                format!("\tsrc.{name} = null\n"),
+                format!("\ta.{name} = null\n"),
+                format!("\ta.{name}++\n"),
+                format!("\ta?.{name} = null\n"),
+                format!("\ta?.{name} ||= null\n"),
+                format!("\ta:{name} = null\n"),
+                format!("\treturn &a.{name}\n"),
+            ] {
+                let code = format!("{ty}/proc/g({}/a)\n{body}", &ty[1..]);
+                assert_eq!(
+                    compile_error_in(&code, ty),
+                    format!("line 2: cannot change constant variable: {name}"),
+                    "{ty} {body}"
+                );
+            }
+        }
+    }
+    for ty in ["/atom/movable", "/obj", "/mob"] {
+        for name in ["loc", "x", "y", "z", "pixloc"] {
+            for body in [
+                format!("\t{name} = null\n"),
+                format!("\tsrc.{name} = null\n"),
+                format!("\ta.{name} = null\n"),
+                format!("\ta.{name}++\n"),
+                format!("\ta?.{name} = null\n"),
+                format!("\treturn &a.{name}\n"),
+            ] {
+                compile(&format!("{ty}/proc/f({}/a)\n{body}", &ty[1..]), ty, "f");
+            }
+        }
+    }
+}
+
+#[test]
+fn del_clears_a_builtin_field_only_where_it_is_writable() {
+    for (ty, body, clears) in [
+        ("", "\tdel a.loc\n", false),
+        ("", "\tdel t.loc\n", false),
+        ("", "\tdel t?.loc\n", false),
+        ("", "\tdel world.contents\n", false),
+        ("", "\tdel m.locs\n", false),
+        ("", "\tdel u:locs\n", false),
+        ("/turf", "\tdel loc\n", false),
+        ("", "\tdel m.loc\n", true),
+        ("", "\tdel t?:loc\n", true),
+        ("/obj", "\tdel loc\n", true),
+    ] {
+        let code = compile(
+            &format!("{ty}/proc/f(atom/a, turf/t, atom/movable/m, u)\n{body}"),
+            ty,
+            "f",
+        );
+        assert_eq!(code.contains("SetVar"), clears, "{ty} {body}\n{code}");
+    }
+}
+
+#[test]
+fn a_static_or_const_local_used_before_its_declaration_is_unsupported() {
+    let types = "var/S = 1\nvar/const/CG = 5\n/datum/w\n\tvar/x\n\tvar/mv\n";
+    for (ty, code) in [
+        ("", "/proc/g()\n\tS = 1\n\tvar/static/S\n"),
+        (
+            "",
+            "/proc/g()\n\tvar/q = CG + 1\n\tvar/static/CG\n\treturn q\n",
+        ),
+        (
+            "",
+            "/proc/g()\n\tfor(S2 in list(1))\n\t\treturn\n\tvar/static/datum/w/S2\n",
+        ),
+        ("", "/proc/g()\n\tdel K\n\tvar/const/K = 3\n"),
+        ("", "/proc/g()\n\tworld << usr\n\tvar/static/usr\n"),
+        ("", "/proc/g()\n\tS.x = 1\n\tvar/static/S\n"),
+        ("", "/proc/g()\n\tS:x = 1\n\tvar/static/S\n"),
+        ("", "/proc/g()\n\tvar/A = T, static/T = 2\n\treturn A\n"),
+        ("", "/proc/g(a = T)\n\tvar/static/T = 1\n\treturn a\n"),
+        (
+            "",
+            "/proc/g()\n\tS = 1\n\ttry\n\t\tthrow 1\n\tcatch(var/static/S)\n",
+        ),
+        ("", "/proc/g()\n\tif (S)\n\t\treturn S\n\tvar/static/S\n"),
+        (
+            "/datum/w",
+            "/datum/w/proc/g()\n\tmv = 2\n\tvar/static/mv = 1\n",
+        ),
+    ] {
+        let error = compile_error_in(&format!("{types}{code}"), ty);
+        assert!(error.contains("unsupported: "), "{}: {}", code, error);
+    }
+    for code in [
+        "/proc/g()\n\tvar/static/T = 1\n\treturn T\n",
+        "/proc/g()\n\tvar/static/T = 1, A = T\n\treturn A\n",
+        "/proc/g()\n\tif (S)\n\t\tvar/static/T = 1\n\treturn S\n",
+        "/proc/g()\n\tS = 1\n\tif (S)\n\t\tvar/static/S = 2\n",
+    ] {
+        compile(&format!("{types}{code}"), "", "g");
+    }
+}
+
+#[test]
+fn a_user_const_leaves_a_builtin_const_name_constant() {
+    let types =
+        "/datum/q\n\tvar/const/locs = 3\n\tvar/const/tick_usage = 3\n\tvar/const/realtime = 3\n";
+    for name in ["locs", "tick_usage", "realtime"] {
+        assert_eq!(
+            compile_error_in(&format!("{types}/proc/g(u)\n\tu?:{name} = 1\n"), ""),
+            format!("line 6: cannot change constant variable: {name}"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_for_loop_over_a_constant_field_is_refused() {
+    let types = "/datum/w\n\tvar/y\n";
+    for (body, name) in [
+        ("\tfor(a.type in l)\n\t\tworld.log << 1\n", "type"),
+        ("\tfor(a.vars in l)\n\t\tworld.log << 1\n", "vars"),
+        ("\tfor(callee.name in l)\n\t\tworld.log << 1\n", "name"),
+    ] {
+        let code = format!("{types}/proc/g(datum/w/a, list/l)\n{body}");
+        assert_eq!(
+            compile_error_in(&code, ""),
+            format!("line 4: cannot change constant variable: {name}"),
+            "{body}"
+        );
+    }
+    for body in [
+        "\tfor(a.y in l)\n\t\tworld.log << 1\n",
+        "\tfor(callee.args in l)\n\t\tworld.log << 1\n",
+    ] {
+        compile(
+            &format!("{types}/proc/f(datum/w/a, list/l)\n{body}"),
+            "",
+            "f",
+        );
+    }
+}
+
+#[test]
+fn a_for_loop_over_an_undefined_field_is_refused() {
+    let types = "var/gm\n/datum/w\n\tvar/y\n\tvar/datum/w/next\n";
+    for (body, name) in [
+        (
+            "\tfor(a.nonexistent in l)\n\t\tworld.log << 1\n",
+            ".nonexistent",
+        ),
+        (
+            "\tfor(a.next.nonexistent in l)\n\t\tworld.log << 1\n",
+            ".nonexistent",
+        ),
+        (
+            "\tfor(a:nonexistent in l)\n\t\tworld.log << 1\n",
+            ":nonexistent",
+        ),
+        ("\tfor(u.y in l)\n\t\tworld.log << 1\n", ".y"),
+        (
+            "\tfor(undefinedthing in l)\n\t\tworld.log << 1\n",
+            "undefinedthing",
+        ),
+    ] {
+        let code = format!("{types}/proc/g(datum/w/a, u, list/l)\n{body}");
+        assert_eq!(
+            compile_error_in(&code, ""),
+            format!("line 6: undefined variable: {name}"),
+            "{body}"
+        );
+    }
+    for body in [
+        "\tfor(a.y in l)\n\t\tworld.log << 1\n",
+        "\tfor(u:y in l)\n\t\tworld.log << 1\n",
+        "\tfor(global.gm in world)\n\t\tworld.log << 1\n",
+    ] {
+        compile(
+            &format!("{types}/proc/f(datum/w/a, u, list/l)\n{body}"),
+            "",
+            "f",
+        );
+    }
+}
+
+#[test]
+fn a_safe_loop_variable_is_refused_where_its_assignment_is() {
+    let types = "/datum/q\n\tvar/plain\n\tvar/datum/q/next\n\tproc/f()\n\t\treturn src\n";
+    for (body, error) in [
+        (
+            "\tfor (a?.type in l)\n",
+            "line 7: cannot change constant variable: type",
+        ),
+        (
+            "\tfor (a?.next.vars in l)\n",
+            "line 7: cannot change constant variable: vars",
+        ),
+        (
+            "\tfor (a?.f() in l)\n",
+            "line 7: expected an assignable expression",
+        ),
+        (
+            "\tfor (a?.missing in l)\n",
+            "line 7: undefined variable: .missing",
+        ),
+    ] {
+        let code = format!("{types}/proc/g(datum/q/a, list/l)\n{body}\t\treturn\n");
+        assert_eq!(compile_error(&code), error, "{body}");
+    }
+}
+
+fn loop_error_on_516(types: &str, params: &str, head: &str, build: u32) -> Option<String> {
+    let code = format!("{types}/proc/f({params})\n\tfor ({head})\n\t\treturn\n");
+    error_on_516(&code, build)
+}
+
+fn is_unsupported(error: &Option<String>) -> bool {
+    error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("unsupported: "))
+}
+
+#[test]
+fn a_range_loop_variable_that_needs_code_is_unsupported() {
+    let types =
+        "/datum/w\n\tvar/y\n\tvar/datum/w/n\n\tvar/list/l\n/proc/g()\n\treturn new /datum/w\n";
+    let error = |head: &str, build| loop_error_on_516(types, "datum/w/a, list/l, b", head, build);
+    for head in [
+        "l[1] = 1 to 3",
+        "a.l[a.y] in 1 to 3 step 2",
+        "g().y = 1 to 3",
+        "*a.n.y = 1 to 3",
+    ] {
+        assert!(is_unsupported(&error(head, 1667)), "{}", head);
+    }
+    for head in [
+        "l[1] = 1 to 3",
+        "g().y = 1 to 3",
+        "a?.y = 1 to 3",
+        "l?[1] = 1 to 3 step 2",
+        "a.n?.y = 1 to 3",
+        "(a?.y) = 1 to 3",
+        "a?.y in 1 to 3 step 2",
+        "l?[1] in 1 to 3",
+        "a?.n.y in 1 to 3",
+        "b = 1 to 3 step b = 2",
+        "var/i = 1 to 3 step b += 1",
+    ] {
+        assert!(is_unsupported(&error(head, 1689)), "{}", head);
+    }
+    for head in [
+        "a.y = 1 to 3",
+        "a.n.y in 1 to 3",
+        "*a.n.y = 1 to 3",
+        "null = 1 to 3",
+    ] {
+        assert_eq!(error(head, 1689), None, "{}", head);
+    }
+}
+
+#[test]
+fn a_key_value_loop_refuses_what_its_stores_refuse() {
+    let types = "/datum/w\n\tvar/y\n\tvar/datum/w/n\n\tproc/g()\n\t\treturn src\n";
+    for (head, error) in [
+        ("a.type, b", "line 7: cannot change constant variable: type"),
+        ("b, a.vars", "line 7: cannot change constant variable: vars"),
+        ("a.g(), b", "line 7: expected an assignable expression"),
+        ("b, a.g()", "line 7: expected an assignable expression"),
+        (
+            "a?.type, b",
+            "line 7: cannot change constant variable: type",
+        ),
+    ] {
+        let code =
+            format!("{types}/proc/g(datum/w/a, list/l, b)\n\tfor ({head} in l)\n\t\treturn\n");
+        assert_eq!(compile_error(&code), error, "{head}");
+    }
+    for head in ["b, a?.y", "b, l?[1]"] {
+        let error = loop_error_on_516(types, "datum/w/a, list/l, b", &format!("{head} in l"), 1689);
+        assert!(is_unsupported(&error), "{}", head);
+    }
+}
+
+#[test]
+fn a_key_value_loop_value_that_needs_code_before_516_1670_is_unsupported() {
+    let types = "/datum/w\n\tvar/y\n\tvar/list/l\n/proc/g()\n\treturn new /datum/w\n";
+    let error = |head: &str, build| {
+        loop_error_on_516(
+            types,
+            "datum/w/a, list/l, b",
+            &format!("{head} in l"),
+            build,
+        )
+    };
+    for head in ["b, l[1]", "b, g().y", "b, a.l[2]"] {
+        assert!(is_unsupported(&error(head, 1669)), "{}", head);
+        assert_eq!(error(head, 1670), None, "{}", head);
+    }
+    for head in ["l[1], b", "g().y, b", "b, a.y"] {
+        assert_eq!(error(head, 1669), None, "{}", head);
+    }
+}
+
+#[test]
+fn a_dereferenced_list_element_as_a_loop_variable_is_unsupported() {
+    let types = "/datum/w\n\tvar/y\n\tvar/datum/w/n\n\tvar/list/l\n";
+    for head in [
+        "*l[1] in l",
+        "*a.l[1] in l",
+        "*(a.l[1]) as anything in l",
+        "*a.l[1] = 1 to 3",
+        "*a.n.l[1] in 1 to 3",
+        "b, *a.l[1] in l",
+        "*a.l[1], b in l",
+    ] {
+        for build in [1667, 1668, 1689] {
+            let error = loop_error_on_516(types, "datum/w/a, list/l, b", head, build);
+            assert!(is_unsupported(&error), "{} on {}: {:?}", head, build, error);
+        }
+    }
+}
+
+fn error_on_516(code: &str, build: u32) -> Option<String> {
+    let ctx = dreammaker::Context::default();
+    let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), code.to_owned());
+    let mut parser = dreammaker::Parser::new(&ctx, pp);
+    parser.enable_procs();
+    let tree = parser.parse_object_tree();
+    let value = tree
+        .root()
+        .get()
+        .procs
+        .get("f")
+        .unwrap()
+        .value
+        .last()
+        .unwrap();
+    let source = ProcSource {
+        tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
+        ty: tree.root(),
+        name: "f",
+        value,
+        file: "test.dm",
+        debug_info: false,
+        index: None,
+        byond: dmasm_compiler::ByondVersion::new(516, build),
+        file_names: None,
+    };
+    compile_proc(&source).err().map(|e| match e {
+        dmasm_compiler::compiler::CompileError::AtLine(_, e) => e.to_string(),
+        e => e.to_string(),
+    })
+}
+
+fn refused_on_516(code: &str, build: u32) -> bool {
+    error_on_516(code, build).is_some()
+}
+
+const DEREFERENCED_CALLS: &str =
+    "/datum/w\n\tvar/p\n\tvar/list/l\n\tproc/g()\n\t\treturn src\n/proc/h(a)\n\treturn a\n";
+
+fn loop_refused(head: &str, build: u32) -> bool {
+    let code =
+        format!("{DEREFERENCED_CALLS}/proc/f(datum/w/a, b, list/l)\n\tfor ({head})\n\t\treturn\n");
+    refused_on_516(&code, build)
+}
+
+#[test]
+fn a_dereferenced_proc_call_as_a_loop_place_is_refused() {
+    for place in ["*h(a)", "*a.g()", "*.()", "*l.Copy()", "*global.h(a)"] {
+        for head in [
+            format!("{place} = 1 to 3"),
+            format!("b, {place} in l"),
+            format!("{place}, b in l"),
+            format!("{place} in l"),
+        ] {
+            assert!(loop_refused(&head, 1689), "{}", head);
+            assert!(loop_refused(&head, 1667), "{}", head);
+        }
+    }
+    for place in ["*length(l)", "*(a).g()", "*a.g().p"] {
+        for head in [format!("{place}, b in l"), format!("{place} in l")] {
+            assert!(!loop_refused(&head, 1689), "{}", head);
+            assert!(loop_refused(&head, 1667), "{}", head);
+        }
+    }
+}
+
+#[test]
+fn a_computed_dereferenced_range_variable_is_refused() {
+    for place in [
+        "*h(a).p",
+        "*a.g().p",
+        "*a.l[1].p",
+        "*length(l)",
+        "*(a).g()",
+        "*(a.g())",
+        "*.().p",
+        "*call(a, \"g\")()",
+        "*pick(l)",
+        "*new /datum/w()",
+        "*list(1)",
+    ] {
+        let range = format!("{place} = 1 to 3");
+        let key_value = format!("b, {place} in l");
+        assert!(loop_refused(&range, 1689), "{}", range);
+        assert!(loop_refused(&range, 1667), "{}", range);
+        assert!(!loop_refused(&key_value, 1689), "{}", key_value);
+        assert!(loop_refused(&key_value, 1667), "{}", key_value);
+    }
+    for head in ["*a.p = 1 to 3", "b, *a.p in l"] {
+        assert!(!loop_refused(head, 1689), "{}", head);
+        assert!(loop_refused(head, 1667), "{}", head);
+    }
+}
+
+#[test]
+fn a_constant_field_as_a_loop_variable_is_refused() {
+    let cases = [
+        (
+            "/turf",
+            "/turf/proc/g()\n\tfor (src.x in 1 to 3)\n\t\treturn\n",
+        ),
+        ("", "/proc/g()\n\tfor (world.view in 1 to 3)\n\t\treturn\n"),
+        ("", "/proc/g(turf/T)\n\tfor (T.x in 1 to 3)\n\t\treturn\n"),
+        ("", "/proc/g(turf/T)\n\tfor (T.x = 1 to 3)\n\t\treturn\n"),
+        ("", "/proc/g(T)\n\tfor (T:cpu in 1 to 3)\n\t\treturn\n"),
+        (
+            "",
+            "/proc/g(datum/D)\n\tfor (D.type in 1 to 3)\n\t\treturn\n",
+        ),
+        (
+            "",
+            "/proc/g(list/l)\n\tfor (world.contents in l)\n\t\treturn\n",
+        ),
+        (
+            "",
+            "/proc/g(turf/T, b, list/l)\n\tfor (b, T.x in l)\n\t\treturn\n",
+        ),
+        (
+            "",
+            "/proc/g(turf/T, b, list/l)\n\tfor (T.x, b in l)\n\t\treturn\n",
+        ),
+        (
+            "",
+            "/proc/g(datum/D, b, list/l)\n\tfor (b, D.type in l)\n\t\treturn\n",
+        ),
+    ];
+    for (ty, code) in cases {
+        let error = compile_error_in(code, ty);
+        assert!(
+            error.contains("cannot change constant variable"),
+            "{}: {}",
+            code,
+            error
+        );
+    }
+}
+
+#[test]
+fn a_range_loop_step_dreammaker_misreads_is_unsupported() {
+    use dmasm_compiler::diagnostic::Id;
+    let types = "/datum/w\n\tvar/n\n\tvar/list/l\n\tproc/h()\n\t\treturn 2\n";
+    let bugs = |step: &str| -> Vec<Id> {
+        let code = format!(
+            "{types}/proc/f(datum/w/d, list/l, s)\n\tfor (var/i = 1 to 10 step {step})\n\t\treturn\n"
+        );
+        compiled_of(&code, "", "f", dmasm_compiler::ByondVersion::LATEST)
+            .byond_bugs
+            .iter()
+            .map(|bug| bug.id)
+            .collect()
+    };
+    for step in ["2", "d.n", "l?[2]", "l[1].n", "(l)[1]", "d?.h()"] {
+        assert_eq!(bugs(step), [], "{step}");
+    }
+    for step in [
+        "s = 2",
+        "d.n += 1",
+        "d.h()",
+        "d:h()",
+        "..()",
+        ".()",
+        "l[2]",
+        "d.l[1]",
+        "s++",
+        "d.n--",
+        "\"ab\"[1]",
+    ] {
+        let code =
+            format!("{types}/proc/g(datum/w/d, list/l, s)\n\tfor (var/i = 1 to 10 step {step})\n\t\treturn\n");
+        assert!(
+            compile_error(&code).starts_with("line 7: unsupported: "),
+            "{step}: {}",
+            compile_error(&code)
+        );
+    }
+}
+
+#[test]
+fn a_sized_declaration_with_a_value_builds_its_sizes_after_it() {
+    use dmasm_compiler::diagnostic::Id;
+    let code = "/proc/g(a)\n\treturn a\n/proc/f()\n\tvar/L[g(1)] = list(1)\n\treturn L\n";
+    let code = compile(code, "", "f");
+    let lines: Vec<_> = code.lines().take(6).collect();
+    assert_eq!(
+        lines,
+        [
+            "PushInt 1",
+            "NewList 1",
+            "SetVar local(0)",
+            "PushInt 1",
+            "CallGlob 1 /proc/g",
+            "EmptyList"
+        ],
+        "{code}"
+    );
+    let bugs = |body: &str| -> Vec<Id> {
+        let code = format!("/proc/g(a)\n\treturn a\n/proc/f()\n{body}");
+        compiled_of(&code, "", "f", dmasm_compiler::ByondVersion::LATEST)
+            .byond_bugs
+            .iter()
+            .map(|bug| bug.id)
+            .collect()
+    };
+    assert_eq!(bugs("\tvar/L[g(1)] = list(1)\n"), []);
+    assert_eq!(
+        bugs("\tfor (var/i in 1 to 3)\n\t\tvar/L[g(1)] = list(i)\n"),
+        [Id::ByondSizedListLeftOnStack]
+    );
+}
+
+fn compile_f_on(code: &str, byond: dmasm_compiler::ByondVersion) -> Result<String, String> {
+    let ctx = dreammaker::Context::default();
+    byond.read_as(&ctx);
+    let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), code.to_owned());
+    let mut parser = dreammaker::Parser::new(&ctx, pp);
+    parser.enable_procs();
+    let tree = parser.parse_object_tree();
+    let value = tree.root().get().procs["f"].value.last().unwrap();
+    let source = ProcSource {
+        tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
+        ty: tree.root(),
+        name: "f",
+        value,
+        file: "test.dm",
+        debug_info: false,
+        index: None,
+        byond,
+        file_names: None,
+    };
+    compile_proc(&source)
+        .map(|compiled| dmasm_bytecode::format(&compiled.nodes))
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn locals_named_after_built_in_variables_are_refused() {
+    let b516 = dmasm_compiler::ByondVersion::LATEST;
+    let b515 = dmasm_compiler::ByondVersion::new(515, 1647);
+    for decl in [
+        "var/src",
+        "var/usr = 1",
+        "var/args",
+        "var/world",
+        "var/null",
+        "var/const/src = 1",
+        "for (var/src in list())",
+        "for (var/world = 1 to 2)",
+    ] {
+        let code = format!("/proc/f()\n\t{}\n", decl);
+        for byond in [b516, b515] {
+            let error = compile_f_on(&code, byond).expect_err(&code);
+            assert!(error.contains("built-in variable"), "{}: {}", code, error);
+        }
+    }
+    let error = compile_f_on("/proc/f()\n\tfor (var/args, v in list())\n", b516).unwrap_err();
+    assert!(error.contains("built-in variable"), "{}", error);
+    for decl in ["var/caller", "var/callee = 1"] {
+        let code = format!("/proc/f()\n\t{}\n", decl);
+        assert!(compile_f_on(&code, b516).is_err(), "{}", code);
+        assert!(compile_f_on(&code, b515).is_ok(), "{}", code);
+    }
+    for decl in [
+        "var/static/usr = 1",
+        "var/global/src",
+        "var/static/caller",
+        "var/dot",
+    ] {
+        let code = format!("/proc/f()\n\t{}\n", decl);
+        assert!(compile_f_on(&code, b516).is_ok(), "{}", code);
+    }
+}
+
+#[test]
+fn a_static_or_const_loop_variable_is_unsupported() {
+    for head in [
+        "var/static/q in 1 to 3",
+        "var/static/q = 1 to 3",
+        "var/static/q in l",
+        "var/const/q in l",
+        "var/static/q, b in l",
+    ] {
+        for build in [1667, 1689] {
+            let error = loop_error_on_516("", "list/l, b", head, build);
+            assert!(is_unsupported(&error), "{} on {}: {:?}", head, build, error);
+        }
+    }
+}
+
+#[test]
+fn a_dereferenced_relative_call_or_early_proc_result_as_a_loop_variable_is_unsupported() {
+    let types = "/datum/w\n\tvar/p\n";
+    for (head, builds) in [
+        ("*..() in l", &[1667, 1689][..]),
+        ("b, *..() in l", &[1667, 1689][..]),
+        ("*..(), b in l", &[1667, 1689][..]),
+        ("*length(l) in l", &[1667][..]),
+        ("*pick(l) in l", &[1667][..]),
+        ("*istype(a) in l", &[1667][..]),
+    ] {
+        for &build in builds {
+            let error = loop_error_on_516(types, "datum/w/a, list/l, b", head, build);
+            assert!(is_unsupported(&error), "{} on {}: {:?}", head, build, error);
+        }
+    }
+    for head in ["*a.p in l", "*a in l", "*length(l) in l"] {
+        assert_eq!(
+            loop_error_on_516(types, "datum/w/a, list/l, b", head, 1689),
+            None,
+            "{}",
+            head
+        );
+    }
+}
+
+#[test]
+fn input_followed_by_two_in_lists_is_unsupported() {
+    let error = compile_error("/proc/g(list/L, list/M)\n\treturn input(\"x\") in L in M\n");
+    assert!(error.starts_with("line 2: unsupported: "), "{}", error);
+    compile(
+        "/proc/f(list/L, list/M)\n\treturn input(\"x\") in (L in M)\n",
+        "",
+        "f",
+    );
+}
+
+#[test]
+fn a_text_macro_directly_followed_by_a_digit_is_unsupported() {
+    for text in ["[n]\\th1", "[n]\\red2"] {
+        let error = compile_error(&format!("/proc/g(n)\n\treturn \"{text}\"\n"));
+        assert!(
+            error.starts_with("line 2: unsupported: "),
+            "{}: {}",
+            text,
+            error
+        );
+    }
+    for text in ["\\n1", "\\t1", "[n]\\th", "[n]\\th "] {
+        compile(&format!("/proc/f(n)\n\treturn \"{text}\"\n"), "", "f");
+    }
+}
+
+const SAFE_TYPES: &str = "/datum/w\n\tvar/v\n\tvar/x\n\tvar/datum/w/o\n\tvar/list/l\n\tvar/static/sv\n\tproc/g()\n\t\treturn src\n";
+
+#[test]
+fn an_assign_into_through_a_dereferenced_safe_chain_is_unsupported() {
+    for target in ["*a?.o", "*a?.o.x", "*a?.o?.x"] {
+        let error = compile_error(&format!(
+            "{SAFE_TYPES}/proc/g(datum/w/a)\n\t{target} := 1\n"
+        ));
+        assert!(error.contains(": unsupported: "), "{}: {}", target, error);
+    }
+    compile(
+        &format!("{SAFE_TYPES}/proc/f(datum/w/a)\n\ta?.o.x := 1\n"),
+        "",
+        "f",
+    );
+}
+
+#[test]
+fn an_assign_into_a_static_through_a_safe_scoped_chain_is_unsupported() {
+    let error = compile_error(&format!(
+        "{SAFE_TYPES}/proc/g(datum/w/a)\n\ta?.o::o::sv := 1\n"
+    ));
+    assert!(error.contains(": unsupported: "), "{}", error);
+    compile(
+        &format!("{SAFE_TYPES}/proc/f(datum/w/a)\n\ta?.o::sv := 1\n"),
+        "",
+        "f",
+    );
+    compile(
+        &format!("{SAFE_TYPES}/proc/f(datum/w/a)\n\ta?.o.sv := 1\n"),
+        "",
+        "f",
+    );
+}
+
+#[test]
+fn del_through_a_computed_pointer_is_unsupported() {
+    let types = "/datum/w\n\tvar/v\n\tvar/datum/w/o\n\tvar/list/l\n\tvar/static/sv\n\tproc/g()\n\t\treturn src\n/proc/f()\n\treturn 1\n";
+    for target in [
+        "*(a?.v)",
+        "*a?.v++",
+        "*++a?.v",
+        "*(a?.v++)",
+        "*-a?.v",
+        "*a?.l[1]++",
+        "*a?.g().v++",
+        "*++a?.o::sv",
+        "*(f())",
+        "*-f()",
+        "*(a.g())",
+        "*(p + 1)",
+        "*(p ? p : i)",
+        "*(p || i)",
+        "*(p)",
+        "*p++",
+        "*a.v++",
+        "*(p++)",
+        "*++p",
+        "*-p",
+        "*(&a.v)",
+    ] {
+        let code = format!("{types}/proc/g(datum/w/a, p, i)\n\tdel {target}\n");
+        let error = compile_error(&code);
+        assert!(error.contains(": unsupported: "), "{}: {}", target, error);
+    }
+    for target in ["*p", "*a.v", "*a?.v", "a?.v", "a.o.v"] {
+        compile(
+            &format!("{types}/proc/h(datum/w/a, p, i)\n\tdel {target}\n"),
+            "",
+            "h",
+        );
+    }
+}
+
+#[test]
+fn a_reference_of_a_dereference_before_516_1668_is_unsupported() {
+    let code = "/datum/w\n\tvar/v\n/proc/f(datum/w/a, p)\n\treturn &*a.v\n";
+    let old = compile_f_on(code, dmasm_compiler::ByondVersion::new(516, 1667)).unwrap_err();
+    assert!(old.contains("unsupported: "), "{}", old);
+    compile_f_on(code, dmasm_compiler::ByondVersion::new(516, 1668)).unwrap();
+}
+
+#[test]
+fn del_of_a_colon_field_named_after_a_constant_somewhere_is_unsupported() {
+    let types = "/datum/q\n\tvar/realtime\n";
+    let error = compile_error(&format!("{types}/proc/g(client/c)\n\tdel c:realtime\n"));
+    assert!(error.contains(": unsupported: "), "{}", error);
+    compile(&format!("{types}/proc/f(client/c)\n\tdel c:key\n"), "", "f");
+    compile("/proc/f(u)\n\tdel u:realtime\n", "", "f");
+}
+
+#[test]
+fn a_typed_colon_lookup_falling_back_to_another_types_static_is_unsupported() {
+    let types = "/zz\n\tvar/static/CGI = 1\n\tvar/const/KK = 2\n\tvar/plain\n";
+    for read in ["x:CGI", "x:KK"] {
+        let error = compile_error(&format!("{types}/proc/g(atom/x)\n\treturn {read}\n"));
+        assert!(error.contains(": unsupported: "), "{}: {}", read, error);
+    }
+    for (params, read) in [
+        ("obj/O", "O:key"),
+        ("atom/x", "x:plain"),
+        ("u", "u:CGI"),
+        ("list/l", "l:CGI"),
+    ] {
+        compile(
+            &format!("{types}/proc/f({params})\n\treturn {read}\n"),
+            "",
+            "f",
+        );
+    }
+}
+
+#[test]
+fn a_world_reparenting_an_engine_type_is_unsupported() {
+    for ty in ["/atom", "/mob", "/obj", "/turf", "/area", "/image"] {
+        let error = compile_error(&format!(
+            "/datum/zz\n{ty}\n\tparent_type = /datum/zz\n/proc/g()\n\treturn 1\n"
+        ));
+        assert!(error.contains("unsupported: "), "{}: {}", ty, error);
+    }
+    compile(
+        "/client\n\tparent_type = /datum\n/proc/f()\n\treturn 1\n",
+        "",
+        "f",
+    );
+}
+
+fn leniency_warnings(
+    code: &str,
+    byond: dmasm_compiler::ByondVersion,
+) -> Vec<dmasm_compiler::diagnostic::Id> {
+    let ctx = dreammaker::Context::default();
+    byond.read_as(&ctx);
+    let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), code.to_owned());
+    let mut parser = dreammaker::Parser::new(&ctx, pp);
+    parser.enable_procs();
+    let tree = parser.parse_object_tree();
+    let value = tree.root().get().procs["f"].value.last().unwrap();
+    let source = ProcSource {
+        tree: &tree,
+        order: &dmasm_compiler::compiler::VisitingOrder::new(&tree),
+        ty: tree.root(),
+        name: "f",
+        value,
+        file: "test.dm",
+        debug_info: false,
+        index: None,
+        byond,
+        file_names: None,
+    };
+    compile_proc(&source)
+        .unwrap_or_else(|e| panic!("{}: {}", code, e))
+        .warnings
+        .iter()
+        .map(|w| w.id)
+        .collect()
+}
+
+#[test]
+fn caller_and_callee_before_516_warn() {
+    use dmasm_compiler::diagnostic::Id;
+    let old = dmasm_compiler::ByondVersion::new(515, 1637);
+    for code in [
+        "/proc/f()\n\treturn caller\n",
+        "/proc/f()\n\treturn callee\n",
+    ] {
+        assert_eq!(
+            leniency_warnings(code, old),
+            [Id::CallerOrCalleeBefore516],
+            "{}",
+            code
+        );
+        assert_eq!(
+            leniency_warnings(code, dmasm_compiler::ByondVersion::LATEST),
+            [],
+            "{}",
+            code
+        );
+    }
+}
+
+#[test]
+fn text_with_an_empty_embed_and_no_argument_warns() {
+    use dmasm_compiler::diagnostic::Id;
+    let latest = dmasm_compiler::ByondVersion::LATEST;
+    for code in [
+        "/proc/f()\n\treturn text(\"[]\")\n",
+        "/proc/f()\n\treturn text(\"a[]\", )\n",
+    ] {
+        assert_eq!(
+            leniency_warnings(code, latest),
+            [Id::TextEmbedWithoutArgument],
+            "{}",
+            code
+        );
+    }
+    for code in [
+        "/proc/f(a)\n\treturn text(\"[a]\")\n",
+        "/proc/f(a)\n\treturn text(\"[]\", a)\n",
+        "/proc/f()\n\treturn text(\"x\")\n",
+    ] {
+        assert_eq!(leniency_warnings(code, latest), [], "{}", code);
+    }
+}
+
+#[test]
+fn an_assignment_through_a_dereferenced_proc_call_warns() {
+    use dmasm_compiler::diagnostic::Id;
+    let latest = dmasm_compiler::ByondVersion::LATEST;
+    let types = "/datum/w\n\tvar/p\n\tproc/g()\n\t\treturn src\n/proc/h()\n\treturn 1\n";
+    for body in ["*h() = 3", "*a.g() = 3", "b = (*h() = 3)"] {
+        let code = format!("{types}/proc/f(datum/w/a, b)\n\t{body}\n");
+        assert_eq!(
+            leniency_warnings(&code, latest),
+            [Id::AssignmentToDereferencedCall],
+            "{}",
+            body
+        );
+    }
+    for body in ["*b = 3", "*a.p = 3", "*length(b) = 3", "*(a).g() = 3"] {
+        let code = format!("{types}/proc/f(datum/w/a, b)\n\t{body}\n");
+        assert_eq!(leniency_warnings(&code, latest), [], "{}", body);
+    }
+}
+
+#[test]
+fn a_scope_on_an_untyped_variable_warns() {
+    use dmasm_compiler::diagnostic::Id;
+    let latest = dmasm_compiler::ByondVersion::LATEST;
+    let types = "/datum/t\n\tvar/x\n\tvar/static/s\n\tvar/datum/t/n\n";
+    for body in ["return u::x", "u::x++"] {
+        let code = format!("{types}/proc/f(u, datum/t/a)\n\t{body}\n");
+        assert!(
+            leniency_warnings(&code, latest).contains(&Id::ScopeOnUntypedVariable),
+            "{}",
+            body
+        );
+    }
+    for body in ["return a::x", "return a::n::x", "return a.n::s"] {
+        let code = format!("{types}/proc/f(u, datum/t/a)\n\t{body}\n");
+        assert_eq!(leniency_warnings(&code, latest), [], "{}", body);
+    }
+}
+
+#[test]
+fn a_write_through_type_scope_warns() {
+    use dmasm_compiler::diagnostic::Id;
+    let latest = dmasm_compiler::ByondVersion::LATEST;
+    let code = |body: &str| {
+        format!("/datum/d\n\tvar/static/datum/d/sd\n\tvar/x\n/datum/d/proc/f()\n\t{body}\n/proc/f()\n\treturn new /datum/d\n")
+    };
+    let warnings = |body: &str| {
+        let src = code(body);
+        compiled_of(&src, "/datum/d", "f", latest)
+            .warnings
+            .iter()
+            .map(|w| w.id)
+            .collect::<Vec<_>>()
+    };
+    for body in ["type::sd = 1", "for (type::sd = 1 to 10)\n\t\treturn"] {
+        assert_eq!(warnings(body), [Id::WriteThroughTypeScope], "{}", body);
+    }
+    for body in ["sd = 1", "return type::sd"] {
+        assert_eq!(warnings(body), [], "{}", body);
+    }
+}
+
+#[test]
+fn a_local_const_with_a_non_constant_initializer_warns() {
+    use dmasm_compiler::diagnostic::Id;
+    let latest = dmasm_compiler::ByondVersion::LATEST;
+    for init in ["world.view", "world.cpu"] {
+        let code = format!("/proc/f()\n\tvar/const/K = {init}\n\treturn K\n");
+        assert_eq!(
+            leniency_warnings(&code, latest),
+            [Id::LocalConstNotConstant],
+            "{}",
+            init
+        );
+    }
+    for init in ["3 + 4", "\"a\"", "/client::bound_x", "NORTH | SOUTH"] {
+        let code = format!("/proc/f()\n\tvar/const/K = {init}\n\treturn K\n");
+        assert_eq!(leniency_warnings(&code, latest), [], "{}", init);
+    }
+    let code = "/proc/f()\n\tvar/static/K = world.view\n\treturn K\n";
+    assert_eq!(leniency_warnings(code, latest), []);
+    let code = "/turf/proc/g()\n\tvar/const/K = x\n\treturn K\n/proc/f()\n";
+    let warned = compiled_of(code, "/turf", "g", latest)
+        .warnings
+        .iter()
+        .map(|w| w.id)
+        .collect::<Vec<_>>();
+    assert_eq!(warned, [Id::LocalConstNotConstant]);
+}
+
+#[test]
+fn a_safe_write_to_a_constant_warns() {
+    use dmasm_compiler::diagnostic::Id;
+    let latest = dmasm_compiler::ByondVersion::LATEST;
+    let types =
+        "/datum/t\n\tvar/const/c = 1\n\tvar/static/const/sc = 2\n\tvar/static/s\n\tvar/datum/t/n\n";
+    for body in ["a?.c = 1", "a?.n::sc = 1", "for (a?.c in l)\n\t\treturn"] {
+        let code = format!("{types}/proc/f(datum/t/a, list/l)\n\t{body}\n");
+        assert!(
+            leniency_warnings(&code, latest).contains(&Id::SafeWriteToConstant),
+            "{}",
+            body
+        );
+    }
+    for body in ["a?.s = 1", "a?.n = null"] {
+        let code = format!("{types}/proc/f(datum/t/a, list/l)\n\t{body}\n");
+        assert_eq!(leniency_warnings(&code, latest), [], "{}", body);
+    }
+}
+
+#[test]
+fn a_use_of_a_variable_with_an_undefined_type_warns() {
+    use dmasm_compiler::diagnostic::Id;
+    let latest = dmasm_compiler::ByondVersion::LATEST;
+    for code in [
+        "/proc/f()\n\tvar/nothere/x\n\tx = 1\n",
+        "/proc/f()\n\tvar/list/nothere/x\n\tx = 1\n",
+        "/proc/f(nothere/y)\n\treturn y\n",
+        "/datum/q\n\tvar/nothere/x\n/proc/f(datum/q/a)\n\ta.x = 1\n",
+    ] {
+        assert!(
+            leniency_warnings(code, latest).contains(&Id::UndefinedDeclaredType),
+            "{}",
+            code
+        );
+    }
+    for code in [
+        "/proc/f()\n\tvar/nothere/x\n",
+        "/proc/f(list/l)\n\tvar/list/obj/x\n\tfor (x in l)\n\t\treturn\n",
+        "/proc/f(mob/m)\n\treturn m.loc\n",
+    ] {
+        assert_eq!(leniency_warnings(code, latest), [], "{}", code);
+    }
+}
+
+#[test]
+fn zero_arg_input_with_clause_compiles_and_bare_input_is_rejected() {
+    let in_list = compile("/proc/f(list/L)\n\treturn input() in L\n", "", "f");
+    assert_has(
+        &in_list,
+        &[
+            "GetVar arg(0)",
+            "PushVal null",
+            "PushVal null",
+            "PushVal null",
+            "PushVal null",
+            "Input 0 0 64",
+            "PromptCheck",
+        ],
+    );
+    let as_text = compile("/proc/f()\n\treturn input() as text\n", "", "f");
+    assert_has(
+        &as_text,
+        &[
+            "PushVal null",
+            "PushVal null",
+            "PushVal null",
+            "PushVal null",
+            "Input 4 0 0",
+            "PromptCheck",
+        ],
+    );
+    let error = compile_error("/proc/g()\n\treturn input()\n");
+    assert!(
+        error.contains("wrong number of arguments for `input`"),
+        "{}",
+        error
+    );
+}
+
+#[test]
+fn implied_type_in_new_istype_and_astype_matches_dreammaker() {
+    let types = "/datum/w\n\tvar/datum/w/child\n/datum/other\n";
+    assert_eq!(
+        compile(
+            &format!("{types}/proc/f()\n\tvar/datum/w/a = new __IMPLIED_TYPE__\n\treturn a\n"),
+            "",
+            "f",
+        ),
+        compile(
+            &format!("{types}/proc/f()\n\tvar/datum/w/a = new\n\treturn a\n"),
+            "",
+            "f",
+        ),
+    );
+    let istype_code = compile(
+        &format!(
+            "{types}/proc/f(datum/w/a)\n\tvar/datum/other/o = istype(a, __IMPLIED_TYPE__)\n\treturn o\n"
+        ),
+        "",
+        "f",
+    );
+    assert_has(
+        &istype_code,
+        &["GetVar arg(0)", "PushVal /datum/w", "IsType"],
+    );
+    let astype_code = compile(
+        &format!(
+            "{types}/proc/f(datum/w/a)\n\tvar/datum/other/o = astype(a, __IMPLIED_TYPE__)\n\treturn o\n"
+        ),
+        "",
+        "f",
+    );
+    assert_has(
+        &astype_code,
+        &["GetVar arg(0)", "PushVal /datum/w", "AsType"],
+    );
+    for bad in [
+        "/proc/g()\n\tvar/x = new __IMPLIED_TYPE__\n\treturn x\n",
+        "/proc/g()\n\tnew __IMPLIED_TYPE__\n",
+        "/proc/g(u)\n\treturn istype(u, __IMPLIED_TYPE__)\n",
+        "/datum/other\n/proc/g(u)\n\tvar/datum/other/o = istype(u, __IMPLIED_TYPE__)\n\treturn o\n",
+        "/datum/other\n/proc/g(u)\n\tvar/datum/other/o = astype(u, __IMPLIED_TYPE__)\n\treturn o\n",
+        "/proc/g(u)\n\treturn __IMPLIED_TYPE__\n",
+    ] {
+        let error = compile_error(bad);
+        assert!(!error.is_empty(), "expected error for: {}", bad);
+    }
+}
+
+#[test]
+fn dot_on_untyped_field_after_list_element_or_untyped_call_compiles() {
+    let types = "/datum/w\n\tvar/datum/w/n\n\tvar/list/l\n\tvar/p\n\tproc/g()\n\t\treturn src\n\tproc/gw() as /datum/w\n\t\treturn src\n/datum/other\n\tvar/static/so = 2\n";
+    for body in [
+        "world << a.l[1].n.p.p",
+        "world << l[1].n.p.p",
+        "world << l[1].p.p",
+        "world << a.l?[1].n.p.p",
+        "world << l[1]?.n.p.p",
+        "world << a.g().n.p.p",
+        "a?.l[1].n.p.p = 1",
+        "for (a.n.l[1].n.p.p in l)\n\t\tworld << 1",
+        "for (*a.n.l[1].n.p.p in l)\n\t\tworld << 1",
+    ] {
+        compile(
+            &format!("{types}/proc/f(datum/w/a, list/l)\n\t{body}\n"),
+            "",
+            "f",
+        );
+    }
+    for expr in [
+        "l[1].n.p.so",
+        "(a || b).p.so",
+        "(a || b).n.p.so",
+        "new /datum/w().n.p.so",
+        "(.).so",
+    ] {
+        let code = compile(
+            &format!("{types}/proc/f(datum/w/a, datum/w/b, list/l)\n\treturn {expr}\n"),
+            "",
+            "f",
+        );
+        assert_has(&code, &["GetVar global(\"so\")"]);
+    }
+    for (body, name) in [
+        ("world << a.p.p", ".p"),
+        ("world << a.gw().n.p.p", ".p"),
+        ("world << l[1].n.gw().p.p", ".p"),
+        ("world << l[1].n.zz", ".zz"),
+        ("world << l[1].n.p.zz", ".zz"),
+    ] {
+        let error = compile_error(&format!("{types}/proc/g(datum/w/a, list/l)\n\t{body}\n"));
+        assert!(
+            error.contains(&format!("undefined variable: {name}")),
+            "{}: {}",
+            body,
+            error
+        );
+    }
+}
+
+#[test]
+fn writes_through_safe_increment_dereferences_preserve_cache_and_refuse_assign_into() {
+    let types = "/datum/w\n\tvar/v\n";
+    let src = format!("{types}/proc/f(datum/w/a, datum/w/b)\n\t*a?.v++ = b.v\n");
+    let code = compile(&src, "", "f");
+    assert_has(
+        &code,
+        &[
+            "SetCachePopJmpIfNull LAB_0001",
+            "PushCache",
+            "GetVar cache = arg(1); cache[\"v\"]",
+            "PopCache",
+            "PushCache",
+            "PostInc cache[\"v\"]",
+            "SetVar cache_key",
+            "SetVar *cache_key",
+            "PopCache",
+        ],
+    );
+    let bugs: Vec<_> = compiled_of(&src, "", "f", dmasm_compiler::ByondVersion::LATEST)
+        .byond_bugs
+        .into_iter()
+        .map(|bug| bug.id)
+        .collect();
+    assert_eq!(
+        bugs,
+        [dmasm_compiler::diagnostic::Id::ByondSafeChainReceiver]
+    );
+    let err = compile_error(&format!("{types}/proc/g(datum/w/a)\n\t*a?.v++ := 1\n"));
+    assert!(
+        err.contains("unsupported:"),
+        "expected unsupported error for `*a?.v++ := 1`: {}",
+        err
+    );
+}
+
+#[test]
+fn safe_dereferences_handle_scoped_nested_parenthesized_and_loop_forms() {
+    let types = "/datum/w\n\tvar/v\n\tvar/datum/w/o\n\tvar/list/l\n";
+    let b1667 = dmasm_compiler::ByondVersion::new(516, 1667);
+    let b1689 = dmasm_compiler::ByondVersion::LATEST;
+    for body in ["*a?.o::v++", "*(a?.o::v++)", "*(a?.o::v)", "*a?.o::v++ = 1"] {
+        let src = format!("{types}/proc/f(datum/w/a)\n\t{body}\n");
+        assert!(
+            !compiled_of(&src, "", "f", b1667).nodes.is_empty(),
+            "516.1667 `{}`",
+            body
+        );
+        assert!(
+            !compiled_of(&src, "", "f", b1689).nodes.is_empty(),
+            "516.1689 `{}`",
+            body
+        );
+    }
+    for body in [
+        "return (*(*a?.v) = 2)",
+        "return (*(*(*a?.v)) = 2)",
+        "*(*a?.l[1]) = 2",
+        "*(*a?.o::v) = 2",
+        "*++(a?.v) = 1",
+        "*(a?.v)++ = 1",
+        "return (*++(a?.v) = 1)",
+        "return (*(a?.v)++ = 1)",
+        "return (*(*(a?.v)++) = 2)",
+        "return (*(*++(a?.v)) = 2)",
+    ] {
+        let src = format!("{types}/proc/f(datum/w/a)\n\t{body}\n");
+        let code = compile(&src, "", "f");
+        assert!(
+            code.contains("SetVar *cache_key"),
+            "`{}` did not write through `*cache_key`:\n{}",
+            body,
+            code
+        );
+    }
+    for (body, op) in [
+        ("return *(*(a?.v)++)", "PostInc cache[\"v\"]"),
+        ("return *(*++(a?.v))", "PreInc cache[\"v\"]"),
+    ] {
+        let src = format!("{types}/proc/f(datum/w/a)\n\t{body}\n");
+        let code = compile(&src, "", "f");
+        assert_has(
+            &code,
+            &[
+                "SetCacheJmpIfNull LAB_0003",
+                "PushCache",
+                op,
+                "SetVar cache_key",
+                "GetVar *cache_key",
+                "PopCache",
+                "SetVar cache_key",
+                "GetVar *cache_key",
+                "LAB_0003:",
+                "Ret",
+            ],
+        );
+    }
+    for body in [
+        "for (*a?.v++ in l)\n\t\treturn 1",
+        "for (*++a?.v in l)\n\t\treturn 1",
+        "for (*(a?.v++) in l)\n\t\treturn 1",
+        "for (*(*a?.v) in l)\n\t\treturn 1",
+    ] {
+        let src = format!("{types}/proc/g(datum/w/a, list/l)\n\t{body}\n");
+        let err = compile_error(&src);
+        assert!(
+            err.contains("unsupported:"),
+            "expected unsupported error for `{}`: {}",
+            body,
+            err
+        );
+    }
+}
+
+#[test]
+fn cursed_dereference_forms_are_refused_as_unsupported() {
+    let types = "/datum/w\n\tvar/v\n";
+    let b1667 = dmasm_compiler::ByondVersion::new(516, 1667);
+    let b1668 = dmasm_compiler::ByondVersion::new(516, 1668);
+    let err_on = |src: &str, byond: dmasm_compiler::ByondVersion| {
+        let ctx = dreammaker::Context::default();
+        byond.read_as(&ctx);
+        let pp = dreammaker::Preprocessor::from_buffer(&ctx, "test.dm".into(), src.to_owned());
+        let mut parser = dreammaker::Parser::new(&ctx, pp);
+        parser.enable_procs();
+        let tree = parser.parse_object_tree();
+        let ty = tree.root();
+        let value = &ty.get().procs.get("f").unwrap().value[0];
+        let order = dmasm_compiler::compiler::VisitingOrder::new(&tree);
+        let source = dmasm_compiler::compiler::ProcSource {
+            tree: &tree,
+            order: &order,
+            ty,
+            name: "f",
+            value,
+            file: "test.dm",
+            debug_info: false,
+            index: None,
+            byond,
+            file_names: None,
+        };
+        dmasm_compiler::compiler::compile_proc(&source)
+            .unwrap_err()
+            .to_string()
+    };
+    for body in [
+        "return initial(*a.v)",
+        "return initial(*p)",
+        "return issaved(*a.v)",
+        "return issaved(*p)",
+        "return &*a.v",
+    ] {
+        let src = format!("{types}/proc/f(datum/w/a, p)\n\t{body}\n");
+        let err = err_on(&src, b1667);
+        assert!(err.contains("unsupported:"), "516.1667 `{}`: {}", body, err);
+    }
+    for body in ["return initial(*a.v)", "return issaved(*a.v)"] {
+        let src = format!("{types}/proc/f(datum/w/a, p)\n\t{body}\n");
+        let err = err_on(&src, b1668);
+        assert!(
+            err.contains("expected a variable, field, or list element"),
+            "516.1668 `{}`: {}",
+            body,
+            err
+        );
+    }
+    for body in [
+        "return *(-p)++",
+        "return *(!p)++",
+        "return *(~p)--",
+        "return *++(-a?.v)",
+        "return *(-a?.v)++",
+        "return *(!a?.v)++",
+        "return (*-a?.v = 2)",
+        "return (*-a?.v ||= 2)",
+        "return (*!a?.v &&= 2)",
+        "return (*(-a?.v) = 2)",
+        "return (*(-a?.v) ||= 2)",
+        "return (*((-a?.v)) = 2)",
+        "return (*-(a?.v) = 2)",
+    ] {
+        let src = format!("{types}/proc/f(datum/w/a, p)\n\t{body}\n");
+        let err = err_on(&src, b1668);
+        assert!(err.contains("unsupported:"), "516.1668 `{}`: {}", body, err);
+    }
+}
+
+#[test]
+fn pre_1668_deref_of_negated_multi_safe_chain_warns_without_claiming_parity() {
+    let types = "/datum/w\n\tvar/v\n\tvar/datum/w/o\n\tvar/list/l\n";
+    let b1667 = dmasm_compiler::ByondVersion::new(516, 1667);
+    for expr in [
+        "*-a?.o?.v",
+        "*!a?.o?.v",
+        "*~a?.o?.v",
+        "*-a?.o.o?.v",
+        "*!a?.o.o?.v",
+        "*-a?.l[1]",
+        "*!a?.l[1]",
+        "*~a?.l[1]",
+        "*-a?[1]",
+        "*!a?[1]",
+        "*-l?[1]",
+        "*~l?[1]",
+        "*-(a?.v++)",
+        "*!(a?.v++)",
+        "*~(a?.v++)",
+    ] {
+        let src = format!("{types}/proc/f(datum/w/a, list/l)\n\treturn {expr}\n");
+        let compiled = compiled_of(&src, "", "f", b1667);
+        assert_eq!(
+            compiled.byond_bugs.len(),
+            1,
+            "{}: {:?}",
+            expr,
+            compiled.byond_bugs
+        );
+        assert_eq!(
+            compiled.byond_bugs[0].id,
+            dmasm_compiler::diagnostic::Id::ByondDerefDropsOperator,
+            "{}",
+            expr
+        );
+        assert_eq!(
+            compiled.warnings.len(),
+            1,
+            "{}: {:?}",
+            expr,
+            compiled.warnings
+        );
+        assert!(
+            compiled.warnings[0]
+                .message
+                .contains("does not reproduce DreamMaker on this form"),
+            "{}: {}",
+            expr,
+            compiled.warnings[0].message
+        );
+    }
+}
+
+#[test]
+fn pre_1668_in_place_deref_field_updates_warn_once_and_later_builds_stay_silent() {
+    let types = "/datum/w\n\tvar/v\n\tvar/datum/w/o\n\tvar/list/l\n\tvar/static/sv\n\tvar/static/datum/w/s\n/datum/w/proc/g() as /datum/w\n\treturn src\nvar/gp\n";
+    let b1667 = dmasm_compiler::ByondVersion::new(516, 1667);
+    let b1668 = dmasm_compiler::ByondVersion::new(516, 1668);
+    let warns = |ty: &str, src: &str, byond| -> Vec<dmasm_compiler::diagnostic::Id> {
+        compiled_of(src, ty, "f", byond)
+            .byond_bugs
+            .into_iter()
+            .map(|b| b.id)
+            .collect()
+    };
+    for (ty, sig, body) in [
+        ("", "/proc/f(datum/w/a)", "*a.v += 1"),
+        ("", "/proc/f(datum/w/a)", "(*a.v)++"),
+        ("", "/proc/f(datum/w/a)", "++*a.v"),
+        ("", "/proc/f(datum/w/a)", "return ++*a.v"),
+        ("", "/proc/f(datum/w/a)", "return (*a.v)++"),
+        ("", "/proc/f(datum/w/a)", "*a.o.o.v -= 1"),
+        ("", "/proc/f(datum/w/a)", "*a.v ||= 1"),
+        ("", "/proc/f(datum/w/a)", "*a.v &&= 1"),
+        ("", "/proc/f(datum/w/a)", "*a.v := 1"),
+        ("", "/proc/f(datum/w/a)", "return (*a.v := 1)"),
+        ("", "/proc/f(datum/w/a)", "return (*a.v ||= 1)"),
+        ("", "/proc/f(datum/w/a)", "return (*a.v &&= 1)"),
+        ("", "/proc/f(datum/w/a)", "return (*a.v += 2)"),
+        ("", "/proc/f(datum/w/a)", "*a.s.v += 1"),
+        ("/datum/w", "/datum/w/proc/f()", "*v += 1"),
+        ("/datum/w", "/datum/w/proc/f()", "(*v)++"),
+        ("/datum/w", "/datum/w/proc/f()", "*v ||= 1"),
+        ("/datum/w", "/datum/w/proc/f()", "*v := 1"),
+        ("/datum/w", "/datum/w/proc/f()", "*o.v += 1"),
+        ("/datum/w", "/datum/w/proc/f()", "*src.v += 1"),
+        ("/datum/w", "/datum/w/proc/f()", "(*src.v)++"),
+    ] {
+        let src = format!("{types}{sig}\n\t{body}\n");
+        assert_eq!(
+            warns(ty, &src, b1667),
+            [dmasm_compiler::diagnostic::Id::ByondDerefUpdateReceiver],
+            "516.1667 `{}`",
+            body
+        );
+        assert_eq!(warns(ty, &src, b1668), [], "516.1668 `{}`", body);
+    }
+    for (ty, sig, body) in [
+        ("", "/proc/f(datum/w/a, list/l, p)", "return *a.v"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*a.v = 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "return (*a.v = 1)"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*p += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "(*p)++"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*gp += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*a.sv += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*a::sv += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*a?.v += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "(*a?.v)++"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*l[1] += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*a.g().v += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*a.g().o.v += 1"),
+        ("", "/proc/f(datum/w/a, list/l, p)", "*a::s.v += 1"),
+        ("/datum/w", "/datum/w/proc/f()", "*sv += 1"),
+    ] {
+        let src = format!("{types}{sig}\n\t{body}\n");
+        assert!(
+            !warns(ty, &src, b1667)
+                .contains(&dmasm_compiler::diagnostic::Id::ByondDerefUpdateReceiver),
+            "516.1667 `{}` should not warn ByondDerefUpdateReceiver",
+            body
         );
     }
 }

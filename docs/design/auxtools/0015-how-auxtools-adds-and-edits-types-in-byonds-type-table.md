@@ -1,45 +1,29 @@
 # Adding and editing types in BYOND's type table
 
-BYOND's type table entries own heap-allocated matrices, lazily populated appearance cache slots, and
-(starting in BYOND build `515.1641`) typepath values. When auxtools adds or edits a type at run
-time, it clones owned memory and invalidates caches to avoid double frees and stale appearances.
+A type's slot in BYOND's type appearance cache is `NONE` until BYOND first needs it, when BYOND
+builds the appearance from the type's current variables. Clearing the slot with
+`forget_type_appearance` makes BYOND rebuild it, while existing instances keep their old appearance.
 
-## Type table conventions
+BYOND frees a type's transform and color matrices when it destroys the type, so two types must never
+share a matrix pointer (which causes a double free), and copies are allocated with
+[BYOND's allocator](0014-byond-tables-are-grown-with-byonds-allocator-and-read-through-their-globals.md).
+`copy_type_matrix` deliberately leaks the matrix it replaces because unknown readers may still use
+it.
 
-- **Type appearance cache:** A type's slot in BYOND's type appearance cache starts as `NONE`
-  (`0xFFFF`) until BYOND first needs it, at which point BYOND builds the appearance from the type's
-  current variables.
-- **Matrices:** BYOND frees a type's transform matrix (6 floats) and color matrix (20 floats) when
-  the type is destroyed.
-- **Typepaths:** From `515.1641` onward (`TYPEPATHS`), each type entry stores the type's typepath
-  value (adding 8 bytes), and new types must be registered for `text2path`. Builds before `515.1641`
-  do not store typepath values and look up mob types by type ID.
+From `515.1641` (`TYPEPATHS`), each type entry also stores its typepath value (8 more bytes) and new
+types must be registered for `text2path`. A parent with no typepath yet is registered first so its
+tag can be read, and a type is a mob type if its parent's typepath tag is the mob tag. Before
+`515.1641`, mob types are found through the mob table.
 
-## Adding a type
-
-`add_type` copies the parent's type table entry and then updates the new entry:
-
-- Sets the new type's appearance cache entry to `NONE`.
-- Allocates separate copies of the parent's transform and color matrices with
-  [BYOND's allocator](0014-byond-tables-are-grown-with-byonds-allocator-and-read-through-their-globals.md).
-  A type never shares a matrix pointer with another type, because BYOND would double-free a shared
-  pointer.
-- Registers a typepath only on builds that support it, registering the parent first if the parent
-  does not yet have one. A type is a mob if its parent's typepath tag byte is the mob tag, or on
-  builds before `515.1641` if its parent is in the mob table. Each new mob type receives a copy of
-  its parent's mob table entry.
-
-## Editing matrices and appearances
-
-`copy_type_matrix` gives a type its own copy of a matrix and leaves the previous copy allocated
-because readers may still access it. Leaking old matrix copies is the cost of not knowing who still
-reads them.
-
-`forget_type_appearance` writes `NONE` to a type's appearance cache entry so BYOND rebuilds the
-appearance from the type's current variables. Existing instances keep their previous appearance.
+BYOND caches failed `text2path()` lookups and does not refresh them when types or procs are added,
+and auxtools can locate and update that miss cache only on Windows from `515.1641` and Linux from
+`515.1644`, through `516.1689` (`NEWEST_CHECKED`), because no newer BYOND build has been released
+to check. On other builds, the first hot reload that adds types or procs warns once per world
+process.
 
 ## Applies to
 
 - `auxtools/src/runtime_tables.rs`: `add_type`, `copy_type_matrix`, `forget_type_appearance`,
-  `add_mob_type`, `NONE`
-- `auxtools/src/registry/builds.rs`: `TYPEPATHS`
+  `add_mob_type`, `NONE`, `path_cache`, `recache_path`, `recaches_paths`
+- `auxtools/src/registry/builds.rs`: `TYPEPATHS`, `NEWEST_CHECKED`
+- `debug_server/src/hot_reload.rs`: `stale_text2path_warning`

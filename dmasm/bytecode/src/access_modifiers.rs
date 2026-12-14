@@ -37,6 +37,16 @@ access_modifiers! {
 
 pub(crate) const STRING_NOT_MODIFIER_BIT: u32 = 0x1000_0000;
 
-pub fn is_access_modifier(value: u32) -> bool {
-    (Usr..=Callee).contains(&value)
+pub const CALLER_AND_CALLEE_BUILD: u32 = 1648;
+
+pub fn has_caller_and_callee(byond_build: u32) -> bool {
+    byond_build >= CALLER_AND_CALLEE_BUILD
+}
+
+pub fn is_access_modifier_for(value: u32, has_caller_and_callee: bool) -> bool {
+    let last = match has_caller_and_callee {
+        true => Callee,
+        false => PtrRef,
+    };
+    (Usr..=last).contains(&value)
 }

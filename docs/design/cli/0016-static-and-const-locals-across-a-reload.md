@@ -1,79 +1,109 @@
 # Matching static and const local variables across a reload
 
-BYOND stores a proc's static and const local variables among the globals, under the same name as any
-global variable of that name, so the running world cannot tell them apart on its own. The only
-signal that separates them is the order of reads of that name in the proc's old bytecode, where each
-read targets either one of the proc's locals of that name or the global.
+BYOND stores a proc's static and const locals among the globals under the same name as any global of
+that name, so the running world cannot tell them apart from variable names alone. At initial load
+and after a rebuild, the CLI sends a cached `BuiltStatics` manifest so the server builds a
+per-world ownership map before any reload runs (see
+[finding the slots of statics and consts](../debug-server/0042-finding-the-slots-of-statics-and-consts.md)).
+Each reload then carries `LocalReads` so the server can renumber and preserve that ownership map,
+and fall back to read-order pairing when no manifest was sent.
 
-A static variable's value lives in its slot. Giving an existing static a new slot during a reload
-would lose its value, and sending a static the world already has would allocate a second slot and
-run its initializer again. A static that no code reads is absent from the bytecode altogether.
-Without the read lists described below, a reload that redeclares a global could overwrite a static
-of the same name, or the other way around.
+A static's value lives in its slot: giving an existing static a new slot loses its value, sending
+one the world already has allocates a second slot and runs its initializer again, and an unread
+static is absent from its proc's bytecode. Without the manifest and read lists below, a reload that
+redeclares a global could overwrite a static of that name, or the reverse.
 
-## Information sent to the world
+## Read lists sent to the world
 
-The world uses these read lists to distinguish static and const locals from globals of the same
-name, and remembers their slots as local slots even after the locals are renamed:
+- `BuiltStatics`: cached from the built snapshot at initial load, resent on reboot, and refreshed
+  only after a rebuild.
+- `LocalReads`: sent for every reloaded proc whose old or new code has static or const locals so the
+  world can update ownership and, without a manifest, find old slots from bytecode reads.
+- `LocalReads::kept`: every new local matched to an old local by block position, including unread
+  initializer-only locals and consts, so the world keeps and renumbers their slots in its ownership
+  map.
+- Removed procs: their reads are sent so their slots stay classed as locals after the proc is gone.
+- Procs left as built: reads are sent for those whose statics are set up by global init so the world
+  can find those slots, only when the request carries dmasm's global init proc, which is only for a
+  world that rebooted after a reload (see
+  [rebuilding the global init proc](../reload/0004-a-reboot-after-a-reload-runs-dmasms-global-init-proc.md)).
+- `ShadowingProc`: sent for each proc declaring a static or const sharing a name with a redeclared
+  global.
 
-- **`LocalReads`:** Sent for each reloaded proc whose old or new code has static or const locals,
-  per variable name, giving the old code's reads of that name. Each read is either the local's
-  number among the proc's locals of that name, or `None` for a global. When dmasm could not compile
-  the old code, `reads` is empty and `parsed` reports what the parsed body shows instead:
-  `ParsedReads::Only(n)` when every read is of local `n`, or `ParsedReads::Unknown` when a read may
-  be of a global or of a type's variable of that name, or when the body reads more than one local of
-  that name.
-- **`LocalReads::kept`:** The new code's locals of that name that keep the slot of an old local,
-  encoded as pairs of the new local's number and the old local's number. The old code read each such
-  slot as that local.
-- **Removed procs:** For each removed proc that declares a static or const local, the old code's
-  reads of the local's name. The world uses them to continue recognizing those slots as locals after
-  the proc is gone.
-- **Procs left as built:** For each proc whose statics are initialized by global init and that the
-  reload leaves as built, the old code's reads. Each of their locals keeps its slot, and the world
-  finds the statics' slots using these reads.
-- **`ShadowingProc`:** Each proc that declares a static or const local sharing a name with a global
-  redeclared by the plan, together with its old code's reads of that name, so the world can tell the
-  local from the global.
+Compiled reads come in order. When dmasm cannot compile the old code, reads come instead from the
+parsed body with line ranges (`parsed`).
 
 ## Which locals keep their slots
 
-- A static the world already has keeps its slot and its value.
-- A local of the new code corresponds to the old code's local at the same position among the blocks,
-  and keeps that local's slot only when the old code read the slot as that local.
-- A const that keeps its slot and is read by the new code is sent marked `constant`, so the world
-  sets its slot to the value.
-- The initializers of new statics that run once count as reads by the new code.
-- A local that does not keep a slot is sent as a new static, except for a local of the old code that
-  the new code does not read either (its initializer already ran when the world started, so it is
-  not sent).
-- An old static whose initializer runs at world start is not sent either, because the world finds
-  its slot from where the initializer sets it.
-- Locals that matching refuses (described below) receive new slots.
-
-## Refusing ambiguous matches
-
-A reload is refused when it leaves static or const locals of one name in blocks of the same kind
-that cannot be matched one-to-one with the old code's locals, making it impossible to determine
-which of them should keep their values. The refusal reads `"cannot match static or const local
-variables with this name in blocks of the same kind (N now, M before), so auxtools cannot determine
-which ones keep their values"`. The need for a rebuild is named only by the `"rebuild required"`
-summary of the event that carries the refusals.
+- A new local pairs with the old local at the same block position (see
+  [matching by blocks](../reload/0016-static-and-const-locals-are-matched-by-their-blocks.md)) and
+  keeps its slot in the per-world ownership map whether or not the old code read it (see
+  [finding the slots of statics and consts](../debug-server/0042-finding-the-slots-of-statics-and-consts.md)).
+- A kept const read by the new code is sent marked `constant`, so the world updates its existing
+  slot with the new value. Initializers of new statics that run once count as reads by the new code.
+- A genuinely new local (not in `kept`) is sent as a new static and receives fresh storage. An
+  old-code local not read by the new code is omitted from `code.statics`, and an old static whose
+  initializer runs at world start is omitted because its slot is resolved by the ownership map.
+- When the old code did not read a kept non-computed static (or could not be compiled) and the new
+  code now reads it, the CLI still includes its initial value in `code.statics`: with a resolved
+  ownership map entry the world reuses the existing slot, if the entry is unresolved and
+  replaceable (a const or an unread literal-default static) or no manifest was sent the world
+  allocates fresh storage initialized to that value, and if the entry is unresolved and not
+  replaceable (a computed or previously read static) the world refuses the reload.
+- Static or const locals of one name that cannot be matched one to one (`Unmatched`, see
+  [matching by blocks](../reload/0016-static-and-const-locals-are-matched-by-their-blocks.md))
+  refuse the whole reload.
 
 ## Fallback reads from the parsed body
 
-When read information comes from the parsed body instead of compiled bytecode, a read that may refer
-to a global or to a type's variable makes the result `ParsedReads::Unknown`. Parameter defaults run
-before the proc body, when none of the body's locals have been declared yet, so they are scanned
-first as reads of globals. A parameter with the same name as a local hides that local.
+Without old bytecode, read order cannot be compared, so line numbers are compared instead as far as
+DreamMaker's line assignment can be predicted from source. DreamMaker marks a statement with its
+first line, but a call or operator on a later line can move the line forward for both the rest of
+the statement and code before it. Here, DreamMaker assigns both reads to the second line:
 
-Changing the reload plan or these types changes the wire protocol (see
-[protocol compatibility](0005-protocol-compatibility.md)).
+```dm
+return f(
+    f(n, 0),
+    global.n)
+```
+
+A parsed read's line range starts on the line where its statement, condition, `for` header, `switch`
+case values, or parameter (for a parameter default) starts, and ends on the last line of any term in
+the expression.
+
+A bare name read before a static or const of that name is declared resolves to that declaration if
+it is in the same block or an enclosing one (DreamMaker's `var_before_def`). The innermost block
+wins, and declarations in ended or later nested blocks do not count. Because DreamMaker marks such
+reads with line 0 in some places (`n++`, or a parameter default that is the bare name alone) and
+with the statement or parameter line in others, the read counts on line 0 as well as on its own
+lines. `ReadOf::Either` occurs only for a read of a later declaration when two declarations of that
+name share a line. A parameter, an ordinary (non-static) local, a loop variable, or a non-static
+`catch(var/...)` variable of the same name hides the static, and its reads are not recorded (a catch
+variable hides it from the `catch` onward in the block enclosing the `try`). Without `var/`,
+`catch(n)` writes the visible `n` and counts as a read of it, while `catch(var/static/n)` declares a
+static (counted with the proc's other statics in source order) whose store counts as a read of that
+static. A bare read of the name before a later `catch(var/static/n)` in the same block or an
+enclosing one resolves to that catch static, as for a later `var/static` declaration. DreamMaker
+gives the store of a catch parameter no line of its own, so it falls on the last line marked in the
+`try` block, and in both cases the read's range runs from the `try` line to the furthest line
+reached by any statement or expression in the `try` block.
+
+Line by line, agreeing parsed reads covering a line decide that slot, while mixed kinds or
+`ReadOf::Either` give no information. Nothing is told apart for that name if any slot is read on an
+uncovered line, in another file, or as two different things, or if two locals would share a slot.
+Without debug information, all reads count as one line, and a multi-line statement reading both a
+local and a global of the name gives no information about either. A folded local const still gets a
+`CONST`-flagged global slot in DreamMaker, so the ownership map resolves it when the manifest was
+sent (see [finding the slots of statics and consts](../debug-server/0042-finding-the-slots-of-statics-and-consts.md)).
+Without a manifest, the folded read leaves no slot in bytecode and the world allocates a slot if the
+new code reads it.
 
 ## Applies to
 
-- `auxtools-protocol/src/messages.rs`: `LocalReads`, `ParsedReads`, `ShadowingProc`,
-  `HotReloadRequest`
-- `auxtools-cli/src/reload.rs`: `unmatched_locals`, `shadowing_procs`, `without_existing_statics`,
-  `removed_locals`, `owners_locals`
+- `auxtools-protocol/src/messages.rs`: `BuiltStatics`, `LocalReads`, `ParsedRead`, `ReadOf`,
+  `ShadowingProc`, `HotReloadRequest`
+- `auxtools-cli/src/code.rs`: `Code::give_globals`, `Watching::built_statics`
+- `auxtools-cli/src/reload.rs`: `built_statics`, `unmatched_locals`, `shadowing_procs`,
+  `without_existing_statics`, `removed_locals`, `owners_locals`
 - `auxtools-cli/src/reload/reads.rs`: `parsed_reads`
+- `debug_server/src/hot_reload.rs`: `ProcGlobals::told_apart_by_line`, `GlobalUses::lines_of`

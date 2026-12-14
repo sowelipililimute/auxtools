@@ -114,7 +114,7 @@ impl Repl {
 		let title = self.frame_title(frame, true);
 		let at = match (&frame.file, frame.line) {
 			(Some(file), Some(line)) => format!(" at {}", self.paint(Tone::Place, &format!("{}:{}", file, line))),
-			_ => format!(" +0x{:x}", frame.instruction.offset)
+			_ => format!(" +0x{:x}", frame.instruction.offset_words)
 		};
 		let marker = if selected { ">" } else { " " };
 		let _ = marker;
@@ -243,7 +243,11 @@ impl Repl {
 			(Some(file), Some(line)) => self.say(&format!(" at {}:{}", file, line)),
 			_ => self.say(" no line information (compile with #define DEBUG)")
 		}
-		self.say(&format!(" pc = {}+0x{:x}", proc_name(&frame.instruction.proc), frame.instruction.offset));
+		self.say(&format!(
+			" pc = {}+0x{:x}",
+			proc_name(&frame.instruction.proc),
+			frame.instruction.offset_words
+		));
 		self.say(&format!(
 			" src = {}\n usr = {}\n {} {}",
 			src,

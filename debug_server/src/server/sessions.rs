@@ -2,8 +2,14 @@ use super::*;
 
 pub(super) type ClientId = u32;
 
+pub(super) struct Writer {
+	pub(super) outbox: mpsc::SyncSender<Vec<u8>>,
+	pub(super) written: Arc<AtomicU64>,
+	pub(super) handle: Option<thread::JoinHandle<()>>
+}
+
 pub(super) enum Event {
-	Connected(ClientId, Connection),
+	Connected(ClientId, Writer),
 	Request(ClientId, RequestId, Request),
 	Disconnected(ClientId)
 }
@@ -28,6 +34,8 @@ pub(super) struct Asking {
 
 const OUTBOX: usize = 1024;
 
+pub(super) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
 pub(super) const COVERAGE_PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,7 +43,8 @@ pub(super) enum Wait {
 	No,
 	WhileClients,
 	Forever,
-	Until(Option<Instant>)
+	Until(Option<Instant>),
+	Owner(ClientId)
 }
 
 struct Acceptor {
@@ -105,16 +114,19 @@ impl Sessions {
 	}
 
 	fn serve(id: ClientId, mut connection: Connection) {
-		if auxtools_protocol::write(&mut connection, &Hello::new(env!("CARGO_PKG_VERSION"))).is_err() {
+		if auxtools_protocol::write_hello(&mut connection, &Hello::new(env!("CARGO_PKG_VERSION"))).is_err() {
 			return;
 		}
 
+		let writer = Self::writer(connection.clone());
 		let events = {
 			let acceptor = ACCEPTOR.lock().unwrap();
 			let Some(acceptor) = acceptor.as_ref() else {
 				return;
 			};
-			let _ = acceptor.events.send(Event::Connected(id, connection.clone()));
+			if acceptor.events.send(Event::Connected(id, writer)).is_err() {
+				return;
+			}
 			waker::event_sent();
 			acceptor.events.clone()
 		};
@@ -138,11 +150,9 @@ impl Sessions {
 	fn refuse_on(events: mpsc::Receiver<Event>, reason: String) {
 		thread::spawn(move || {
 			while let Ok(event) = events.recv() {
-				if let Event::Connected(_, mut connection) = event {
-					for response in [Response::Unavailable { reason: reason.clone() }, Response::Disconnect] {
-						if Self::say(&mut connection, &response).is_err() {
-							break;
-						}
+				if let Event::Connected(_, writer) = event {
+					if let Ok(bytes) = auxtools_protocol::frame(&ServerMessage::event(&Response::Unavailable { reason: reason.clone() })) {
+						let _ = writer.outbox.send(bytes);
 					}
 				}
 			}
@@ -164,10 +174,9 @@ impl Sessions {
 	pub(super) fn claim_reloads(&mut self, who: String) -> Result<(), String> {
 		let id = self.requester().ok_or("no requesting client")?;
 		match &self.reloader {
-			Some((holder, theirs)) if *holder != id && self.clients.contains_key(holder) => Err(format!(
-				"{} already owns hot reload for this world. A second watcher would apply each change twice",
-				theirs
-			)),
+			Some((holder, theirs)) if *holder != id && self.clients.contains_key(holder) => {
+				Err(format!("{} already owns hot reload for this world", theirs))
+			}
 			_ => {
 				self.reloader = Some((id, who));
 				Ok(())
@@ -194,20 +203,48 @@ impl Sessions {
 		auxtools_protocol::write(connection, &ServerMessage::event(response))
 	}
 
-	pub(super) fn writer(mut connection: Connection) -> (mpsc::SyncSender<Vec<u8>>, Arc<AtomicU64>, thread::JoinHandle<()>) {
+	pub(super) fn writer(connection: Connection) -> Writer {
+		Self::writer_with_interval(connection, HEARTBEAT_INTERVAL)
+	}
+
+	fn writer_with_interval(mut connection: Connection, heartbeat_interval: Duration) -> Writer {
 		let (outbox, sent) = mpsc::sync_channel::<Vec<u8>>(OUTBOX);
 		let written = Arc::new(AtomicU64::new(0));
 		let wrote = written.clone();
-		let writer = thread::spawn(move || {
-			while let Ok(bytes) = sent.recv() {
-				if connection.write_all(&bytes).and_then(|()| connection.flush()).is_err() {
-					return;
+		let heartbeat = auxtools_protocol::frame(&ServerMessage::event(&Response::Heartbeat)).expect("heartbeat frame encodes");
+		let handle = thread::spawn(move || {
+			let mut next_heartbeat = Instant::now() + heartbeat_interval;
+			loop {
+				if Instant::now() >= next_heartbeat {
+					if connection.write_all(&heartbeat).and_then(|()| connection.flush()).is_err() {
+						return;
+					}
+					next_heartbeat = Instant::now() + heartbeat_interval;
 				}
-				wrote.fetch_add(1, Ordering::Release);
+				let wait = next_heartbeat.saturating_duration_since(Instant::now());
+				match sent.recv_timeout(wait) {
+					Ok(bytes) => {
+						if connection.write_all(&bytes).and_then(|()| connection.flush()).is_err() {
+							return;
+						}
+						wrote.fetch_add(1, Ordering::Release);
+					}
+					Err(mpsc::RecvTimeoutError::Timeout) => {
+						if connection.write_all(&heartbeat).and_then(|()| connection.flush()).is_err() {
+							return;
+						}
+						next_heartbeat = Instant::now() + heartbeat_interval;
+					}
+					Err(mpsc::RecvTimeoutError::Disconnected) => break
+				}
 			}
 			let _ = Self::say(&mut connection, &Response::Disconnect);
 		});
-		(outbox, written, writer)
+		Writer {
+			outbox,
+			written,
+			handle: Some(handle)
+		}
 	}
 }
 
@@ -221,17 +258,16 @@ impl Server {
 			};
 
 			match event {
-				Event::Connected(id, connection) => {
-					let (outbox, written, writer) = Sessions::writer(connection.clone());
+				Event::Connected(id, writer) => {
 					self.sessions.clients.insert(id, Client {
 						uncaught: None,
 						caught: None,
 						debugs: true,
 						follow: None,
-						outbox,
+						outbox: writer.outbox,
 						queued: 0,
-						written,
-						writer: Some(writer),
+						written: writer.written,
+						writer: writer.handle,
 						hold_max: None
 					});
 					if let Wait::Until(_) = wait {
@@ -242,7 +278,10 @@ impl Server {
 				Event::Disconnected(id) => {
 					self.remove_client(id);
 
-					if (wait == Wait::WhileClients && !self.sessions.has_debuggers()) || matches!(wait, Wait::Until(_)) {
+					if (wait == Wait::WhileClients && !self.sessions.has_debuggers())
+						|| matches!(wait, Wait::Until(_))
+						|| matches!(wait, Wait::Owner(owner) if id == owner || !self.sessions.clients.contains_key(&owner))
+					{
 						return None;
 					}
 				}
@@ -278,11 +317,37 @@ impl Server {
 			return;
 		};
 		let id = asking.client;
+		let _ = self.answer_to(
+			Asking {
+				client: id,
+				id: Some(request)
+			},
+			response
+		);
+	}
+
+	pub(super) fn answer_to(&mut self, mut asking: Asking, response: Response) -> bool {
+		let Some(request) = asking.id.take() else {
+			return true;
+		};
+		let id = asking.client;
 		let Some(client) = self.sessions.clients.get_mut(&id) else {
-			return;
+			return false;
 		};
 
 		if !Sessions::post(client, Some(request), &response) {
+			eprintln!("Debug server failed to send a message to a client");
+			self.remove_client(id);
+			return false;
+		}
+		true
+	}
+
+	pub(super) fn send_event_to(&mut self, id: ClientId, response: Response) {
+		let Some(client) = self.sessions.clients.get_mut(&id) else {
+			return;
+		};
+		if !Sessions::deliver(client, &response) {
 			eprintln!("Debug server failed to send a message to a client");
 			self.remove_client(id);
 		}
@@ -316,7 +381,7 @@ impl Server {
 		if self.sessions.requester() == Some(id) {
 			self.sessions.request_over();
 		}
-		if self.sessions.hold == Some(id) && self.pause.paused.is_none() {
+		if self.sessions.hold == Some(id) && !self.outer_paused() {
 			self.sessions.hold = None;
 			self.sessions.hold_max = None;
 		}
@@ -324,17 +389,18 @@ impl Server {
 		self.watches.forget_watches_of(id);
 		if self.sessions.profiling == Some(id) {
 			self.sessions.profiling = None;
-			crate::profiler::discard();
+			crate::profiler::discard(crate::byond());
 		}
 		if self.sessions.covering == Some(id) {
 			self.sessions.covering = None;
-			crate::coverage::discard();
+			crate::coverage::discard(crate::byond());
 		}
 
 		self.breakpoints.forget_client(id);
 
 		if self.sessions.clients.is_empty() {
 			self.breakpoints.clear();
+			self.stepping.stop();
 		}
 	}
 
@@ -380,21 +446,31 @@ impl Server {
 	}
 }
 
-impl Drop for Server {
-	fn drop(&mut self) {
-		self.disconnect_all();
-
+impl Server {
+	pub(crate) fn stop_accepting() {
 		if let Some(acceptor) = ACCEPTOR.lock().unwrap().as_mut() {
 			let (events, waiting) = mpsc::channel();
 			acceptor.events = events;
 			acceptor.waiting = Some(waiting);
 		}
+	}
 
-		while let Ok(event) = self.sessions.events.try_recv() {
-			if let Event::Connected(_, mut connection) = event {
-				thread::spawn(move || Sessions::say(&mut connection, &Response::Disconnect).is_ok());
-			}
-		}
+	fn turn_away_connecting(&mut self) {
+		while self.sessions.events.try_recv().is_ok() {}
+	}
+
+	pub(crate) fn abandon(mut self: Box<Self>) {
+		self.sessions.clients.clear();
+		self.turn_away_connecting();
+		std::mem::forget(self);
+	}
+}
+
+impl Drop for Server {
+	fn drop(&mut self) {
+		self.disconnect_all();
+		Self::stop_accepting();
+		self.turn_away_connecting();
 	}
 }
 
@@ -422,5 +498,103 @@ impl ServerThread {
 		waker::client_left();
 		let _ = self.events.send(Event::Disconnected(id));
 		waker::event_sent();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::AtomicBool;
+
+	use super::*;
+
+	#[test]
+	fn writer_sends_heartbeats_without_counting_them_as_written_messages() {
+		let name = format!("auxtools-debug-heartbeat-test-{}", std::process::id());
+		let listener = connection::listen(&name).unwrap();
+		let accepting = thread::spawn(move || listener.accept().unwrap());
+		let mut client = Connection::connect(&name).unwrap();
+		let server_side = accepting.join().unwrap();
+
+		let mut writer = Sessions::writer_with_interval(server_side, Duration::from_millis(30));
+		let first: ServerMessage = auxtools_protocol::read(&mut client).unwrap();
+		assert!(matches!(first, ServerMessage {
+			reply_to: None,
+			response: Response::Heartbeat
+		}));
+		assert_eq!(writer.written.load(Ordering::Acquire), 0);
+
+		let ack = auxtools_protocol::frame(&ServerMessage::event(&Response::Ack)).unwrap();
+		writer.outbox.send(ack).unwrap();
+		loop {
+			let msg: ServerMessage = auxtools_protocol::read(&mut client).unwrap();
+			match msg.response {
+				Response::Heartbeat => continue,
+				Response::Ack => break,
+				other => panic!("unexpected response {:?}", other)
+			}
+		}
+		let deadline = Instant::now() + Duration::from_secs(1);
+		while writer.written.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert_eq!(writer.written.load(Ordering::Acquire), 1);
+
+		let written = writer.written.clone();
+		let handle = writer.handle.take().unwrap();
+		drop(writer);
+		loop {
+			let msg: ServerMessage = auxtools_protocol::read(&mut client).unwrap();
+			match msg.response {
+				Response::Heartbeat => continue,
+				Response::Disconnect => break,
+				other => panic!("unexpected response {:?}", other)
+			}
+		}
+		handle.join().unwrap();
+		assert_eq!(written.load(Ordering::Acquire), 1);
+	}
+
+	#[test]
+	fn writer_sends_heartbeats_even_while_outbox_stays_busy() {
+		let name = format!("auxtools-debug-heartbeat-busy-{}", std::process::id());
+		let listener = connection::listen(&name).unwrap();
+		let accepting = thread::spawn(move || listener.accept().unwrap());
+		let mut client = Connection::connect(&name).unwrap();
+		let server_side = accepting.join().unwrap();
+
+		let mut writer = Sessions::writer_with_interval(server_side, Duration::from_millis(20));
+		let ack = auxtools_protocol::frame(&ServerMessage::event(&Response::Ack)).unwrap();
+		while writer.outbox.try_send(ack.clone()).is_ok() {}
+		let stop = Arc::new(AtomicBool::new(false));
+		let feeding = stop.clone();
+		let outbox = writer.outbox.clone();
+		let feeder = thread::spawn(move || {
+			while !feeding.load(Ordering::Relaxed) {
+				if outbox.try_send(ack.clone()).is_err() {
+					thread::yield_now();
+				}
+			}
+		});
+
+		let mut heartbeats = 0usize;
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while heartbeats == 0 && Instant::now() < deadline {
+			let msg: ServerMessage = auxtools_protocol::read(&mut client).unwrap();
+			if matches!(msg.response, Response::Heartbeat) {
+				heartbeats += 1;
+			}
+		}
+		stop.store(true, Ordering::Relaxed);
+		feeder.join().unwrap();
+		assert!(heartbeats > 0, "busy outbox starved heartbeats");
+
+		let handle = writer.handle.take().unwrap();
+		drop(writer);
+		while let Ok(msg) = auxtools_protocol::read::<ServerMessage>(&mut client) {
+			if matches!(msg.response, Response::Disconnect) {
+				break;
+			}
+		}
+		handle.join().unwrap();
 	}
 }

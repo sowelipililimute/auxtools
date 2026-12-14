@@ -1,20 +1,17 @@
 # Updating file modification times when tests edit or replace files
 
-The launcher and source worker detect file changes by checking modification times, so tests
-explicitly update a file's modification time whenever they copy or edit it.
+The launcher and source worker detect edits by modification time (see
+[detecting changed files](../cli/0030-detecting-changed-files.md)), so tests that copy or edit a
+file set its modification time explicitly.
 
-Two timestamp pitfalls make implicit modification times unreliable in tests:
-
-- On Windows, copying a file preserves the source file's modification time, so copying over an
-  existing file does not register as a change. `resource_saved` in `dap_test` copies a version of
-  `lamp.dmi` into place and then sets its modification time to now, matching an editor save. Without
-  this step, the resource reload test waits for a reload that never comes on Windows.
-- File modification times can be coarser than the time between a build and an edit, giving an edit
-  made immediately after a build the same modification time as the `.dmb`. The rebuild check in
-  `launcher_test` writes the edited source and then sets its modification time to two seconds after
-  the `.dmb`'s. Without this step, the rebuild test can see the edit as older than the build.
+- On Windows, copying a file preserves the source's modification time, so copying over an existing
+  file does not register as a change. Tests that copy a file into place set its modification time to
+  now, matching an editor save.
+- File modification times can be coarser than the gap between a build and an edit, giving an edit
+  right after a build the same timestamp as the `.dmb`. A test that edits a source file to trigger a
+  rebuild sets the edited file's modification time later than the `.dmb`'s.
 
 ## Applies to
 
 - `tests/dap_test/src/groups/reloading.rs`: `resource_saved`
-- `tests/launcher_test/src/main.rs`: `edit` closure in the detached rebuild test
+- `tests/launcher_test/src/main.rs`: `edited_after_build`

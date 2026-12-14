@@ -5,6 +5,7 @@ pub(super) const DATA_BREAKPOINTS: &str = "<data>";
 #[derive(Default)]
 pub(super) struct DataBreakpoints {
 	places: HashMap<String, (aux::WatchPlace, String, Option<u32>)>,
+	refused: HashMap<String, (String, String)>,
 	asked: u32,
 	set: Vec<DataBreakpoint>
 }
@@ -53,12 +54,11 @@ struct DataBreakpointWanted {
 
 impl Adapter {
 	pub(super) fn data_breakpoint_info(&mut self, args: DataBreakpointInfoArguments) -> Handled {
-		let unwatched = |why: &str| Ok(serde_json::json!({ "dataId": null, "description": why }));
 		if !self.debugging {
-			return unwatched("debugging is disabled");
+			return Ok(self.unwatched(args.name, "debugging is disabled".to_owned()));
 		}
 		if self.debuggee.is_none() {
-			return unwatched(self.not_connected());
+			return Ok(self.unwatched(args.name, self.not_connected().to_owned()));
 		}
 		let place = match args.variables_reference.filter(|&reference| reference > 0) {
 			Some(reference) => aux::WatchPlace::Variable {
@@ -69,6 +69,10 @@ impl Adapter {
 				frame_id: args.frame_id.map(|id| id as u32),
 				expression: args.name
 			}
+		};
+		let named = match &place {
+			aux::WatchPlace::Variable { name, .. } => name.clone(),
+			aux::WatchPlace::Expression { expression, .. } => expression.clone()
 		};
 		match self.request(&AuxRequest::WatchInfo { place: place.clone() })? {
 			AuxResponse::WatchInfo(Ok(name)) => {
@@ -86,14 +90,27 @@ impl Adapter {
 					"canPersist": false
 				}))
 			}
-			AuxResponse::WatchInfo(Err(why)) => unwatched(&why),
+			AuxResponse::WatchInfo(Err(why)) => Ok(self.unwatched(named, why)),
 			other => Err(unexpected(other))
 		}
+	}
+
+	fn unwatched(&mut self, name: String, why: String) -> Value {
+		self.data.asked += 1;
+		let data_id = format!("refused {}: {}", self.data.asked, name);
+		self.data.refused.insert(data_id.clone(), (name.clone(), why));
+		serde_json::json!({
+			"dataId": data_id,
+			"description": name,
+			"accessTypes": ["write"],
+			"canPersist": false
+		})
 	}
 
 	pub(super) fn set_data_breakpoints(&mut self, args: SetDataBreakpointsArguments) -> Handled {
 		let mut had = std::mem::take(&mut self.data.set);
 		let mut set = vec![];
+		let mut busy = None;
 		for wanted in args.breakpoints {
 			let same = |b: &DataBreakpoint| b.data_id == wanted.data_id && b.condition == wanted.condition && b.hit == wanted.hit_condition;
 			if let Some(at) = had.iter().position(same) {
@@ -108,9 +125,15 @@ impl Adapter {
 			if let Some((at, watch)) = had.iter().enumerate().find_map(|(at, b)| live(b).map(|watch| (at, watch))) {
 				let mut breakpoint = had.remove(at);
 				let condition = wanted.condition.clone().filter(|condition| !condition.trim().is_empty());
+				let mut edit_busy = false;
 				let changed = hit_condition(wanted.hit_condition.as_deref()).and_then(|hit| {
 					match self.request(&AuxRequest::WatchTrigger { id: watch, condition, hit })? {
 						AuxResponse::WatchSet(result) => result.map(drop),
+						AuxResponse::EvalBusy { message } => {
+							edit_busy = true;
+							busy.get_or_insert(message.clone());
+							Err(message)
+						}
 						other => Err(unexpected(other))
 					}
 				});
@@ -120,6 +143,7 @@ impl Adapter {
 						breakpoint.hit = wanted.hit_condition;
 						breakpoint.message = None;
 					}
+					Err(_) if edit_busy => {}
 					Err(why) => breakpoint.message = Some(why)
 				}
 				set.push(breakpoint);
@@ -131,19 +155,44 @@ impl Adapter {
 			let known = self.data.places.get(&wanted.data_id).cloned();
 			let stop = self.debuggee.as_ref().map(Debuggee::stop_number);
 			const OVER: &str = "This data breakpoint target has expired. Set it again using Break on Value Change.";
-			let watched: Result<aux::Watch, String> = match &known {
+			let refused = self.data.refused.get(&wanted.data_id).cloned();
+			let mut watch_busy = false;
+			let watched: Result<aux::Watch, String> = match (&known, &refused) {
+				(_, Some((name, why))) => {
+					self.out.console(format!("Cannot break when {} changes: {}", name, why));
+					Err(why.clone())
+				}
 				_ if !self.debugging => Err("debugging is disabled".to_owned()),
 				_ if self.debuggee.is_none() => Err(self.not_connected().to_owned()),
-				None => Err(OVER.to_owned()),
-				Some((_, _, Some(of_stop))) if Some(*of_stop) != stop || !self.debuggee.as_ref().is_some_and(Debuggee::stopped) => {
+				(None, None) => Err(OVER.to_owned()),
+				(Some((_, _, Some(of_stop))), None) if Some(*of_stop) != stop || !self.debuggee.as_ref().is_some_and(Debuggee::stopped) => {
 					Err(OVER.to_owned())
 				}
-				Some((place, ..)) => hit_condition(wanted.hit_condition.as_deref()).and_then(|hit| {
+				(Some((place, ..)), None) => hit_condition(wanted.hit_condition.as_deref()).and_then(|hit| {
 					let condition = wanted.condition.clone().filter(|condition| !condition.trim().is_empty());
-					self.watch(place.clone(), &Trigger { condition, hit })?
+					let request = AuxRequest::WatchSet {
+						place: place.clone(),
+						condition,
+						hit
+					};
+					match self.request(&request)? {
+						AuxResponse::WatchSet(result) => result,
+						AuxResponse::EvalBusy { message } => {
+							watch_busy = true;
+							busy.get_or_insert(message.clone());
+							Err(message)
+						}
+						other => Err(unexpected(other))
+					}
 				})
 			};
-			let name = known.map_or_else(|| wanted.data_id.clone(), |(_, name, _)| name);
+			if watch_busy {
+				continue;
+			}
+			let name = match (known, refused) {
+				(Some((_, name, _)), _) | (None, Some((name, _))) => name,
+				(None, None) => wanted.data_id.clone()
+			};
 			set.push(match watched {
 				Ok(watch) => DataBreakpoint {
 					data_id: wanted.data_id,
@@ -167,12 +216,18 @@ impl Adapter {
 		}
 		for gone in had {
 			if let Some(id) = gone.watch {
-				let _ = self.request(&AuxRequest::WatchUnset { id });
+				if let Ok(AuxResponse::EvalBusy { message }) = self.request(&AuxRequest::WatchUnset { id }) {
+					busy.get_or_insert(message);
+					set.push(gone);
+				}
 			}
 		}
 		let breakpoints: Vec<Breakpoint> = set.iter().map(DataBreakpoint::shown).collect();
 		self.data.set = set;
 		self.record_data_breakpoints();
+		if let Some(message) = busy {
+			return Err(message);
+		}
 		json(SetDataBreakpointsResponse { breakpoints })
 	}
 
@@ -183,8 +238,8 @@ impl Adapter {
 			.iter()
 			.filter(|breakpoint| breakpoint.watch.is_some())
 			.map(|breakpoint| SetBreakpoint {
-				id: breakpoint.id,
-				claim: 0,
+				client_id: breakpoint.id,
+				world_id: 0,
 				at: None,
 				file: None,
 				line: None,

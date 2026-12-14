@@ -84,15 +84,34 @@ impl Skin {
 	pub fn applied(&mut self, change: Change) {
 		self.world = Some(change.text);
 	}
+
+	pub fn added_images(&self) -> Vec<(&Path, String, u32)> {
+		let Some(world) = &self.world else {
+			return vec![];
+		};
+		let built: HashSet<String> = self.built.iter().flat_map(|built| images(&built.text)).collect();
+		let mut added: Vec<(&Path, String, u32)> = vec![];
+		for (line, image) in placed_images(&world.text) {
+			if !built.contains(&image) && !added.iter().any(|(_, known, _)| *known == image) {
+				added.push((&world.path, image, line));
+			}
+		}
+		added
+	}
 }
 
 fn images(text: &[u8]) -> Vec<String> {
+	placed_images(text).into_iter().map(|(_, image)| image).collect()
+}
+
+fn placed_images(text: &[u8]) -> Vec<(u32, String)> {
 	String::from_utf8_lossy(text)
 		.lines()
-		.filter_map(|line| {
+		.zip(1..)
+		.filter_map(|(line, number)| {
 			let (_, value) = line.split_once('=')?;
 			let name = value.trim().strip_prefix('\'')?.strip_suffix('\'')?;
-			(!name.is_empty() && !name.contains('\'')).then(|| name.to_owned())
+			(!name.is_empty() && !name.contains('\'')).then(|| (number, name.to_owned()))
 		})
 		.collect()
 }
@@ -120,10 +139,13 @@ mod tests {
 		assert_eq!(change.file, Path::new("ui/skin.dmf"));
 		assert_eq!(change.images, ["new.png"]);
 		assert!(change.request.path.ends_with("skin.dmf"));
+		assert!(skin.added_images().is_empty());
 		skin.applied(change);
 		assert!(skin.change(&dir).is_none());
+		assert_eq!(skin.added_images(), [(Path::new("ui/skin.dmf"), "new.png".to_owned(), 2)]);
 
 		skin.rebooted();
+		assert!(skin.added_images().is_empty());
 		assert!(skin.change(&dir).is_some());
 		let _ = std::fs::remove_dir_all(&dir);
 	}

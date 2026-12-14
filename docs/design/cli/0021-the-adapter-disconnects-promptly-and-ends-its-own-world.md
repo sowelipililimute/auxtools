@@ -1,45 +1,34 @@
-# Adapter main-thread loop, prompt disconnects, and launched-world shutdown
+# Adapter main-thread loop, prompt disconnects, and launched-world termination
 
-The debug adapter runs its request loop on the main thread, lets an incoming disconnect cut short
-any in-flight wait on a stuck world, and always stops a world that the session itself launched.
+The debug adapter runs its loop on the main thread, cuts waits short on disconnect, and always
+terminates a world that the session itself launched.
 
-## Main-thread loop
+On Linux, `PR_SET_PDEATHSIG` is delivered when the thread that spawned the child exits, not when
+the parent process exits. Because the launcher sets it for the world (see
+[routing Ctrl+C to the launcher](0026-ctrl-c-goes-to-the-launcher.md)), `serve` runs on the main
+thread so the world is not terminated when a worker thread ends.
 
-On Linux, `Game::start` sets `PR_SET_PDEATHSIG` to `SIGKILL` in `pre_exec`. Linux delivers that
-signal when the thread that spawned the child exits, not when the parent process exits. Running the
-adapter loop (`serve`) on a worker thread would therefore kill the launched world whenever that
-thread ended, so the loop runs on the main thread.
+The adapter handles one request at a time, and the debug server reads no requests while running DM
+code, so a pause cannot break into a long evaluation and a stuck world would hold up disconnect.
+The stdin reader thread sets `leaving` as soon as it reads a `disconnect` or `terminate` request
+(`asks_to_leave`), before the request reaches the loop, and also when stdin closes. The
+launcher's interrupt listener sets the same flag before queuing graceful shutdown or termination.
+Setting `leaving` inside the loop would be too late while the loop is blocked on the world. Every
+adapter request (including connection setup and pause catch-up) checks `leaving`: once it is set,
+no further adapter requests are started, and an in-flight `Debuggee::request` waits only until
+`LEAVING_TIMEOUT` after the request was sent and then gives up, so a stuck world delays
+disconnection only briefly. Incoming heartbeats never extend `LEAVING_TIMEOUT`, so a user can
+always disconnect from or interrupt a world stuck inside a long call even while its writer thread
+keeps sending heartbeats.
 
-## Cutting waits short on disconnect
-
-The adapter loop handles one request at a time, and the debug server reads no requests while
-evaluating DM code, so a pause request cannot break into a long evaluation. Without a mechanism to
-abandon an in-flight wait, a stuck world or long evaluation would hold up the client's disconnect.
-
-The stdin reader thread sets the `leaving` flag as soon as it reads a `disconnect` request (via
-`asks_to_disconnect`), before the request reaches the loop, and also sets `leaving` when stdin
-closes. Setting the flag inside the loop would be too late while the loop is blocked waiting on the
-world.
-
-`Debuggee::request` normally waits up to `RESPONSE_TIMEOUT` (60 seconds), checking `leaving` every
-50 ms (`LEAVING_LOOK`). Once `leaving` is set, it waits only until `LEAVING_TIMEOUT` (2 seconds
-after the request was sent), then fails with `"stopped waiting for the debug server: the client
-asked to disconnect"`. The loop then reaches the disconnect, limiting how long a stuck world delays
-disconnection to roughly 2 seconds. Giving up the wait is the only way out of a long evaluation,
-because a pause request would not be read until the evaluation ends.
-
-## Stopping launched worlds on disconnect
-
-A world launched by the debug adapter depends on the adapter to read its output. On disconnect, a
-world launched by this session is stopped even if the client asked not to terminate it, and the
-adapter prints `"Terminating the world launched by this session. Attach to an existing world to
-leave it running on disconnect."` An attached world is stopped only when the client requests it, so
-users who want a world to keep running attach to an existing world instead of launching one.
+A world launched by this session depends on the adapter to read its output, so on disconnect its
+process is terminated even if the client asked not to terminate it. An attached world is ended only
+when the client asks. Users who want a world to outlive the session attach to it instead.
 
 ## Applies to
 
-- `auxtools-cli/src/adapter.rs`: `serve`, stdin reader thread before `serve`, `asks_to_disconnect`
-- `auxtools-cli/src/debuggee.rs`: `Debuggee::request`, `RESPONSE_TIMEOUT`, `LEAVING_TIMEOUT`,
-  `LEAVING_LOOK`
-- `auxtools-cli/src/adapter/lifecycle.rs`: `disconnect`
+- `auxtools-cli/src/adapter.rs`: `serve`, stdin reader thread before `serve`, `asks_to_leave`
+- `auxtools-cli/src/cli/launch.rs`: `run`, `interrupts::listen`
+- `auxtools-cli/src/debuggee.rs`: `Debuggee::request`, `Debuggee::catch_up_on_pause`, `RESPONSE_TIMEOUT`, `LEAVING_TIMEOUT`
+- `auxtools-cli/src/adapter/lifecycle.rs`: `connected`, `configure`, `catch_up_on_pause`, `disconnect`
 - `auxtools-cli/src/game.rs`: `pre_exec` in `Game::start`

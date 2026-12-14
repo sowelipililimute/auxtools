@@ -2,6 +2,7 @@
 name = "dmasm-compiler"
 description = "Compiles DM procs and expressions parsed by SpacemanDMM into DreamMaker instructions for a target BYOND build and warns about known BYOND bugs"
 version = "0.1.0"
+publish = false
 authors = ["Sophie Wallace <sophie@wiox.me>"]
 edition = "2018"
 license = "GPL-3.0"
@@ -17,3 +18,8 @@ sha1 = "0.10.7"
 
 [features]
 serde = ["dep:serde", "dmasm-bytecode/serde"]
+
+[[example]]
+name = "compare_dreammaker"
+path = "examples/compare_dreammaker/main.rs"
+test = true

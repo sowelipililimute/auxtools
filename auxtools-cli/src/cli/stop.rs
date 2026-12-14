@@ -31,7 +31,9 @@ fn gone_by(pid: u32, until: Instant) -> bool {
 
 enum Ended {
 	Exited,
-	TimedOut { disconnected: bool }
+	TimedOut { disconnected: bool },
+	RuntimeError,
+	Failed(String)
 }
 
 fn ended_by(world: &mut World, until: Instant) -> Result<Ended> {
@@ -44,15 +46,9 @@ fn ended_by(world: &mut World, until: Instant) -> Result<Ended> {
 			return Ok(Ended::TimedOut { disconnected: false });
 		}
 		match world.next(Some(until.min(now + INTERVAL))) {
-			Ok(Some(Response::Eval(Err(error)))) if !error.message.starts_with(RUNTIME_ERROR) => {}
-			Ok(Some(Response::Eval(_))) => {
-				return Err(format!(
-					"world.Del() failed with a runtime error, leaving world process {} running. Check the world log for details, then fix \
-					 world/Del() or run 'auxtools stop --kill'.",
-					world.pid
-				)
-				.into())
-			}
+			Ok(Some(Response::Eval(Err(error)))) if error.still_running => {}
+			Ok(Some(Response::Eval(Err(error)))) if !error.message.starts_with(RUNTIME_ERROR) => return Ok(Ended::Failed(error.message)),
+			Ok(Some(Response::Eval(_))) => return Ok(Ended::RuntimeError),
 			Ok(_) => {}
 			Err(e) if world.unavailable.is_some() => return Err(e),
 			Err(_) if gone_by(world.pid, until) => return Ok(Ended::Exited),
@@ -91,8 +87,23 @@ pub fn stop(world: &mut World, args: &args::Stop) -> Result<()> {
 		}
 		Ok(Ended::TimedOut { disconnected }) => (None, disconnected),
 		Err(_) if world.unavailable.is_some() => (None, false),
-		Err(e) if args.kill => (Some(e), false),
-		Err(e) => return Err(e)
+		Err(e) => return Err(e),
+		Ok(failed) if args.kill => (Some(failed), false),
+		Ok(Ended::RuntimeError) => {
+			return Err(format!(
+				"world.Del() failed with a runtime error, leaving world process {} running. Check the world log for details, then fix world/Del() \
+				 or run 'auxtools stop --kill'.",
+				pid
+			)
+			.into())
+		}
+		Ok(Ended::Failed(message)) => {
+			return Err(format!(
+				"world.Del() could not run ({}), leaving world process {} running. Run 'auxtools stop --kill' to terminate it.",
+				message, pid
+			)
+			.into())
+		}
 	};
 	if !args.kill && world.unavailable.is_none() {
 		let advice = if disconnected {
@@ -120,6 +131,7 @@ pub fn stop(world: &mut World, args: &args::Stop) -> Result<()> {
 				"world.Del() could not run and the process was terminated because debugger initialization failed: {}",
 				why
 			),
+			(None, Some(Ended::Failed(message))) => eprintln!("world.Del() could not run ({}), so the process was terminated", message),
 			(None, Some(_)) => eprintln!("world.Del() failed with a runtime error, so the process was terminated"),
 			(None, None) => eprintln!(
 				"graceful shutdown timed out after {}, so the process was terminated",
@@ -169,7 +181,7 @@ pub fn reconnect(world: &mut World, args: &args::Reconnect) -> Result<()> {
 			})
 		}
 		Response::Reconnect(Err(e)) => Err(format!("cannot reconnect clients: {}", e).into()),
-		other => Err(format!("unexpected response from the world: {:?}", other).into())
+		other => Err(super::unexpected(&other))
 	}
 }
 

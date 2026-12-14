@@ -38,7 +38,7 @@ const CODE: &str = "\
 \ta = max(1, -*L[3])
 \ta = (*p)[1]
 \treturn \"[*L[4]]\"
-/datum/num/proc/weighted(a, b = a.len/10)
+/datum/num/proc/weighted(list/a, b = a.len/10)
 \treturn pick(1; a, 0; b)
 /proc/refused()
 \treturn &5
@@ -54,7 +54,7 @@ const CODE: &str = "\
 \ta?.next.n ||= b
 ";
 
-fn checked(byond: ByondVersion) -> KnownBugs {
+fn snapshot(byond: ByondVersion) -> Snapshot {
     let ctx = dreammaker::Context::default();
     byond.read_as(&ctx);
     let pp = dreammaker::Preprocessor::from_buffer(&ctx, "code.dm".into(), CODE);
@@ -64,7 +64,11 @@ fn checked(byond: ByondVersion) -> KnownBugs {
     assert!(ctx.errors().is_empty(), "{:?}", ctx.errors());
     let mut snapshot = Snapshot::from_tree(ctx, tree);
     snapshot.set_byond(byond);
-    snapshot.known_bugs()
+    snapshot
+}
+
+fn checked(byond: ByondVersion) -> KnownBugs {
+    snapshot(byond).known_bugs()
 }
 
 fn found(byond: ByondVersion) -> (Vec<(u32, String, String)>, Vec<String>) {
@@ -147,6 +151,18 @@ fn a_codebase_is_checked_by_file_and_line() {
 }
 
 #[test]
+fn a_proc_not_checked_is_described_by_the_caller() {
+    let found = snapshot(ByondVersion::new(516, 1689))
+        .known_bugs_describing(|error| format!("{:?}", error.id));
+    let described: Vec<_> = found
+        .not_checked
+        .iter()
+        .map(|(proc, _, why)| (proc.to_string(), why.as_str()))
+        .collect();
+    assert_eq!(described, [("/refused".to_owned(), "ExpectedLValue")]);
+}
+
+#[test]
 fn only_the_bugs_of_the_build_are_found() {
     let (bugs, _) = found(ByondVersion::new(516, 1689));
     assert_eq!(
@@ -221,4 +237,25 @@ fn findings_have_their_bugs_ids() {
             Id::ByondSafeLogicalWrite,
         ]
     );
+}
+
+#[test]
+fn pre_1668_deref_field_updates_appear_in_known_bugs() {
+    let src = "/datum/box\n\tvar/v\n/proc/bump(datum/box/a)\n\t*a.v += 1\n\t(*a.v)++\n\t*a.v ||= 1\n\t*a.v = 2\n";
+    let run = |byond: ByondVersion| {
+        let ctx = dreammaker::Context::default();
+        byond.read_as(&ctx);
+        let pp = dreammaker::Preprocessor::from_buffer(&ctx, "box.dm".into(), src);
+        let mut parser = dreammaker::Parser::new(&ctx, pp);
+        parser.enable_procs();
+        let tree = parser.parse_object_tree();
+        let mut snapshot = Snapshot::from_tree(ctx, tree);
+        snapshot.set_byond(byond);
+        snapshot.known_bugs().bugs
+    };
+    let old = run(ByondVersion::new(516, 1667));
+    assert_eq!(old.len(), 3, "{:?}", old);
+    assert!(old.iter().all(|b| b.id == Id::ByondDerefUpdateReceiver));
+    assert!(old.iter().all(|b| !b.text.contains("dmasm")));
+    assert!(run(ByondVersion::new(516, 1668)).is_empty());
 }
